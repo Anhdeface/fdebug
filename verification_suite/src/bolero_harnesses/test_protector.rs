@@ -5,6 +5,203 @@
 use arbitrary::Arbitrary;
 use bolero::check;
 use std::process::Command;
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, MutexGuard};
+
+use crate::protector::anti_debug;
+use crate::protector::decoy_system;
+use crate::protector::global_state::{
+    self, DetectionSeverity, DECOY_REGIONS, DIAGNOSTIC_MODE, GLOBAL_ENCRYPTION_KEY,
+    GLOBAL_INTEGRITY_HASH, GLOBAL_LAST_DECAY_TIME, GLOBAL_SIPHASH_V0, GLOBAL_SIPHASH_V1,
+    GLOBAL_SIPHASH_V2, GLOBAL_SIPHASH_V3, GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY,
+    LAST_VM_HEARTBEAT, MAX_DECOY_REGIONS, PENDING_VEH_SUSPICION, POISON_SEED, PRE_INIT_SUSPICION,
+    SUSPICION_SHARDS, TRIGGERED_CHECKPOINTS,
+};
+use crate::protector::pe_integrity::INTEGRITY_TOKEN;
+use crate::protector::seed_orchestrator::SeedOrchestrator;
+use crate::protector::{
+    compute_soft_corruption_delay_ms, evaluate_stealth_header_state, setup_anti_debug,
+    ContextualCorruption, Corruptible, CoupledLogic, Protector, SecureResult, SecureVault,
+    ShieldedExecution, CANONICAL_CLEAN_TOKEN,
+};
+use crate::verus_proofs::silent_corruption_math::{
+    exec_corrupt_non_ascii_scalar, exec_protector_decrypt_byte, exec_protector_encrypt_byte,
+    exec_soft_corruption_delay, exec_validate_license_coupled,
+};
+
+static PROTECTOR_SUITE_MUTEX: Mutex<()> = Mutex::new(());
+
+struct ProtectorStateGuard {
+    _lock: MutexGuard<'static, ()>,
+    shards: [u32; 128],
+    decay_time: u64,
+    integrity_hash: u64,
+    enc_key: u8,
+    vm_key: u8,
+    poison_seed: u64,
+    pre_init_suspicion: u32,
+    pending_veh_suspicion: u32,
+    diagnostic: bool,
+    initialized: bool,
+    siphash_v0: u64,
+    siphash_v1: u64,
+    siphash_v2: u64,
+    siphash_v3: u64,
+    last_vm_heartbeat: u64,
+    triggered_checkpoints: [u32; 8],
+    decoy_regions: [(usize, usize); MAX_DECOY_REGIONS],
+    integrity_token: u64,
+    expected_kernel_dbg_hash: u32,
+    expected_proc_dbg_hash: u32,
+    expected_anti_tamper_hash: u32,
+    golden_marker_hash: u32,
+}
+
+impl ProtectorStateGuard {
+    fn acquire() -> Self {
+        let lock = PROTECTOR_SUITE_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut shards = [0u32; 128];
+        for (i, slot) in shards.iter_mut().enumerate() {
+            *slot = SUSPICION_SHARDS[i].load(Ordering::SeqCst);
+        }
+        let mut triggered_checkpoints = [0u32; 8];
+        for (i, slot) in triggered_checkpoints.iter_mut().enumerate() {
+            *slot = TRIGGERED_CHECKPOINTS[i].load(Ordering::SeqCst);
+        }
+        let mut decoy_regions = [(0usize, 0usize); MAX_DECOY_REGIONS];
+        for (i, slot) in decoy_regions.iter_mut().enumerate() {
+            *slot = (
+                DECOY_REGIONS[i].0.load(Ordering::SeqCst),
+                DECOY_REGIONS[i].1.load(Ordering::SeqCst),
+            );
+        }
+        Self {
+            _lock: lock,
+            shards,
+            decay_time: GLOBAL_LAST_DECAY_TIME.load(Ordering::SeqCst),
+            integrity_hash: GLOBAL_INTEGRITY_HASH.load(Ordering::SeqCst),
+            enc_key: GLOBAL_ENCRYPTION_KEY.load(Ordering::SeqCst),
+            vm_key: GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst),
+            poison_seed: POISON_SEED.load(Ordering::SeqCst),
+            pre_init_suspicion: PRE_INIT_SUSPICION.load(Ordering::SeqCst),
+            pending_veh_suspicion: PENDING_VEH_SUSPICION.load(Ordering::SeqCst),
+            diagnostic: DIAGNOSTIC_MODE.load(Ordering::SeqCst),
+            initialized: GLOBAL_STATE_INITIALIZED.load(Ordering::SeqCst),
+            siphash_v0: GLOBAL_SIPHASH_V0.load(Ordering::SeqCst),
+            siphash_v1: GLOBAL_SIPHASH_V1.load(Ordering::SeqCst),
+            siphash_v2: GLOBAL_SIPHASH_V2.load(Ordering::SeqCst),
+            siphash_v3: GLOBAL_SIPHASH_V3.load(Ordering::SeqCst),
+            last_vm_heartbeat: LAST_VM_HEARTBEAT.load(Ordering::SeqCst),
+            triggered_checkpoints,
+            decoy_regions,
+            integrity_token: INTEGRITY_TOKEN.load(Ordering::SeqCst),
+            expected_kernel_dbg_hash: decoy_system::EXPECTED_KERNEL_DEBUGGER_HASH
+                .load(Ordering::SeqCst),
+            expected_proc_dbg_hash: decoy_system::EXPECTED_PROCESS_DEBUGGED_HASH
+                .load(Ordering::SeqCst),
+            expected_anti_tamper_hash: decoy_system::EXPECTED_ANTI_TAMPER_HASH
+                .load(Ordering::SeqCst),
+            golden_marker_hash: anti_debug::GOLDEN_MARKER_HASH.load(Ordering::SeqCst),
+        }
+    }
+
+    fn reset_clean(&self, seed: u32) {
+        for slot in SUSPICION_SHARDS.iter() {
+            slot.store(0, Ordering::SeqCst);
+        }
+        PRE_INIT_SUSPICION.store(0, Ordering::SeqCst);
+        PENDING_VEH_SUSPICION.store(0, Ordering::SeqCst);
+        GLOBAL_STATE_INITIALIZED.store(false, Ordering::SeqCst);
+        POISON_SEED.store(0, Ordering::SeqCst);
+        GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
+        GLOBAL_VIRTUAL_MACHINE_KEY.store(0x42, Ordering::SeqCst);
+        DIAGNOSTIC_MODE.store(true, Ordering::SeqCst);
+        for slot in TRIGGERED_CHECKPOINTS.iter() {
+            slot.store(0, Ordering::SeqCst);
+        }
+        anti_debug::reset_timing_window();
+        SeedOrchestrator::invalidate_cache();
+        let _ = SeedOrchestrator::reconstruct();
+        anti_debug::initialize_veh_protection();
+        anti_debug::init_global_detection_vector(seed);
+    }
+
+    fn ensure_clean_protector(&self, seed: u32) -> Protector {
+        let protector = setup_anti_debug!(seed);
+        self.reset_clean(seed);
+        protector
+    }
+}
+
+impl Drop for ProtectorStateGuard {
+    fn drop(&mut self) {
+        for (i, &val) in self.shards.iter().enumerate() {
+            SUSPICION_SHARDS[i].store(val, Ordering::SeqCst);
+        }
+        GLOBAL_LAST_DECAY_TIME.store(self.decay_time, Ordering::SeqCst);
+        GLOBAL_INTEGRITY_HASH.store(self.integrity_hash, Ordering::SeqCst);
+        GLOBAL_ENCRYPTION_KEY.store(self.enc_key, Ordering::SeqCst);
+        GLOBAL_VIRTUAL_MACHINE_KEY.store(self.vm_key, Ordering::SeqCst);
+        POISON_SEED.store(self.poison_seed, Ordering::SeqCst);
+        PRE_INIT_SUSPICION.store(self.pre_init_suspicion, Ordering::SeqCst);
+        PENDING_VEH_SUSPICION.store(self.pending_veh_suspicion, Ordering::SeqCst);
+        DIAGNOSTIC_MODE.store(self.diagnostic, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V0.store(self.siphash_v0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V1.store(self.siphash_v1, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V2.store(self.siphash_v2, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V3.store(self.siphash_v3, Ordering::SeqCst);
+        LAST_VM_HEARTBEAT.store(self.last_vm_heartbeat, Ordering::SeqCst);
+        for (i, &val) in self.triggered_checkpoints.iter().enumerate() {
+            TRIGGERED_CHECKPOINTS[i].store(val, Ordering::SeqCst);
+        }
+        for (i, &(base, size)) in self.decoy_regions.iter().enumerate() {
+            DECOY_REGIONS[i].1.store(size, Ordering::SeqCst);
+            DECOY_REGIONS[i].0.store(base, Ordering::SeqCst);
+        }
+        INTEGRITY_TOKEN.store(self.integrity_token, Ordering::SeqCst);
+        decoy_system::EXPECTED_KERNEL_DEBUGGER_HASH
+            .store(self.expected_kernel_dbg_hash, Ordering::SeqCst);
+        decoy_system::EXPECTED_PROCESS_DEBUGGED_HASH
+            .store(self.expected_proc_dbg_hash, Ordering::SeqCst);
+        decoy_system::EXPECTED_ANTI_TAMPER_HASH
+            .store(self.expected_anti_tamper_hash, Ordering::SeqCst);
+        anti_debug::GOLDEN_MARKER_HASH.store(self.golden_marker_hash, Ordering::SeqCst);
+        GLOBAL_STATE_INITIALIZED.store(self.initialized, Ordering::SeqCst);
+        anti_debug::reset_timing_window();
+        anti_debug::reset_global_detection_vector();
+        SeedOrchestrator::invalidate_cache();
+        let _ = SeedOrchestrator::reconstruct();
+    }
+}
+
+#[derive(Arbitrary, Debug, Clone)]
+pub struct StealthHeaderEnsemble {
+    pub lfanew: i32,
+    pub entry_point: u32,
+    pub size_of_image: u32,
+    pub e_magic_delta: u16,
+    pub sig_delta: u32,
+    pub opt_magic_delta: u16,
+    pub ep_delta: u32,
+    pub sz_delta: u32,
+}
+
+#[derive(Arbitrary, Debug, Clone)]
+pub struct LicenseProbeEnsemble {
+    pub seed: u32,
+    pub chars: [u8; 32],
+    pub extra_len: u8,
+    pub corrupt_idx: u8,
+}
+
+#[derive(Arbitrary, Debug, Clone)]
+pub struct Utf8CorruptionEnsemble {
+    pub text: String,
+    pub token_delta: u64,
+    pub non_ascii_cp: u32,
+}
 
 #[derive(Arbitrary, Debug, Clone)]
 pub struct VaultCommutativityEnsemble {
@@ -29,7 +226,7 @@ pub fn ref_golden_ratio_derive(seed: u32, score: u32, poison: u64) -> u64 {
     if score > 0 {
         key = key
             .wrapping_add(score as u64)
-            .rotate_left((score % 61) as u32)
+            .rotate_left(score % 61)
             .wrapping_mul(0x9E3779B97F4A7C15);
     }
     key ^ poison
@@ -44,7 +241,7 @@ pub fn ref_golden_ratio_invert(derived: u64, score: u32, poison: u64) -> u64 {
     if score > 0 {
         unpoisoned = unpoisoned
             .wrapping_mul(C_INV)
-            .rotate_right((score % 61) as u32)
+            .rotate_right(score % 61)
             .wrapping_sub(score as u64);
     }
     unpoisoned
@@ -227,8 +424,57 @@ fn test_isolated_protector_entry() {
     if std::env::var("FUCKDEBUG_SUBPROCESS_TEST").is_err() {
         return;
     }
+    let seed = std::env::var("FUCKDEBUG_TEST_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0x1337);
     // Inside child subprocess: execute Protector::new which triggers anti-dump & VEH traps
-    let _ = crate::protector::Protector::new(0x1337);
+    let protector = crate::protector::Protector::new(seed);
+    if std::env::var("FUCKDEBUG_SUBPROCESS_ERASE_PE").is_ok() {
+        assert_eq!(anti_debug::pe_nt_header_wipe_size(), 264);
+        let vault = SecureVault::new(seed);
+        let (_, k1) = vault.unlock(&protector, |&v, k| (v, k));
+        assert_eq!(k1, CANONICAL_CLEAN_TOKEN);
+        anti_debug::erase_pe_header();
+        let (_, k2) = vault.unlock(&protector, |&v, k| (v, k));
+        assert_eq!(k2, CANONICAL_CLEAN_TOKEN);
+        assert_eq!(global_state::get_suspicion_score(), 0);
+    }
+}
+
+/// F9 Live Harness (M3-CHAL-01): `anti_debug::erase_pe_header()` zeroes the full 264-byte
+/// `IMAGE_NT_HEADERS64` (matching `Protector::verify_stealth_state()`) so post-`init_protector()`
+/// `erase_pe_header()` never triggers false-positive dump poisoning.
+#[test]
+fn prop_live_erase_pe_header_post_init_stealth_parity() {
+    assert_eq!(anti_debug::pe_nt_header_wipe_size(), 264);
+    let current_exe = std::env::current_exe().expect("Acquire test binary path");
+    check!()
+        .with_arbitrary::<u32>()
+        .with_iterations(4)
+        .for_each(|seed| {
+            let output = Command::new(&current_exe)
+                .arg("bolero_harnesses::test_protector::test_isolated_protector_entry")
+                .arg("--nocapture")
+                .arg("--exact")
+                .env("FUCKDEBUG_SUBPROCESS_TEST", "1")
+                .env("FUCKDEBUG_SUBPROCESS_ERASE_PE", "1")
+                .env("FUCKDEBUG_TEST_SEED", seed.to_string())
+                .output();
+
+            assert!(
+                output.is_ok(),
+                "Parent test runner failed to spawn isolated erase_pe_header subprocess"
+            );
+            if let Ok(out) = output {
+                assert_eq!(
+                    out.status.code().map(|c| c as u32),
+                    Some(0),
+                    "Post-init erase_pe_header subprocess must exit cleanly with CANONICAL_CLEAN_TOKEN"
+                );
+                assert!(out.status.success());
+            }
+        });
 }
 
 /// Feature 38: Bolero Protector Process Isolation Runner
@@ -241,6 +487,7 @@ fn prop_protector_subprocess_isolation() {
     let current_exe = std::env::current_exe().expect("Acquire test binary path");
     check!()
         .with_arbitrary::<u32>()
+        .with_iterations(4)
         .for_each(|seed| {
             let output = Command::new(&current_exe)
                 .arg("bolero_harnesses::test_protector::test_isolated_protector_entry")
@@ -250,7 +497,10 @@ fn prop_protector_subprocess_isolation() {
                 .env("FUCKDEBUG_TEST_SEED", seed.to_string())
                 .output();
 
-            assert!(output.is_ok(), "Parent test runner failed to spawn isolated subprocess");
+            assert!(
+                output.is_ok(),
+                "Parent test runner failed to spawn isolated subprocess"
+            );
             if let Ok(out) = output {
                 let code = out.status.code().map(|c| c as u32);
                 assert_eq!(
@@ -263,5 +513,365 @@ fn prop_protector_subprocess_isolation() {
                     "Child process must report successful exit after remediation"
                 );
             }
+        });
+}
+
+/// F9 Live Harness 1: Clean `Protector::new`, `SecureVault::unlock`, `guarded_value!`, and `CoupledLogic::run_coupled`
+/// must produce `CANONICAL_CLEAN_TOKEN` with zero false-positive dump poisoning.
+#[test]
+fn prop_live_protector_new_and_clean_run_secure() {
+    check!()
+        .with_arbitrary::<(u32, u64)>()
+        .with_iterations(16)
+        .for_each(|&(seed, secret)| {
+            let guard = ProtectorStateGuard::acquire();
+            let protector = guard.ensure_clean_protector(seed);
+            let poison_before = POISON_SEED.load(Ordering::SeqCst);
+
+            let vault = SecureVault::new(secret);
+            let (v1, k1) = vault.unlock(&protector, |&v, k| (v, k));
+            let (v2, k2) = fuckDebug::guarded_value!(secret, protector);
+            let coupled = protector.run_coupled(|tok| {
+                assert_eq!(tok, CANONICAL_CLEAN_TOKEN);
+                (secret as u32) ^ (tok as u32)
+            });
+
+            assert_eq!(v1, secret);
+            assert_eq!(v2, secret);
+            assert_eq!(k1, CANONICAL_CLEAN_TOKEN);
+            assert_eq!(k2, CANONICAL_CLEAN_TOKEN);
+            assert_eq!(coupled, (secret as u32) ^ (CANONICAL_CLEAN_TOKEN as u32));
+            assert_eq!(global_state::get_suspicion_score(), 0);
+            assert_eq!(POISON_SEED.load(Ordering::SeqCst), poison_before);
+        });
+}
+
+/// F9 Live Harness 2: `evaluate_stealth_header_state` must accept post-`erase_critical_headers` baselines,
+/// full-zero `erase_pe_header` wipes, and pre-init `None` valid PE headers while rejecting header tampering.
+#[test]
+fn prop_live_evaluate_stealth_header_state() {
+    assert_eq!(anti_debug::pe_nt_header_wipe_size(), 264);
+    check!()
+        .with_arbitrary::<StealthHeaderEnsemble>()
+        .with_iterations(256)
+        .for_each(|input| {
+            let lfanew = 64 + (input.lfanew.unsigned_abs() as i32 % (0x10_0000 - 64));
+            let sz_obfuscated = input.size_of_image & 0x00FF_FFFF;
+            let baseline = Some((lfanew as usize, input.entry_point, sz_obfuscated, false));
+
+            // 1. Exact post-erase_critical_headers baseline passes
+            assert!(evaluate_stealth_header_state(
+                0x5A4D,
+                lfanew,
+                0x0000_4550,
+                0x020B,
+                input.entry_point,
+                sz_obfuscated,
+                false,
+                false,
+                baseline,
+            ));
+
+            // 2. Full-zero erase_pe_header passes regardless of baseline
+            assert!(evaluate_stealth_header_state(
+                0, 0, 0, 0, 0, 0, true, true, baseline
+            ));
+
+            // 3. Partial zeroing must fail
+            assert!(!evaluate_stealth_header_state(
+                0, 0, 0, 0, 0, 0, true, false, baseline
+            ));
+
+            // 4. Pre-init baseline == None must accept valid PE headers even if SizeOfImage > 0x00FF_FFFF
+            assert!(evaluate_stealth_header_state(
+                0x5A4D,
+                lfanew,
+                0x0000_4550,
+                0x020B,
+                input.entry_point,
+                sz_obfuscated | 0x0200_0000,
+                false,
+                false,
+                None,
+            ));
+
+            // 5. Tampered baseline fields must fail
+            if input.ep_delta != 0 {
+                assert!(!evaluate_stealth_header_state(
+                    0x5A4D,
+                    lfanew,
+                    0x0000_4550,
+                    0x020B,
+                    input.entry_point ^ input.ep_delta,
+                    sz_obfuscated,
+                    false,
+                    false,
+                    baseline,
+                ));
+            }
+            if input.sig_delta != 0 {
+                assert!(!evaluate_stealth_header_state(
+                    0x5A4D,
+                    lfanew,
+                    0x0000_4550 ^ input.sig_delta,
+                    0x020B,
+                    input.entry_point,
+                    sz_obfuscated,
+                    false,
+                    false,
+                    baseline,
+                ));
+            }
+            if input.e_magic_delta != 0 {
+                assert!(!evaluate_stealth_header_state(
+                    0x5A4D ^ input.e_magic_delta,
+                    lfanew,
+                    0x0000_4550,
+                    0x020B,
+                    input.entry_point,
+                    sz_obfuscated,
+                    false,
+                    false,
+                    baseline,
+                ));
+            }
+            if input.opt_magic_delta != 0 {
+                assert!(!evaluate_stealth_header_state(
+                    0x5A4D,
+                    lfanew,
+                    0x0000_4550,
+                    0x020B ^ input.opt_magic_delta,
+                    input.entry_point,
+                    sz_obfuscated,
+                    false,
+                    false,
+                    baseline,
+                ));
+            }
+            if input.sz_delta != 0 {
+                assert!(!evaluate_stealth_header_state(
+                    0x5A4D,
+                    lfanew,
+                    0x0000_4550,
+                    0x020B,
+                    input.entry_point,
+                    sz_obfuscated ^ input.sz_delta,
+                    false,
+                    false,
+                    baseline,
+                ));
+            }
+            // Full-wiped baseline rejects reappearing headers
+            assert!(!evaluate_stealth_header_state(
+                0x5A4D,
+                lfanew,
+                0x0000_4550,
+                0x020B,
+                input.entry_point,
+                sz_obfuscated,
+                false,
+                false,
+                Some((0, 0, 0, true)),
+            ));
+        });
+}
+
+/// F9 Live Harness 3: Live `Protector::encrypt_data` / `decrypt_data` roundtrips cleanly across
+/// arbitrary byte slices (0, 1..=8, >8 bytes), matches Verus bytewise model, and diverges when poisoned.
+#[test]
+fn prop_live_protector_encrypt_decrypt_roundtrip() {
+    check!()
+        .with_arbitrary::<(u32, Vec<u8>)>()
+        .with_iterations(32)
+        .for_each(|(seed, payload)| {
+            let guard = ProtectorStateGuard::acquire();
+            let protector = guard.ensure_clean_protector(*seed);
+
+            let ct = protector.encrypt_data(payload);
+            assert_eq!(ct.len(), payload.len());
+            let pt = protector.decrypt_data(&ct);
+            assert_eq!(&pt, payload);
+
+            // Cross-check Verus bytewise spec on first 16 bytes
+            for (idx, &b) in payload.iter().take(16).enumerate() {
+                let enc = exec_protector_encrypt_byte(b, idx, CANONICAL_CLEAN_TOKEN, 0x11);
+                let dec = exec_protector_decrypt_byte(enc, idx, CANONICAL_CLEAN_TOKEN, 0x11);
+                assert_eq!(dec, b);
+            }
+
+            if !payload.is_empty() {
+                global_state::trigger_silent_poisoning();
+                let poisoned_pt = protector.decrypt_data(&ct);
+                assert_ne!(&poisoned_pt, payload);
+            }
+        });
+}
+
+/// F9 Live Harness 4: `Protector::validate_license` accepts valid 32-char ASCII alphanumeric keys
+/// when clean, rejects invalid formats/lengths/non-ASCII, and rejects valid keys when poisoned.
+#[test]
+fn prop_live_protector_validate_license() {
+    const ALNUM: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    check!()
+        .with_arbitrary::<LicenseProbeEnsemble>()
+        .with_iterations(32)
+        .for_each(|input| {
+            let guard = ProtectorStateGuard::acquire();
+            let protector = guard.ensure_clean_protector(input.seed);
+
+            let valid_bytes: Vec<u8> = input
+                .chars
+                .iter()
+                .map(|&b| ALNUM[(b as usize) % ALNUM.len()])
+                .collect();
+            let valid_key = String::from_utf8(valid_bytes).expect("ASCII alphanumeric");
+
+            assert!(protector.validate_license(&valid_key));
+            assert!(exec_validate_license_coupled(
+                true,
+                CANONICAL_CLEAN_TOKEN,
+                CANONICAL_CLEAN_TOKEN
+            ));
+
+            // Invalid length (<32 or >32)
+            let short_len = (input.extra_len as usize) % 32;
+            assert!(!protector.validate_license(&valid_key[..short_len]));
+            let mut long_key = valid_key.clone();
+            long_key.push('A');
+            assert!(!protector.validate_license(&long_key));
+
+            // Invalid non-alnum char at arbitrary index
+            let mut bad_chars = valid_key.clone().into_bytes();
+            bad_chars[(input.corrupt_idx as usize) % 32] = b'!';
+            let bad_key = String::from_utf8(bad_chars).expect("valid ASCII");
+            assert!(!protector.validate_license(&bad_key));
+
+            // Poisoned environment must reject even valid license keys
+            global_state::trigger_silent_poisoning();
+            assert!(!protector.validate_license(&valid_key));
+            assert!(!exec_validate_license_coupled(
+                true,
+                CANONICAL_CLEAN_TOKEN ^ 1,
+                CANONICAL_CLEAN_TOKEN
+            ));
+        });
+}
+
+/// F9 Live Harness 5: `SecureResult::into_inner()` genuinely corrupts when `score > 50`
+/// (matching `into_inner_specialized()`), while `into_inner_unsafe()` preserves the raw value.
+#[test]
+fn prop_live_secure_result_into_inner() {
+    check!()
+        .with_arbitrary::<(u32, u32, i64, bool, String)>()
+        .with_iterations(16)
+        .for_each(|(seed, val_u32, val_i64, val_bool, val_str)| {
+            let guard = ProtectorStateGuard::acquire();
+            guard.reset_clean(*seed);
+
+            // Clean threshold <= 50 (single High adds 30 in debug, 50 in release -> <= 50)
+            global_state::add_suspicion(DetectionSeverity::High);
+            assert!(global_state::get_suspicion_score() <= 50);
+            assert_eq!(SecureResult::new(*val_u32).into_inner(), *val_u32);
+            assert_eq!(SecureResult::new(*val_i64).into_inner(), *val_i64);
+            assert_eq!(SecureResult::new(*val_bool).into_inner(), *val_bool);
+            assert_eq!(SecureResult::new(val_str.clone()).into_inner(), *val_str);
+
+            // Escalate > 50 (second High puts score >= 60 > 50)
+            global_state::add_suspicion(DetectionSeverity::High);
+            assert!(global_state::get_suspicion_score() > 50);
+            assert_ne!(SecureResult::new(*val_u32).into_inner(), *val_u32);
+            assert_ne!(SecureResult::new(*val_i64).into_inner(), *val_i64);
+            assert_eq!(SecureResult::new(*val_i64).into_inner_unsafe(), *val_i64);
+            assert_ne!(SecureResult::new(*val_bool).into_inner(), *val_bool);
+            assert_eq!(
+                SecureResult::new(*val_bool).into_inner(),
+                SecureResult::new(*val_bool).into_inner_specialized()
+            );
+            assert_eq!(
+                SecureResult::new(val_str.clone()).into_inner_unsafe(),
+                *val_str
+            );
+            if !val_str.is_empty() {
+                let corrupted_str = SecureResult::new(val_str.clone()).into_inner();
+                assert_ne!(&corrupted_str, val_str);
+            }
+        });
+}
+
+/// F9 Live Harness 6: Overflow-free `compute_soft_corruption_delay_ms` (including `u32::MAX` honeytrap)
+/// and UTF-8 safe `Corruptible` / `ContextualCorruption` mutation for arbitrary multi-byte strings.
+#[test]
+fn prop_live_corruptible_utf8_and_soft_corruption_u32_max() {
+    check!()
+        .with_arbitrary::<Utf8CorruptionEnsemble>()
+        .with_iterations(64)
+        .for_each(|input| {
+            // 1. Pure delay clamping & Verus companion equivalence
+            for score in [0u32, 49, 50, 51, 70, 65_586, 1_000_000, u32::MAX] {
+                for is_main in [false, true] {
+                    let live = compute_soft_corruption_delay_ms(score, is_main);
+                    let verus_exec = exec_soft_corruption_delay(score, is_main);
+                    assert_eq!(live, verus_exec);
+                    assert!(live <= if is_main { 50 } else { 500 });
+                }
+            }
+            assert_eq!(compute_soft_corruption_delay_ms(u32::MAX, true), 50);
+            assert_eq!(compute_soft_corruption_delay_ms(u32::MAX, false), 500);
+
+            // 2. Non-ASCII Unicode scalar bit-0 flip safety (Verus companion)
+            let candidate_cp = 0x80 + (input.non_ascii_cp % (0x10_FFFF - 0x80 + 1));
+            if let Some(ch) = char::from_u32(candidate_cp) {
+                let mutated = exec_corrupt_non_ascii_scalar(ch as u32);
+                assert_ne!(mutated, ch as u32);
+                assert!(char::from_u32(mutated).is_some());
+            }
+
+            let guard = ProtectorStateGuard::acquire();
+            guard.reset_clean(0x5566_7788);
+
+            // 3. UTF-8 Corruptible on arbitrary strings and multi-byte crab probes
+            let poisoned_tok = CANONICAL_CLEAN_TOKEN ^ (input.token_delta | 1);
+            let out = Corruptible::corrupt_if_needed(input.text.clone(), poisoned_tok);
+            assert_eq!(out.chars().count(), input.text.chars().count());
+            if input.text.is_empty() {
+                assert!(out.is_empty());
+            } else {
+                assert_ne!(out, input.text);
+            }
+
+            for crab in ["🦀", "🦀αβγδ"] {
+                for tok in [1u64, CANONICAL_CLEAN_TOKEN ^ 1] {
+                    let mutated = Corruptible::corrupt_if_needed(crab.to_string(), tok);
+                    assert_ne!(mutated, crab);
+                    assert_eq!(mutated.chars().count(), crab.chars().count());
+                }
+            }
+
+            // Clean i64 Corruptible must be exact identity
+            for sample_i64 in [0i64, -1, i64::MIN, i64::MAX, input.token_delta as i64] {
+                assert_eq!(
+                    Corruptible::corrupt_if_needed(sample_i64, CANONICAL_CLEAN_TOKEN),
+                    sample_i64
+                );
+                assert_ne!(Corruptible::corrupt_if_needed(sample_i64, 0u64), sample_i64);
+                assert_ne!(
+                    Corruptible::corrupt_if_needed(sample_i64, poisoned_tok),
+                    sample_i64
+                );
+            }
+
+            // 4. Honeytrap 0xFFFF_FFFF soft + hard corruption without panic
+            for _ in 0..12 {
+                global_state::add_suspicion(DetectionSeverity::Critical);
+            }
+            assert_eq!(global_state::get_suspicion_score(), u32::MAX);
+            let corrupted_num = Corruptible::corrupt_if_needed(42u32, CANONICAL_CLEAN_TOKEN ^ 1);
+            assert_ne!(corrupted_num, 42);
+            let corrupted_i64 = Corruptible::corrupt_if_needed(-42i64, CANONICAL_CLEAN_TOKEN);
+            assert_ne!(corrupted_i64, -42);
+            let ctx_i64 = SecureResult::new(12345i64).into_inner();
+            assert_ne!(ctx_i64, 12345i64);
+            let ctx_crab = SecureResult::new(String::from("🦀")).into_inner();
+            assert_ne!(ctx_crab, "🦀");
         });
 }

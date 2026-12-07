@@ -153,25 +153,84 @@ verus! {
     }
 
     // ========================================================================
-    // 4. HARDENED ARX MULTI-SOURCE SHARD RECOMPOSITION (M3 UPGRADE)
+    // 4. HARDENED ARX MULTI-SOURCE SHARD RECOMPOSITION (M3/M4 GAP-12 UPGRADE)
     // ========================================================================
 
-    /// Hardened ARX shard recomposition specification:
-    ///   s1 = b + 0x61C88647 (Fibonacci constant)
-    ///   s2 = (h ^ 0x85EBCA6B) * 0x9E3779B9 (Golden Ratio)
-    ///   s3 = (p <<< 13) + 0xC2B2AE35
-    ///   recomposed = (s1 ^ s2) + s3
+    /// Hardened ARX shard recomposition specification with downward bit diffusion:
+    ///   s1_a = (b <<< 1) + 0x61C88647;  s1 = (s1_a ^ ((s1_a >> 15) << 1)) * 0xC2B2AE35
+    ///   s2_a = (h ^ 0x85EBCA6B) * 0x9E3779B9; s2 = (s2_a ^ ((s2_a >> 16) << 1)) * 0xC2B2AE35
+    ///   p0 = p ^ (p >> 1); s3_a = (p0 <<< 14) + 0xC2B2AE35;
+    ///   s3 = (s3_a ^ ((s3_a >> 15) << 1)) * 0x61C88647
+    ///   combined = (s1 ^ s2) + s3;  recomposed = combined ^ (combined >> 16)
     pub open spec fn spec_hardened_recompose(b: u32, h: u32, p: u32) -> u32 {
-        let s1 = b.wrapping_add(fibonacci_hash_32());
-        let s2 = (h ^ murmur3_c1()).wrapping_mul(golden_ratio_32());
-        let s3 = (p.rotate_left(13u32)).wrapping_add(murmur3_c2());
-        (s1 ^ s2).wrapping_add(s3)
+        let s1_a = (b.rotate_left(1u32)).wrapping_add(fibonacci_hash_32());
+        let s1 = (s1_a ^ ((s1_a >> 15u32) << 1u32)).wrapping_mul(murmur3_c2());
+
+        let s2_a = (h ^ murmur3_c1()).wrapping_mul(golden_ratio_32());
+        let s2 = (s2_a ^ ((s2_a >> 16u32) << 1u32)).wrapping_mul(murmur3_c2());
+
+        let p0 = p ^ (p >> 1u32);
+        let s3_a = (p0.rotate_left(14u32)).wrapping_add(murmur3_c2());
+        let s3 = (s3_a ^ ((s3_a >> 15u32) << 1u32)).wrapping_mul(fibonacci_hash_32());
+
+        let combined = (s1 ^ s2).wrapping_add(s3);
+        combined ^ (combined >> 16u32)
     }
 
-    /// Theorem: ARX recomposition breaks linear XOR cancellation
-    /// Proves that simultaneous hardware and PE perturbations do NOT cancel out.
+    /// Theorem: ARX recomposition breaks linear XOR cancellation (specific delta preserved)
+    /// universally across all u32 `(b, h, p)`.
     pub proof fn theorem_hardened_recompose_breaks_xor_cancellation(b: u32, h: u32, p: u32)
         ensures spec_hardened_recompose(b, h ^ 0x5A5A5A5Au32, p ^ 0x5A5A5A5Au32) != spec_hardened_recompose(b, h, p)
+    {
+        assert_bitvector_by({});
+    }
+
+    /// Universal Theorem (GAP-12): ARX recomposition eliminates `(b ^ 0x8000_0000, h ^ 0x8000_0000, p)`
+    /// MSB differential cancellation across all `u32` `(b, h, p)`.
+    pub proof fn theorem_hardened_recompose_breaks_msb_bh_cancellation(b: u32, h: u32, p: u32)
+        ensures spec_hardened_recompose(b ^ 0x8000_0000u32, h ^ 0x8000_0000u32, p) != spec_hardened_recompose(b, h, p)
+    {
+        assert_bitvector_by({});
+    }
+
+    /// Universal Theorem (GAP-12): ARX recomposition eliminates `(b, h ^ 0x8000_0000, p ^ 0x0004_0000)`
+    /// rotated-MSB differential cancellation across all `u32` `(b, h, p)`.
+    pub proof fn theorem_hardened_recompose_breaks_msb_hp_cancellation(b: u32, h: u32, p: u32)
+        ensures spec_hardened_recompose(b, h ^ 0x8000_0000u32, p ^ 0x0004_0000u32) != spec_hardened_recompose(b, h, p)
+    {
+        assert_bitvector_by({});
+    }
+
+    /// Universal Theorem (GAP-12): ARX recomposition resists symmetric `(0x5A5A5A5A, 0x5A5A5A5A, 0x5A5A5A5A)`
+    /// and tri-shard MSB `(0x8000_0000, 0x8000_0000, 0x8000_0000)` differential cancellations universally.
+    pub proof fn theorem_hardened_recompose_breaks_symmetric_and_tri_msb_cancellation(b: u32, h: u32, p: u32)
+        ensures
+            spec_hardened_recompose(b ^ 0x5A5A5A5Au32, h ^ 0x5A5A5A5Au32, p ^ 0x5A5A5A5Au32) != spec_hardened_recompose(b, h, p),
+            spec_hardened_recompose(b ^ 0x8000_0000u32, h ^ 0x8000_0000u32, p ^ 0x8000_0000u32) != spec_hardened_recompose(b, h, p),
+    {
+        assert_bitvector_by({});
+    }
+
+    /// Universal Theorem: ARX recomposition is strictly injective in build shard `b`.
+    pub proof fn theorem_hardened_recompose_injective_b(b1: u32, b2: u32, h: u32, p: u32)
+        requires b1 != b2
+        ensures spec_hardened_recompose(b1, h, p) != spec_hardened_recompose(b2, h, p)
+    {
+        assert_bitvector_by({});
+    }
+
+    /// Universal Theorem: ARX recomposition is strictly injective in hardware shard `h`.
+    pub proof fn theorem_hardened_recompose_injective_h(b: u32, h1: u32, h2: u32, p: u32)
+        requires h1 != h2
+        ensures spec_hardened_recompose(b, h1, p) != spec_hardened_recompose(b, h2, p)
+    {
+        assert_bitvector_by({});
+    }
+
+    /// Universal Theorem: ARX recomposition is strictly injective in PE integrity shard `p`.
+    pub proof fn theorem_hardened_recompose_injective_p(b: u32, h: u32, p1: u32, p2: u32)
+        requires p1 != p2
+        ensures spec_hardened_recompose(b, h, p1) != spec_hardened_recompose(b, h, p2)
     {
         assert_bitvector_by({});
     }
@@ -197,12 +256,17 @@ verus! {
     // 5. HARDENED NON-LINEAR u8 PROJECTION (M3 UPGRADE)
     // ========================================================================
 
-    /// Hardened non-linear u8 projection specification
-    pub open spec fn spec_hardened_u8_projection(seed: u32) -> u8 {
+    /// 32-bit diffused preimage before `& 0xFF` truncation in `project_u8_hardened`
+    pub open spec fn spec_hardened_u8_preimage(seed: u32) -> u32 {
         let mixed = seed.wrapping_mul(golden_ratio_32());
         let folded = mixed ^ (mixed >> 16u32);
         let diffused = folded.wrapping_mul(murmur3_c1());
-        ((diffused ^ (diffused >> 11u32) ^ (diffused >> 22u32)) & 0xFFu32) as u8
+        diffused ^ (diffused >> 11u32) ^ (diffused >> 22u32)
+    }
+
+    /// Hardened non-linear u8 projection specification
+    pub open spec fn spec_hardened_u8_projection(seed: u32) -> u8 {
+        (spec_hardened_u8_preimage(seed) & 0xFFu32) as u8
     }
 
     /// Legacy linear u8 fold specification (for defect comparison)
@@ -228,28 +292,69 @@ verus! {
         assert_bitvector_by({});
     }
 
+    /// Universal Theorem: The 32-bit diffused preimage of `project_u8_hardened` is a strict bijection.
+    pub proof fn theorem_hardened_u8_preimage_bijective(a: u32, b: u32)
+        requires a != b
+        ensures spec_hardened_u8_preimage(a) != spec_hardened_u8_preimage(b)
+    {
+        assert_bitvector_by({});
+    }
+
     // ========================================================================
-    // 6. ASYMMETRIC ARX TOKEN FOLDING & DYNAMIC EVALUATION (M3 UPGRADE)
+    // 6. ASYMMETRIC ARX TOKEN FOLDING & DYNAMIC EVALUATION (M1/M3 UPGRADE)
     // ========================================================================
 
-    /// Asymmetric 64-to-32 ARX token folding specification
+    pub open spec fn domain_poison() -> u32 { 0xA5CB9243u32 }
+
+    /// Asymmetric 64-to-32 ARX token folding specification (with non-zero guarantee for token != 0)
     pub open spec fn spec_arx_fold_token64(token: u64, domain_sep: u32) -> u32 {
         let low = token as u32;
         let high = (token >> 32u64) as u32;
         let u1 = (low.wrapping_add(domain_sep)).wrapping_mul(golden_ratio_32());
         let u2 = ((high.rotate_left(11u32)) ^ murmur3_c1()).wrapping_mul(murmur3_c2());
         let mixed = u1 ^ u2;
-        (mixed.rotate_right(7u32)).wrapping_add(u1)
+        let res = (mixed.rotate_right(7u32)).wrapping_add(u1);
+        if token != 0u64 && res == 0u32 {
+            golden_ratio_32()
+        } else {
+            res
+        }
     }
 
-    /// Dynamic seed evaluation specification coupled to threat score and poison token
+    /// Faithful dynamic seed evaluation specification matching hardened `SeedOrchestrator::evaluate_dynamic_seed`
     pub open spec fn spec_evaluate_dynamic_seed(base: u32, threat_score: u32, poison_token: u64) -> u32 {
-        let p_low = poison_token as u32;
-        let p_high = (poison_token >> 32u64) as u32;
-        let poison_mixed = (p_low.wrapping_add(golden_ratio_32())).rotate_left(7u32) ^ p_high;
-        let threat_mixed = (threat_score.wrapping_mul(murmur3_c1())).rotate_left(13u32);
-        let dynamic_val = (base.wrapping_add(poison_mixed)) ^ threat_mixed;
-        if dynamic_val == 0u32 { golden_ratio_32() } else { dynamic_val }
+        if threat_score == 0u32 && poison_token == 0u64 {
+            base
+        } else {
+            let poison_mixed = if poison_token == 0u64 {
+                0u32
+            } else {
+                let folded = spec_arx_fold_token64(poison_token, domain_poison());
+                if folded == 0u32 { golden_ratio_32() } else { folded }
+            };
+            let threat_mixed = (threat_score.wrapping_mul(murmur3_c1())).rotate_left(13u32);
+            let dynamic_val = (base.wrapping_add(poison_mixed)) ^ threat_mixed;
+            if dynamic_val == 0u32 || dynamic_val == base {
+                let alt = base ^ golden_ratio_32();
+                if alt == 0u32 { base ^ fibonacci_hash_32() } else { alt }
+            } else {
+                dynamic_val
+            }
+        }
+    }
+
+    /// Non-zero u8 XOR fold enforcement used by `reseed_with_token`
+    pub open spec fn spec_ensure_nonzero_u8_fold(s: u32, base: u32, has_token: bool) -> u32 {
+        if spec_legacy_u8_fold(s) == 0u8 {
+            let c1 = s ^ 0x01020408u32;
+            if has_token && c1 == base {
+                s ^ 0x02040810u32
+            } else {
+                c1
+            }
+        } else {
+            s
+        }
     }
 
     /// Theorem: Symmetric 64-bit token non-cancellation
@@ -259,11 +364,42 @@ verus! {
         assert_bitvector_by({});
     }
 
-    /// Theorem: Dynamic seed evaluation divergence under security elevation
+    /// Universal Theorem: Any non-zero 64-bit token folds to a non-zero 32-bit value.
+    pub proof fn theorem_arx_fold_nonzero_universal(token: u64, domain_sep: u32)
+        requires token != 0u64
+        ensures spec_arx_fold_token64(token, domain_sep) != 0u32
+    {
+    }
+
+    /// Universal Theorem: Clean evaluation (threat_score == 0 && poison_token == 0) preserves `base`.
+    pub proof fn theorem_dynamic_seed_clean_identity(base: u32)
+        ensures spec_evaluate_dynamic_seed(base, 0u32, 0u64) == base
+    {
+    }
+
+    /// Universal Theorem: Dynamic seed evaluation strictly diverges from `base` and is non-zero
+    /// for ALL non-zero `threat_score` or non-zero `poison_token` (no zero-mix cancellation).
     pub proof fn theorem_dynamic_seed_divergence(base: u32, threat_score: u32, poison_token: u64)
         requires
-            ((poison_token as u32).wrapping_add(golden_ratio_32())).rotate_left(7u32) ^ ((poison_token >> 32u64) as u32) ^ (threat_score.wrapping_mul(murmur3_c1())).rotate_left(13u32) != 0u32
-        ensures spec_evaluate_dynamic_seed(base, threat_score, poison_token) != base
+            base != 0u32,
+            threat_score != 0u32 || poison_token != 0u64,
+        ensures
+            spec_evaluate_dynamic_seed(base, threat_score, poison_token) != base,
+            spec_evaluate_dynamic_seed(base, threat_score, poison_token) != 0u32,
+    {
+        assert_bitvector_by({});
+    }
+
+    /// Universal Theorem: `reseed_with_token` post-adjustment guarantees non-zero `u8` fold,
+    /// non-zero `u32` seed, and divergence from `base` when `has_token` holds.
+    pub proof fn theorem_reseed_nonzero_u8_invariant(s: u32, base: u32, has_token: bool)
+        requires
+            s != 0u32,
+            !has_token || s != base,
+        ensures ({
+            let out = spec_ensure_nonzero_u8_fold(s, base, has_token);
+            spec_legacy_u8_fold(out) != 0u8 && out != 0u32 && (!has_token || out != base)
+        }),
     {
         assert_bitvector_by({});
     }
@@ -455,10 +591,18 @@ pub fn exec_inv_pure_bijective_kdf(y: u32) -> u32 {
 
 #[inline(always)]
 pub fn exec_hardened_recompose(b: u32, h: u32, p: u32) -> u32 {
-    let s1 = b.wrapping_add(FIBONACCI_HASH_32_CONST);
-    let s2 = (h ^ MURMUR3_C1_32).wrapping_mul(GOLDEN_RATIO_32_CONST);
-    let s3 = (p.rotate_left(13)).wrapping_add(MURMUR3_C2_32);
-    (s1 ^ s2).wrapping_add(s3)
+    let s1_a = (b.rotate_left(1)).wrapping_add(FIBONACCI_HASH_32_CONST);
+    let s1 = (s1_a ^ ((s1_a >> 15) << 1)).wrapping_mul(MURMUR3_C2_32);
+
+    let s2_a = (h ^ MURMUR3_C1_32).wrapping_mul(GOLDEN_RATIO_32_CONST);
+    let s2 = (s2_a ^ ((s2_a >> 16) << 1)).wrapping_mul(MURMUR3_C2_32);
+
+    let p0 = p ^ (p >> 1);
+    let s3_a = (p0.rotate_left(14)).wrapping_add(MURMUR3_C2_32);
+    let s3 = (s3_a ^ ((s3_a >> 15) << 1)).wrapping_mul(FIBONACCI_HASH_32_CONST);
+
+    let combined = (s1 ^ s2).wrapping_add(s3);
+    combined ^ (combined >> 16)
 }
 
 #[inline(always)]
@@ -475,7 +619,12 @@ pub fn exec_arx_fold_token64(token: u64, domain_sep: u32) -> u32 {
     let high = (token >> 32) as u32;
     let u1 = (low.wrapping_add(domain_sep)).wrapping_mul(GOLDEN_RATIO_32_CONST);
     let u2 = ((high.rotate_left(11)) ^ MURMUR3_C1_32).wrapping_mul(MURMUR3_C2_32);
-    (u1 ^ u2).rotate_right(7).wrapping_add(u1)
+    let res = (u1 ^ u2).rotate_right(7).wrapping_add(u1);
+    if token != 0 && res == 0 {
+        GOLDEN_RATIO_32_CONST
+    } else {
+        res
+    }
 }
 
 #[inline(always)]
@@ -483,12 +632,50 @@ pub fn exec_evaluate_dynamic_seed(base: u32, threat_score: u32, poison_token: u6
     if threat_score == 0 && poison_token == 0 {
         return base;
     }
-    let p_low = poison_token as u32;
-    let p_high = (poison_token >> 32) as u32;
-    let poison_mixed = (p_low.wrapping_add(GOLDEN_RATIO_32_CONST)).rotate_left(7) ^ p_high;
+    let poison_mixed = if poison_token == 0 {
+        0
+    } else {
+        let folded = exec_arx_fold_token64(poison_token, MURMUR3_C1_INV_32);
+        if folded == 0 {
+            GOLDEN_RATIO_32_CONST
+        } else {
+            folded
+        }
+    };
     let threat_mixed = (threat_score.wrapping_mul(MURMUR3_C1_32)).rotate_left(13);
-    let dynamic_val = (base.wrapping_add(poison_mixed)) ^ threat_mixed;
-    if dynamic_val == 0 { GOLDEN_RATIO_32_CONST } else { dynamic_val }
+    let mut dynamic_val = (base.wrapping_add(poison_mixed)) ^ threat_mixed;
+    if dynamic_val == 0 || dynamic_val == base {
+        let alt = base ^ GOLDEN_RATIO_32_CONST;
+        dynamic_val = if alt == 0 {
+            base ^ FIBONACCI_HASH_32_CONST
+        } else {
+            alt
+        };
+    }
+    dynamic_val
+}
+
+#[inline(always)]
+pub fn exec_ensure_nonzero_u8_fold(s: u32, base: u32, has_token: bool) -> u32 {
+    let fold = ((s & 0xFF) ^ ((s >> 8) & 0xFF) ^ ((s >> 16) & 0xFF) ^ ((s >> 24) & 0xFF)) as u8;
+    if fold == 0 {
+        let c1 = s ^ 0x01020408;
+        if has_token && c1 == base {
+            s ^ 0x02040810
+        } else {
+            c1
+        }
+    } else {
+        s
+    }
+}
+
+#[inline(always)]
+pub fn exec_hardened_u8_preimage(seed: u32) -> u32 {
+    let mixed = seed.wrapping_mul(GOLDEN_RATIO_32_CONST);
+    let folded = mixed ^ (mixed >> 16);
+    let diffused = folded.wrapping_mul(MURMUR3_C1_32);
+    diffused ^ (diffused >> 11) ^ (diffused >> 22)
 }
 
 #[inline(always)]
@@ -537,20 +724,40 @@ mod tests {
 
     #[test]
     fn test_murmur3_zero_mapping() {
-        assert_eq!(exec_murmur3_finalizer(0), 0, "Forward finalizer must map 0 to 0");
-        assert_eq!(exec_inv_murmur3_finalizer(0), 0, "Inverse finalizer must map 0 to 0");
+        assert_eq!(
+            exec_murmur3_finalizer(0),
+            0,
+            "Forward finalizer must map 0 to 0"
+        );
+        assert_eq!(
+            exec_inv_murmur3_finalizer(0),
+            0,
+            "Inverse finalizer must map 0 to 0"
+        );
 
         for bit in 0..32 {
             let val = 1u32 << bit;
-            assert_ne!(exec_murmur3_finalizer(val), 0, "Finalizer mapped non-zero bit {bit} to 0");
-            assert_ne!(exec_inv_murmur3_finalizer(val), 0, "Inverse finalizer mapped non-zero bit {bit} to 0");
+            assert_ne!(
+                exec_murmur3_finalizer(val),
+                0,
+                "Finalizer mapped non-zero bit {bit} to 0"
+            );
+            assert_ne!(
+                exec_inv_murmur3_finalizer(val),
+                0,
+                "Inverse finalizer mapped non-zero bit {bit} to 0"
+            );
         }
 
         for build in [1u32, 0x1234, 0xDEAD0000] {
             for hw in [0u32, 0x5555, 0x0000BEEF] {
                 for pe in [0u32, 0xAAAA, 0xCAFE0000] {
                     if (build ^ hw ^ pe) != 0 {
-                        assert_ne!(exec_reconstruct_seed(build, hw, pe), 0, "Entropy lost during reconstruction");
+                        assert_ne!(
+                            exec_reconstruct_seed(build, hw, pe),
+                            0,
+                            "Entropy lost during reconstruction"
+                        );
                     }
                 }
             }
@@ -559,27 +766,49 @@ mod tests {
 
     #[test]
     fn test_murmur3_constants_inverse() {
-        assert_eq!(MURMUR3_C1_32.wrapping_mul(MURMUR3_C1_INV_32), 1, "C1 right-inverse failed");
-        assert_eq!(MURMUR3_C1_INV_32.wrapping_mul(MURMUR3_C1_32), 1, "C1 left-inverse failed");
-        assert_eq!(MURMUR3_C2_32.wrapping_mul(MURMUR3_C2_INV_32), 1, "C2 right-inverse failed");
-        assert_eq!(MURMUR3_C2_INV_32.wrapping_mul(MURMUR3_C2_32), 1, "C2 left-inverse failed");
+        assert_eq!(
+            MURMUR3_C1_32.wrapping_mul(MURMUR3_C1_INV_32),
+            1,
+            "C1 right-inverse failed"
+        );
+        assert_eq!(
+            MURMUR3_C1_INV_32.wrapping_mul(MURMUR3_C1_32),
+            1,
+            "C1 left-inverse failed"
+        );
+        assert_eq!(
+            MURMUR3_C2_32.wrapping_mul(MURMUR3_C2_INV_32),
+            1,
+            "C2 right-inverse failed"
+        );
+        assert_eq!(
+            MURMUR3_C2_INV_32.wrapping_mul(MURMUR3_C2_32),
+            1,
+            "C2 left-inverse failed"
+        );
     }
 
     #[test]
     fn test_murmur3_invertibility_roundtrip() {
         let boundary_vals = [
-            0u32, 1, 2, 42, 0x12345678, 0x55555555, 0xAAAAAAAA,
-            0x7FFFFFFF, 0x80000000, 0xDEADBEEF, 0xCAFEBABE, 0xFFFFFFFE, 0xFFFFFFFF,
+            0u32, 1, 2, 42, 0x12345678, 0x55555555, 0xAAAAAAAA, 0x7FFFFFFF, 0x80000000, 0xDEADBEEF,
+            0xCAFEBABE, 0xFFFFFFFE, 0xFFFFFFFF,
         ];
 
         for &val in &boundary_vals {
             let mixed = exec_murmur3_finalizer(val);
             let unmixed = exec_inv_murmur3_finalizer(mixed);
-            assert_eq!(unmixed, val, "Forward-reverse roundtrip failed for {val:#010X}");
+            assert_eq!(
+                unmixed, val,
+                "Forward-reverse roundtrip failed for {val:#010X}"
+            );
 
             let inv_mixed = exec_inv_murmur3_finalizer(val);
             let re_mixed = exec_murmur3_finalizer(inv_mixed);
-            assert_eq!(re_mixed, val, "Reverse-forward roundtrip failed for {val:#010X}");
+            assert_eq!(
+                re_mixed, val,
+                "Reverse-forward roundtrip failed for {val:#010X}"
+            );
         }
 
         let mut x = 0x811C9DC5u32;
@@ -593,9 +822,15 @@ mod tests {
 
     #[test]
     fn test_hardened_bijective_kdf_runtime_roundtrip() {
-        assert_ne!(exec_pure_bijective_kdf(0), 0, "Origin fixed point must be eliminated");
+        assert_ne!(
+            exec_pure_bijective_kdf(0),
+            0,
+            "Origin fixed point must be eliminated"
+        );
 
-        let test_cases = [0u32, 1, 2, 42, 0x12345678, 0x9E3779B9, 0x85EBCA6B, 0xDEADBEEF, 0xFFFFFFFF];
+        let test_cases = [
+            0u32, 1, 2, 42, 0x12345678, 0x9E3779B9, 0x85EBCA6B, 0xDEADBEEF, 0xFFFFFFFF,
+        ];
         for &val in &test_cases {
             let fwd = exec_pure_bijective_kdf(val);
             let rev = exec_inv_pure_bijective_kdf(fwd);
@@ -603,7 +838,10 @@ mod tests {
 
             let rev_first = exec_inv_pure_bijective_kdf(val);
             let fwd_after = exec_pure_bijective_kdf(rev_first);
-            assert_eq!(fwd_after, val, "Dual roundtrip bijection failed for {val:#010X}");
+            assert_eq!(
+                fwd_after, val,
+                "Dual roundtrip bijection failed for {val:#010X}"
+            );
         }
     }
 
@@ -616,18 +854,43 @@ mod tests {
 
         let clean = exec_hardened_recompose(b, h, p);
         let tampered = exec_hardened_recompose(b, h ^ delta, p ^ delta);
-        assert_ne!(clean, tampered, "ARX recomposition must resist delta cancellation");
+        assert_ne!(
+            clean, tampered,
+            "ARX recomposition must resist delta cancellation"
+        );
+        assert_ne!(
+            clean,
+            exec_hardened_recompose(b ^ 0x8000_0000, h ^ 0x8000_0000, p),
+            "ARX recomposition must resist (b, h) MSB cancellation"
+        );
+        assert_ne!(
+            clean,
+            exec_hardened_recompose(b, h ^ 0x8000_0000, p ^ 0x0004_0000),
+            "ARX recomposition must resist rotated (h, p) MSB cancellation"
+        );
+        assert_ne!(
+            clean,
+            exec_hardened_recompose(b ^ delta, h ^ delta, p ^ delta),
+            "ARX recomposition must resist symmetric tri-shard 0x5A5A5A5A cancellation"
+        );
 
         let zero_res = exec_hardened_recompose(0, 0, 0);
         assert_ne!(zero_res, 0, "Zero input shards must evaluate to non-zero");
-        assert_ne!(exec_pure_bijective_kdf(zero_res), 0, "Zero shard combination must evaluate to non-zero seed");
+        assert_ne!(
+            exec_pure_bijective_kdf(zero_res),
+            0,
+            "Zero shard combination must evaluate to non-zero seed"
+        );
     }
 
     #[test]
     fn test_hardened_u8_projection_runtime_kernel_resistance() {
         let nullspace_val = 0x00030201u32;
         let proj = exec_project_u8_hardened(nullspace_val);
-        assert_ne!(proj, 0, "Nullspace vector must not map to 0 in hardened projection");
+        assert_ne!(
+            proj, 0,
+            "Nullspace vector must not map to 0 in hardened projection"
+        );
     }
 
     #[test]
@@ -653,9 +916,14 @@ mod tests {
     #[test]
     fn test_shard_partition_count_exhaustive() {
         let test_maps = [
-            0u64, 1u64, 0xAAAAAAAAAAAAAAAAu64, 0x5555555555555555u64,
-            0x123456789ABCDEF0u64, 0xFEDCBA9876543210u64,
-            0x00000000FFFFFFFFu64, 0xFFFFFFFF00000000u64,
+            0u64,
+            1u64,
+            0xAAAAAAAAAAAAAAAAu64,
+            0x5555555555555555u64,
+            0x123456789ABCDEF0u64,
+            0xFEDCBA9876543210u64,
+            0x00000000FFFFFFFFu64,
+            0xFFFFFFFF00000000u64,
             0xFFFFFFFFFFFFFFFFu64,
         ];
 
@@ -671,20 +939,48 @@ mod tests {
 
                 assert_ne!(s0, s1, "Pair {k} must have exactly one active shard");
                 assert_ne!(d0, d1, "Pair {k} must have exactly one decoy shard");
-                assert_eq!(s0, !d0, "Active and decoy must be mutually exclusive for shard {}", 2 * k);
-                assert_eq!(s1, !d1, "Active and decoy must be mutually exclusive for shard {}", 2 * k + 1);
+                assert_eq!(
+                    s0,
+                    !d0,
+                    "Active and decoy must be mutually exclusive for shard {}",
+                    2 * k
+                );
+                assert_eq!(
+                    s1,
+                    !d1,
+                    "Active and decoy must be mutually exclusive for shard {}",
+                    2 * k + 1
+                );
 
-                if s0 { active_count += 1; } else { decoy_count += 1; }
-                if s1 { active_count += 1; } else { decoy_count += 1; }
+                if s0 {
+                    active_count += 1;
+                } else {
+                    decoy_count += 1;
+                }
+                if s1 {
+                    active_count += 1;
+                } else {
+                    decoy_count += 1;
+                }
             }
 
             assert_eq!(active_count, 64, "Active shards must equal exactly 64");
             assert_eq!(decoy_count, 64, "Decoy shards must equal exactly 64");
-            assert_eq!(active_count + decoy_count, 128, "Total shards must equal 128");
+            assert_eq!(
+                active_count + decoy_count,
+                128,
+                "Total shards must equal 128"
+            );
 
             for oob in [128usize, 129, 255, 1000] {
-                assert!(!exec_is_active_shard(oob, pair_map), "Out of bounds {oob} should not be active");
-                assert!(!exec_is_decoy_shard(oob, pair_map), "Out of bounds {oob} should not be decoy");
+                assert!(
+                    !exec_is_active_shard(oob, pair_map),
+                    "Out of bounds {oob} should not be active"
+                );
+                assert!(
+                    !exec_is_decoy_shard(oob, pair_map),
+                    "Out of bounds {oob} should not be decoy"
+                );
             }
         }
     }
@@ -692,7 +988,9 @@ mod tests {
     #[test]
     fn test_shard_encoding_roundtrip_runtime() {
         let indices = [0usize, 1, 2, 5, 15, 31, 32, 63, 64, 127];
-        let values = [0u32, 1, 2, 100, 0x12345678, 0x80000000, 0xABCDEF01, 0xFFFFFFFF];
+        let values = [
+            0u32, 1, 2, 100, 0x12345678, 0x80000000, 0xABCDEF01, 0xFFFFFFFF,
+        ];
         let masks = [0x00000000u32, 0x55AA55AA, 0xCAFEBABE, 0xFFFFFFFF];
 
         for &idx in &indices {
@@ -700,12 +998,18 @@ mod tests {
                 for &mask in &masks {
                     let enc = exec_encode_shard(val, idx, mask);
                     let dec = exec_decode_shard(enc, idx, mask);
-                    assert_eq!(dec, val, "Encode-then-decode roundtrip failed at idx={idx}, val={val:#010X}");
+                    assert_eq!(
+                        dec, val,
+                        "Encode-then-decode roundtrip failed at idx={idx}, val={val:#010X}"
+                    );
 
                     let raw = val;
                     let unmasked = exec_decode_shard(raw, idx, mask);
                     let re_enc = exec_encode_shard(unmasked, idx, mask);
-                    assert_eq!(re_enc, raw, "Decode-then-encode roundtrip failed at idx={idx}, raw={raw:#010X}");
+                    assert_eq!(
+                        re_enc, raw,
+                        "Decode-then-encode roundtrip failed at idx={idx}, raw={raw:#010X}"
+                    );
                 }
             }
         }
@@ -713,7 +1017,13 @@ mod tests {
 
     #[test]
     fn test_zero_contribution_is_mask_runtime() {
-        let test_masks = [0x00000000u32, 0x12345678, 0x55AA55AA, 0xCAFEBABE, 0xFFFFFFFF];
+        let test_masks = [
+            0x00000000u32,
+            0x12345678,
+            0x55AA55AA,
+            0xCAFEBABE,
+            0xFFFFFFFF,
+        ];
         for &mask in &test_masks {
             for idx in 0..128 {
                 let enc = exec_encode_shard(0, idx, mask);

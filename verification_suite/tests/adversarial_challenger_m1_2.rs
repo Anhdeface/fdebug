@@ -44,8 +44,8 @@ use verification_suite::protector::{
     anti_debug,
     enhanced_veh::{self, get_veh_reentrancy_depth, is_veh_reentrant, VehReentrancyGuard},
     global_state::{
-        self, add_suspicion, get_suspicion_score, CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD,
-        GLOBAL_VIRTUAL_MACHINE_KEY, POISON_SEED, DetectionSeverity,
+        self, add_suspicion, get_suspicion_score, DetectionSeverity, CONTEXT, EXCEPTION_POINTERS,
+        EXCEPTION_RECORD, GLOBAL_VIRTUAL_MACHINE_KEY, POISON_SEED,
     },
 };
 
@@ -163,7 +163,10 @@ fn test_challenge_f3_reentrancy_depth_transitions_0_1_2_5() {
 
     // Step 5: Verify clean re-entry capability restored
     let g_renewed = VehReentrancyGuard::enter();
-    assert!(g_renewed.is_ok(), "Subsequent entry after drop must succeed");
+    assert!(
+        g_renewed.is_ok(),
+        "Subsequent entry after drop must succeed"
+    );
     assert_eq!(get_veh_reentrancy_depth(), 1);
     drop(g_renewed);
     assert_eq!(get_veh_reentrancy_depth(), 0);
@@ -272,7 +275,10 @@ fn test_challenge_f3_panic_unwind_depth_restoration() {
 
     // Subsequent entry must succeed cleanly
     let g = VehReentrancyGuard::enter();
-    assert!(g.is_ok(), "Guard must be re-acquirable after panic recovery");
+    assert!(
+        g.is_ok(),
+        "Guard must be re-acquirable after panic recovery"
+    );
     drop(g);
     assert_eq!(get_veh_reentrancy_depth(), 0);
 }
@@ -343,7 +349,8 @@ fn test_challenge_f4_authorized_heartbeat_matrix_never_blocked() {
     let _guard = GlobalStateIsolationGuard::capture();
 
     let test_keys = [1u8, 0x13, 0x42, 0x5A, 0x7F, 0x80, 0xAA, 0xFE, 0xFF];
-    let dr7_enables = [0x1u64, 0x3, 0x101, 0x400, 0x401, 0x5555, 0xFFFF];
+    // Authorized Dr7 configurations (bit 13 / 0x2000 Dr7.GD must remain clear)
+    let dr7_enables = [0x1u64, 0x3, 0x101, 0x400, 0x401, 0x5555, 0xDFFF];
 
     for &vm_key in &test_keys {
         GLOBAL_VIRTUAL_MACHINE_KEY.store(vm_key, Ordering::SeqCst);
@@ -413,30 +420,62 @@ fn test_challenge_f4_cpu_trap_flag_stepping_never_permitted() {
     // Permutations where TF is set (bit 8 = 0x100)
     let tf_permutations = [
         // Case A: Pure debugger single step (Dr0..3 = 0, Dr7 = 0)
-        (0x100u32, 0u64, 0u64, 0u64, 0u64, 0u64, "Pure single-step TF=1"),
+        (
+            0x100u32,
+            0u64,
+            0u64,
+            0u64,
+            0u64,
+            0u64,
+            "Pure single-step TF=1",
+        ),
         // Case B: Debugger step with standard EFlags (0x302 = IF | TF | reserved)
-        (0x302u32, 0u64, 0u64, 0u64, 0u64, 0u64, "Standard EFlags step TF=1"),
+        (
+            0x302u32,
+            0u64,
+            0u64,
+            0u64,
+            0u64,
+            0u64,
+            "Standard EFlags step TF=1",
+        ),
         // Case C: Adversary single-stepping THROUGH authorized heartbeat code!
-        (0x302u32, expected_hb, 0u64, 0u64, 0u64, 1u64, "Single-stepping on authorized heartbeat!"),
+        (
+            0x302u32,
+            expected_hb,
+            0u64,
+            0u64,
+            0u64,
+            1u64,
+            "Single-stepping on authorized heartbeat!",
+        ),
         // Case D: Single-stepping with rogue DR0
-        (0x100u32, 0x140005000, 0u64, 0u64, 0u64, 1u64, "Single-stepping with rogue DR0"),
+        (
+            0x100u32,
+            0x140005000,
+            0u64,
+            0u64,
+            0u64,
+            1u64,
+            "Single-stepping with rogue DR0",
+        ),
         // Case E: Single-stepping with all bits set in EFlags
-        (0xFFFFFFFFu32, 0u64, 0u64, 0u64, 0u64, 0u64, "All EFlags bits set including TF"),
+        (
+            0xFFFFFFFFu32,
+            0u64,
+            0u64,
+            0u64,
+            0u64,
+            0u64,
+            "All EFlags bits set including TF",
+        ),
     ];
 
     for &(eflags, dr0, dr1, dr2, dr3, dr7, desc) in &tf_permutations {
         POISON_SEED.store(0, Ordering::SeqCst);
 
-        let (mut ctx, mut record, mut ptrs) = create_synthetic_pointers(
-            0x140001000,
-            0x7FFF0000,
-            eflags,
-            dr0,
-            dr1,
-            dr2,
-            dr3,
-            dr7,
-        );
+        let (mut ctx, mut record, mut ptrs) =
+            create_synthetic_pointers(0x140001000, 0x7FFF0000, eflags, dr0, dr1, dr2, dr3, dr7);
         ptrs.ExceptionRecord = &mut record;
         ptrs.ContextRecord = &mut ctx;
 
@@ -484,17 +523,59 @@ fn test_challenge_f4_piggybacking_and_rogue_drx_tampering() {
 
     let rogue_permutations = [
         // Rogue DR1 with authorized DR0
-        (expected_hb, 0x140002000u64, 0u64, 0u64, 0x101u64, "Rogue DR1 piggybacking"),
+        (
+            expected_hb,
+            0x140002000u64,
+            0u64,
+            0u64,
+            0x101u64,
+            "Rogue DR1 piggybacking",
+        ),
         // Rogue DR2 with authorized DR0
-        (expected_hb, 0u64, 0x140003000u64, 0u64, 0x101u64, "Rogue DR2 piggybacking"),
+        (
+            expected_hb,
+            0u64,
+            0x140003000u64,
+            0u64,
+            0x101u64,
+            "Rogue DR2 piggybacking",
+        ),
         // Rogue DR3 with authorized DR0
-        (expected_hb, 0u64, 0u64, 0x140004000u64, 0x101u64, "Rogue DR3 piggybacking"),
+        (
+            expected_hb,
+            0u64,
+            0u64,
+            0x140004000u64,
+            0x101u64,
+            "Rogue DR3 piggybacking",
+        ),
         // All DR0..3 occupied with rogue values
-        (expected_hb, 0x1000, 0x2000, 0x3000, 0x5555u64, "Saturated rogue DR1..3"),
+        (
+            expected_hb,
+            0x1000,
+            0x2000,
+            0x3000,
+            0x5555u64,
+            "Saturated rogue DR1..3",
+        ),
         // Rogue DR0 mismatch
-        (expected_hb.wrapping_add(1), 0u64, 0u64, 0u64, 0x1u64, "Rogue DR0 off-by-one"),
+        (
+            expected_hb.wrapping_add(1),
+            0u64,
+            0u64,
+            0u64,
+            0x1u64,
+            "Rogue DR0 off-by-one",
+        ),
         // Completely foreign DR0
-        (0xDEADBEEFu64, 0u64, 0u64, 0u64, 0x1u64, "Foreign DR0 address"),
+        (
+            0xDEADBEEFu64,
+            0u64,
+            0u64,
+            0u64,
+            0x1u64,
+            "Foreign DR0 address",
+        ),
     ];
 
     for &(dr0, dr1, dr2, dr3, dr7, desc) in &rogue_permutations {
@@ -595,13 +676,12 @@ fn test_challenge_f4_uninitialized_key_zero_boundary() {
     ptrs.ContextRecord = &mut ctx;
 
     let phase4_detected = unsafe { anti_debug::handle_debug_exception(&mut ptrs) };
-    // Phase 4 sees Dr0..3 == 0 and TF == 0, returns false.
-    assert!(!phase4_detected);
-
-    // But Phase 5 TinyVM check with Dr7 = 1 and Key = 0:
-    // Expected = 0. TinyVM check: (Dr7 == 0) || (Dr0 == Expected)
-    // Here Dr0 = 0 and Expected = 0.
-    // However, when vm_key is initialized to non-zero, expected_heartbeat is non-zero.
+    // Hardened Phase 4 (GAP-2): detects anomalous Dr7 != 0 (non-reserved bit) even when Dr0..3 == 0!
+    assert!(
+        phase4_detected,
+        "Active Dr7 = 1 with key == 0 and Dr0 == 0 must be intercepted by Phase 4"
+    );
+    assert_eq!(ctx.Dr7, 0, "Anomalous Dr7 must be sanitized to 0");
 }
 
 /// Adversarial Challenge: Exhaustive EFlags 32-bit noise fuzzing
@@ -614,10 +694,22 @@ fn test_challenge_f4_eflags_noise_permutation() {
     let _guard = GlobalStateIsolationGuard::capture();
 
     let noise_patterns: [u32; 16] = [
-        0x0000_0000, 0x0000_0001, 0x0000_0002, 0x0000_0004,
-        0x0000_0010, 0x0000_0040, 0x0000_0080, 0x0000_0200,
-        0x0000_0400, 0x0000_0800, 0x0001_0000, 0x0002_0000,
-        0x0004_0000, 0x0008_0000, 0x0010_0000, 0x0020_0000,
+        0x0000_0000,
+        0x0000_0001,
+        0x0000_0002,
+        0x0000_0004,
+        0x0000_0010,
+        0x0000_0040,
+        0x0000_0080,
+        0x0000_0200,
+        0x0000_0400,
+        0x0000_0800,
+        0x0001_0000,
+        0x0002_0000,
+        0x0004_0000,
+        0x0008_0000,
+        0x0010_0000,
+        0x0020_0000,
     ];
 
     for &noise in &noise_patterns {
@@ -625,24 +717,13 @@ fn test_challenge_f4_eflags_noise_permutation() {
         let eflags_tf_on = noise | 0x100;
         POISON_SEED.store(0, Ordering::SeqCst);
 
-        let (mut ctx, mut record, mut ptrs) = create_synthetic_pointers(
-            0x140001000,
-            0x7FFF0000,
-            eflags_tf_on,
-            0,
-            0,
-            0,
-            0,
-            0,
-        );
+        let (mut ctx, mut record, mut ptrs) =
+            create_synthetic_pointers(0x140001000, 0x7FFF0000, eflags_tf_on, 0, 0, 0, 0, 0);
         ptrs.ExceptionRecord = &mut record;
         ptrs.ContextRecord = &mut ctx;
 
         let detected = unsafe { anti_debug::handle_debug_exception(&mut ptrs) };
-        assert!(
-            detected,
-            "TF=1 with noise 0x{noise:08X} was not detected!"
-        );
+        assert!(detected, "TF=1 with noise 0x{noise:08X} was not detected!");
         assert_eq!(
             ctx.EFlags & 0x100,
             0,
@@ -653,16 +734,8 @@ fn test_challenge_f4_eflags_noise_permutation() {
         let eflags_tf_off = noise & !0x100;
         POISON_SEED.store(0, Ordering::SeqCst);
 
-        let (mut ctx_off, mut record_off, mut ptrs_off) = create_synthetic_pointers(
-            0x140001000,
-            0x7FFF0000,
-            eflags_tf_off,
-            0,
-            0,
-            0,
-            0,
-            0,
-        );
+        let (mut ctx_off, mut record_off, mut ptrs_off) =
+            create_synthetic_pointers(0x140001000, 0x7FFF0000, eflags_tf_off, 0, 0, 0, 0, 0);
         ptrs_off.ExceptionRecord = &mut record_off;
         ptrs_off.ContextRecord = &mut ctx_off;
 
@@ -713,6 +786,7 @@ fn prop_adversarial_single_step_full_spectrum_oracle() {
             let is_tf = (input.eflags & 0x100) != 0;
             let is_heartbeat = expected_hb != 0
                 && input.dr7 != 0
+                && (input.dr7 & 0x2000) == 0
                 && input.dr0 == expected_hb
                 && input.dr1 == 0
                 && input.dr2 == 0
@@ -791,9 +865,8 @@ fn test_challenge_f4_dr0_single_bit_flips_exhaustive_64() {
     let expected_hb = (vm_key as u64).wrapping_mul(0x13371337);
 
     // Baseline: exact match must pass
-    let (mut ctx_base, mut rec_base, mut ptrs_base) = create_synthetic_pointers(
-        0x140001000, 0x7FFF0000, 0x202, expected_hb, 0, 0, 0, 1,
-    );
+    let (mut ctx_base, mut rec_base, mut ptrs_base) =
+        create_synthetic_pointers(0x140001000, 0x7FFF0000, 0x202, expected_hb, 0, 0, 0, 1);
     ptrs_base.ExceptionRecord = &mut rec_base;
     ptrs_base.ContextRecord = &mut ctx_base;
     POISON_SEED.store(0, Ordering::SeqCst);
@@ -881,7 +954,12 @@ fn prop_challenge_f3_reentrancy_arbitrary_sequences() {
                         let mut executed = 0;
                         let mut rejections = 0;
 
-                        fn rec_exec(cur: usize, tgt: usize, ex: &mut usize, rej: &mut usize) -> i32 {
+                        fn rec_exec(
+                            cur: usize,
+                            tgt: usize,
+                            ex: &mut usize,
+                            rej: &mut usize,
+                        ) -> i32 {
                             let _g = match VehReentrancyGuard::enter() {
                                 Ok(g) => g,
                                 Err(_) => {
@@ -931,7 +1009,10 @@ fn test_challenge_f4_defense_in_depth_phase5_fallback() {
     let drx_integrity = execute_drx_tinyvm_oracle(0, 0, vm_key as u64);
     assert!(is_tf, "TF must evaluate to true");
     // Phase 5 will poison because is_tf is true:
-    assert!(is_tf || !drx_integrity, "Phase 5 fallback must poison context when TF is set!");
+    assert!(
+        is_tf || !drx_integrity,
+        "Phase 5 fallback must poison context when TF is set!"
+    );
 
     // Defense In Depth Scenario 2: Rogue hardware breakpoint Dr0 != expected, Dr7 != 0
     let rogue_dr0 = 0xDEAD1234_u64;
@@ -947,5 +1028,8 @@ fn test_challenge_f4_defense_in_depth_phase5_fallback() {
     let drx_integrity_auth = execute_drx_tinyvm_oracle(1, expected_hb, vm_key as u64);
     assert!(!is_tf_no);
     assert!(drx_integrity_auth);
-    assert!(!(is_tf_no || !drx_integrity_auth), "Phase 5 must accept authorized heartbeat cleanly!");
+    assert!(
+        !(is_tf_no || !drx_integrity_auth),
+        "Phase 5 must accept authorized heartbeat cleanly!"
+    );
 }

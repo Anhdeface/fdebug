@@ -16,8 +16,8 @@ use verification_suite::protector::global_state::{self, POISON_SEED};
 use verification_suite::protector::pe_integrity::{self, INTEGRITY_TOKEN};
 use verification_suite::protector::seed_orchestrator::{
     self, get_dynamic_seed, get_dynamic_seed_u8, get_hardened_seed_u8, reconstruct,
-    SeedOrchestrator, DOMAIN_INTEGRITY, DOMAIN_POISON, DOMAIN_THREAT,
-    EXPECTED_POISON_MASK, GOLDEN_INTEGRITY_TOKEN, GOLDEN_RATIO_32, MURMUR3_C1, MURMUR3_C2,
+    SeedOrchestrator, DOMAIN_INTEGRITY, DOMAIN_POISON, DOMAIN_THREAT, EXPECTED_POISON_MASK,
+    GOLDEN_INTEGRITY_TOKEN, GOLDEN_RATIO_32, MURMUR3_C1, MURMUR3_C2,
 };
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -56,7 +56,10 @@ impl TestLcg {
     }
 
     fn next_u32(&mut self) -> u32 {
-        self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.state = self
+            .state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.state >> 32) as u32
     }
 
@@ -88,9 +91,20 @@ fn test_adversarial_u8_pairwise_byte_cancellation_elimination() {
     let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
     let test_seeds = [
-        0x00000000u32, 0x00000001, 0xFFFFFFFF, 0x80000000, 0x12345678,
-        0x9E3779B9, 0x85EBCA6B, 0xC2B2AE35, 0xCAFEBABE, 0xDEADBEEF,
-        0x5A5A5A5A, 0xA5A5A5A5, 0x1337BEEF, 0x01020408,
+        0x00000000u32,
+        0x00000001,
+        0xFFFFFFFF,
+        0x80000000,
+        0x12345678,
+        0x9E3779B9,
+        0x85EBCA6B,
+        0xC2B2AE35,
+        0xCAFEBABE,
+        0xDEADBEEF,
+        0x5A5A5A5A,
+        0xA5A5A5A5,
+        0x1337BEEF,
+        0x01020408,
     ];
 
     let lane_pairs = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
@@ -111,7 +125,9 @@ fn test_adversarial_u8_pairwise_byte_cancellation_elimination() {
                 }
 
                 // Hardened projection check
-                if SeedOrchestrator::project_u8_hardened(base_seed) == SeedOrchestrator::project_u8_hardened(perturbed_seed) {
+                if SeedOrchestrator::project_u8_hardened(base_seed)
+                    == SeedOrchestrator::project_u8_hardened(perturbed_seed)
+                {
                     hardened_collisions += 1;
                 }
             }
@@ -159,7 +175,8 @@ fn test_adversarial_u8_ker_pi_nullspace_stress() {
         let k1 = (rng.next_u32() & 0xFF) as u8;
         let k2 = (rng.next_u32() & 0xFF) as u8;
         let k3 = k0 ^ k1 ^ k2; // Invariant: k0 ^ k1 ^ k2 ^ k3 == 0
-        let kernel_vector = (k0 as u32) | ((k1 as u32) << 8) | ((k2 as u32) << 16) | ((k3 as u32) << 24);
+        let kernel_vector =
+            (k0 as u32) | ((k1 as u32) << 8) | ((k2 as u32) << 16) | ((k3 as u32) << 24);
 
         if kernel_vector == 0 {
             continue;
@@ -176,7 +193,10 @@ fn test_adversarial_u8_ker_pi_nullspace_stress() {
         }
     }
 
-    assert_eq!(legacy_cancellations, sample_count, "Legacy projection must cancel 100% in Ker(pi)");
+    assert_eq!(
+        legacy_cancellations, sample_count,
+        "Legacy projection must cancel 100% in Ker(pi)"
+    );
 
     let hardened_collision_rate = (hardened_collisions as f64) / (sample_count as f64);
     // Ideal collision rate: 1/256 = 0.00390625. Bound check [0.0025, 0.0055]
@@ -211,7 +231,8 @@ fn test_adversarial_u8_uniform_distribution_and_entropy() {
         assert!(
             count > 0,
             "Bucket coverage failure: byte {:#04X} was never produced in {} samples",
-            byte_val, num_samples
+            byte_val,
+            num_samples
         );
     }
 
@@ -301,12 +322,21 @@ fn test_adversarial_dynamic_coupling_threat_score() {
 
     for score in 1u32..=500u32 {
         let evaluated = SeedOrchestrator::evaluate_dynamic_seed(score, 0);
-        assert_ne!(evaluated, 0, "Evaluated seed must never be zero for score {}", score);
-        assert_ne!(evaluated, base_seed, "Evaluated seed must diverge from base for score {}", score);
+        assert_ne!(
+            evaluated, 0,
+            "Evaluated seed must never be zero for score {}",
+            score
+        );
+        assert_ne!(
+            evaluated, base_seed,
+            "Evaluated seed must diverge from base for score {}",
+            score
+        );
         assert!(
             observed_seeds.insert(evaluated),
             "Collision detected in threat score mapping for score {}: seed {:#010X}",
-            score, evaluated
+            score,
+            evaluated
         );
     }
 }
@@ -365,10 +395,27 @@ fn test_adversarial_symmetric_64bit_token_resilience_exhaustive() {
 
     // 1. Boundary & structural corner cases
     let mut test_patterns = vec![
-        0x00000001u32, 0x00000002, 0x00000042, 0x00000100, 0x0000FFFF,
-        0x00010000, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF,
-        0x55555555, 0xAAAAAAAA, 0x0F0F0F0F, 0xF0F0F0F0, 0x00FF00FF, 0xFF00FF00,
-        GOLDEN_RATIO_32, MURMUR3_C1, MURMUR3_C2, 0x61C88647, 0xDEADBEEF, 0xCAFEBABE,
+        0x00000001u32,
+        0x00000002,
+        0x00000042,
+        0x00000100,
+        0x0000FFFF,
+        0x00010000,
+        0x7FFFFFFF,
+        0x80000000,
+        0xFFFFFFFF,
+        0x55555555,
+        0xAAAAAAAA,
+        0x0F0F0F0F,
+        0xF0F0F0F0,
+        0x00FF00FF,
+        0xFF00FF00,
+        GOLDEN_RATIO_32,
+        MURMUR3_C1,
+        MURMUR3_C2,
+        0x61C88647,
+        0xDEADBEEF,
+        0xCAFEBABE,
     ];
 
     // Add range 1..=10,000
@@ -397,26 +444,35 @@ fn test_adversarial_symmetric_64bit_token_resilience_exhaustive() {
         if eval_seed == base_seed {
             cancellation_count += 1;
         }
-        assert_ne!(eval_seed, 0, "Dynamic seed must never be zero for symmetric token {:#018X}", symmetric_token);
+        assert_ne!(
+            eval_seed, 0,
+            "Dynamic seed must never be zero for symmetric token {:#018X}",
+            symmetric_token
+        );
 
         // Test arx_fold_token64
         let folded_poison = SeedOrchestrator::arx_fold_token64(symmetric_token, DOMAIN_POISON);
-        let folded_integrity = SeedOrchestrator::arx_fold_token64(symmetric_token, DOMAIN_INTEGRITY);
+        let folded_integrity =
+            SeedOrchestrator::arx_fold_token64(symmetric_token, DOMAIN_INTEGRITY);
         if folded_poison == 0 || folded_integrity == 0 {
             fold_degenerate_count += 1;
         }
     }
 
     assert_eq!(
-        cancellation_count, 0,
+        cancellation_count,
+        0,
         "Symmetric 64-bit tokens cancelled out to base seed in {} / {} cases!",
-        cancellation_count, test_patterns.len()
+        cancellation_count,
+        test_patterns.len()
     );
 
     assert_eq!(
-        fold_degenerate_count, 0,
+        fold_degenerate_count,
+        0,
         "ARX token folding collapsed to zero in {} / {} cases!",
-        fold_degenerate_count, test_patterns.len()
+        fold_degenerate_count,
+        test_patterns.len()
     );
 }
 
@@ -438,7 +494,10 @@ fn test_adversarial_deep_math_probe_rotation_fixed_point_absence() {
         let rotated = x.rotate_right(7);
         let diff = rotated.wrapping_sub(x);
         if diff == target_diff {
-            panic!("Found fixed point X = {:#010X} satisfying X.ror(7) - X == GOLDEN_RATIO_32!", x);
+            panic!(
+                "Found fixed point X = {:#010X} satisfying X.ror(7) - X == GOLDEN_RATIO_32!",
+                x
+            );
         }
         let distance = (diff ^ target_diff).count_ones();
         if distance < min_diff {
@@ -447,7 +506,10 @@ fn test_adversarial_deep_math_probe_rotation_fixed_point_absence() {
     }
 
     // Min Hamming distance must be >= 1 (no exact match found)
-    assert!(min_diff >= 1, "Deep math probe confirms no trivial fixed points");
+    assert!(
+        min_diff >= 1,
+        "Deep math probe confirms no trivial fixed points"
+    );
 }
 
 // ============================================================================
@@ -545,7 +607,9 @@ fn test_adversarial_concurrency_stress_hammer() {
     running.store(false, Ordering::Release);
 
     for handle in handles {
-        handle.join().expect("Worker thread panicked during concurrency hammer");
+        handle
+            .join()
+            .expect("Worker thread panicked during concurrency hammer");
     }
 
     let completed_ops = total_operations.load(Ordering::Acquire);
@@ -556,13 +620,24 @@ fn test_adversarial_concurrency_stress_hammer() {
         completed_ops, zero_seeds
     );
 
-    assert!(completed_ops > 100_000, "Expected at least 100,000 concurrent ops, got {}", completed_ops);
-    assert_eq!(zero_seeds, 0, "Zero seed detected during concurrency hammer!");
+    assert!(
+        completed_ops > 100_000,
+        "Expected at least 100,000 concurrent ops, got {}",
+        completed_ops
+    );
+    assert_eq!(
+        zero_seeds, 0,
+        "Zero seed detected during concurrency hammer!"
+    );
 }
 
 fn s1_eval(rng: &mut TestLcg) -> u32 {
     let s = SeedOrchestrator::reconstruct();
-    if s == 0 { rng.next_u32() } else { s }
+    if s == 0 {
+        rng.next_u32()
+    } else {
+        s
+    }
 }
 
 /// 3.2: Ultra-Low Latency Benchmark (< 10ns per evaluation)
@@ -593,7 +668,9 @@ fn test_adversarial_latency_benchmark_under_10ns() {
 
     println!(
         "Latency Benchmark: {} iterations in {:.3} ms => {:.3} ns / evaluation",
-        iterations, elapsed.as_secs_f64() * 1000.0, mean_nanos
+        iterations,
+        elapsed.as_secs_f64() * 1000.0,
+        mean_nanos
     );
 
     assert!(

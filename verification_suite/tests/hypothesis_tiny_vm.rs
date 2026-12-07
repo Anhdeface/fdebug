@@ -23,12 +23,11 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use verification_suite::protector::{
-    encode_bytecode, vm_execute, TinyVm, VmOp,
-    global_state, pe_integrity,
+    encode_bytecode, global_state, pe_integrity, vm_execute, TinyVm, VmOp,
 };
 
-use verus_builtin_macros::verus;
 use verus_builtin::*;
+use verus_builtin_macros::verus;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 

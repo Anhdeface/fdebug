@@ -24,11 +24,11 @@ use arbitrary::Arbitrary;
 use bolero::check;
 use std::sync::Mutex;
 
-use verification_suite::protector::global_state::CONTEXT;
 use verification_suite::protector::enhanced_veh::validate_stack_frames;
+use verification_suite::protector::global_state::CONTEXT;
 
-use verus_builtin_macros::verus;
 use verus_builtin::*;
+use verus_builtin_macros::verus;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 

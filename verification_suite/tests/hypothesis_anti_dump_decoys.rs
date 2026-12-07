@@ -41,18 +41,20 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use verification_suite::protector::{
-    anti_dump::{self, clear_decoy_regions, handle_guard_page_violation, register_decoy_region, MAX_DECOY_REGIONS, DECOY_REGIONS},
+    anti_dump::{
+        self, clear_decoy_regions, handle_guard_page_violation, register_decoy_region,
+        DECOY_REGIONS, MAX_DECOY_REGIONS,
+    },
     global_state::{CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD},
 };
 
 use windows::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
-    PAGE_NOACCESS, PAGE_READWRITE, PAGE_GUARD,
+    VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
+    MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE,
 };
 
-use verus_builtin_macros::verus;
 use verus_builtin::*;
+use verus_builtin_macros::verus;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -230,7 +232,10 @@ fn test_hypothesis_f5_high_memory_overflow_counterexample() {
     let size = 0x2000usize;
     let fault_addr = base + 0x10;
 
-    assert!(register_decoy_region(base, size), "Decoy registration failed");
+    assert!(
+        register_decoy_region(base, size),
+        "Decoy registration failed"
+    );
 
     let (mut record, mut ctx, mut ep) = make_guard_page_exception(fault_addr);
     ep.ExceptionRecord = &mut record;
@@ -305,14 +310,7 @@ fn test_hypothesis_f6_decoy_trap_rearming_counterexample() {
 
     // 2. Simulate NT kernel MMU fault handling: kernel strips PAGE_GUARD, leaving naked PAGE_READWRITE
     let mut old_prot = PAGE_NOACCESS;
-    let prot_res = unsafe {
-        VirtualProtect(
-            page_ptr,
-            0x1000,
-            PAGE_READWRITE,
-            &mut old_prot,
-        )
-    };
+    let prot_res = unsafe { VirtualProtect(page_ptr, 0x1000, PAGE_READWRITE, &mut old_prot) };
     assert!(prot_res.is_ok(), "VirtualProtect simulation failed");
 
     // 3. Dispatch exception to handle_guard_page_violation
@@ -424,7 +422,10 @@ fn test_hypothesis_f7_panic_freedom_in_exception_context() {
 
     // 1. Null pointer
     let res_null = unsafe { handle_guard_page_violation(std::ptr::null_mut()) };
-    assert!(!res_null, "Null pointer must return false cleanly without panic");
+    assert!(
+        !res_null,
+        "Null pointer must return false cleanly without panic"
+    );
 
     // 2. Null ExceptionRecord
     let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
@@ -433,7 +434,10 @@ fn test_hypothesis_f7_panic_freedom_in_exception_context() {
         ContextRecord: &mut ctx,
     };
     let res_null_rec = unsafe { handle_guard_page_violation(&mut ep) };
-    assert!(!res_null_rec, "Null ExceptionRecord must return false cleanly");
+    assert!(
+        !res_null_rec,
+        "Null ExceptionRecord must return false cleanly"
+    );
 
     // 3. Truncated NumberParameters (< 2)
     let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
@@ -444,7 +448,10 @@ fn test_hypothesis_f7_panic_freedom_in_exception_context() {
         ContextRecord: &mut ctx,
     };
     let res_insufficient = unsafe { handle_guard_page_violation(&mut ep2) };
-    assert!(!res_insufficient, "NumberParameters < 2 must return false cleanly");
+    assert!(
+        !res_insufficient,
+        "NumberParameters < 2 must return false cleanly"
+    );
 }
 
 /// Feature F7 Test 4: Deadlock-Freedom Under Concurrency
@@ -526,8 +533,8 @@ fn test_hypothesis_f8_kuser_clock_torn_read_counterexample() {
 
     // Initial state: tick 0x00000001_FFFFFFFF
     kuser_cells[0] = 0xFFFF_FFFF; // LowPart
-    kuser_cells[1] = 1;           // High1Time
-    kuser_cells[2] = 1;           // High2Time
+    kuser_cells[1] = 1; // High1Time
+    kuser_cells[2] = 1; // High2Time
 
     let last_heartbeat = ((1u64) << 32) | 0xFFFF_FF00; // Recorded 255 ticks ago
 
@@ -535,9 +542,9 @@ fn test_hypothesis_f8_kuser_clock_torn_read_counterexample() {
     let baseline_low = kuser_cells[0] as u64; // 0xFFFFFFFF
 
     // Preemption: Kernel timer ISR increments InterruptTime/SystemTime
-    kuser_cells[2] = 2;          // S1: High2Time updated
+    kuser_cells[2] = 2; // S1: High2Time updated
     kuser_cells[0] = 0x00000010; // S2: LowPart updated
-    kuser_cells[1] = 2;          // S3: High1Time updated
+    kuser_cells[1] = 2; // S3: High1Time updated
 
     // Reader 1 resumes (anti_dump.rs:405): Reads High1Time
     let baseline_high = kuser_cells[1] as u64; // 2
@@ -552,7 +559,8 @@ fn test_hypothesis_f8_kuser_clock_torn_read_counterexample() {
     assert!(
         baseline_delta > threshold,
         "HYPOTHESIS-F8-CONFIRMED: Baseline unpatched read produced torn delta {} > threshold {}",
-        baseline_delta, threshold
+        baseline_delta,
+        threshold
     );
 
     // Canonical lock-free verification:
@@ -563,9 +571,8 @@ fn test_hypothesis_f8_kuser_clock_torn_read_counterexample() {
     assert_ne!(h1_sample, h2_sample);
 
     // Test live read_kuser_time_lock_free on memory buffer:
-    let lock_free_time = unsafe {
-        anti_dump::read_kuser_time_lock_free(kuser_cells.as_ptr() as usize)
-    };
+    let lock_free_time =
+        unsafe { anti_dump::read_kuser_time_lock_free(kuser_cells.as_ptr() as usize) };
     let clean_delta = lock_free_time.wrapping_sub(last_heartbeat);
 
     // Clean delta is 272 ticks, completely within normal execution threshold
@@ -626,7 +633,8 @@ fn prop_hypothesis_f5_decoy_interval_saturating_confinement() {
                 return;
             }
             let fault_addr = input.base + (input.fault_offset % span);
-            let saturating_hit = exec_point_contained_saturating(fault_addr, input.base, input.size);
+            let saturating_hit =
+                exec_point_contained_saturating(fault_addr, input.base, input.size);
 
             assert!(
                 saturating_hit,
@@ -658,7 +666,8 @@ fn prop_hypothesis_f6_multi_thread_decoy_trap_state_invariance() {
                     assert!(
                         exec_is_secure_trap_protection(prot),
                         "Thread {} accessed decoy in non-secure protection state: {:#X}",
-                        i, prot
+                        i,
+                        prot
                     );
                 }
             }
@@ -716,7 +725,8 @@ fn prop_hypothesis_kuser_clock_lock_free_consistency() {
 
             let h_before = input.initial_high;
             let l_before = 0xFFFF_FFFFu32;
-            let last_heartbeat = ((h_before as u64) << 32) | (l_before.saturating_sub(input.tick_advance as u32) as u64);
+            let last_heartbeat = ((h_before as u64) << 32)
+                | (l_before.saturating_sub(input.tick_advance as u32) as u64);
 
             let h_after = h_before.wrapping_add(1);
             let l_after = (input.post_rollover_low % 10_000) as u32;

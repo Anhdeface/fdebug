@@ -15,6 +15,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
+use verification_suite::bolero_harnesses::test_global_state::{
+    is_active_shard_ref, mix_seed_to_u64_ref,
+};
 use verification_suite::protector::{
     global_state::{
         self, get_shard_mask, initialize_veh_protection, recalculate_global_integrity,
@@ -23,9 +26,6 @@ use verification_suite::protector::{
     pe_integrity,
     seed_orchestrator::{get_dynamic_seed, get_dynamic_seed_u8},
     vm_execute, TinyVm, VmOp, ANTI_TRACE_CYCLE_THRESHOLD,
-};
-use verification_suite::bolero_harnesses::test_global_state::{
-    is_active_shard_ref, mix_seed_to_u64_ref,
 };
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -72,46 +72,44 @@ fn prop_adversarial_tinyvm_deep_vip_execution_past_vip3() {
     let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     initialize_veh_protection();
 
-    check!()
-        .with_arbitrary::<DeepVipInput>()
-        .for_each(|input| {
-            // Test depths from 4 up to 36 (well past VIP 3, crossing VIP 16 and VIP 32 boundaries)
-            let depth = 4 + (input.stream_depth % 33) as usize; // range 4..=36
+    check!().with_arbitrary::<DeepVipInput>().for_each(|input| {
+        // Test depths from 4 up to 36 (well past VIP 3, crossing VIP 16 and VIP 32 boundaries)
+        let depth = 4 + (input.stream_depth % 33) as usize; // range 4..=36
 
-            let mut plain_bc = Vec::with_capacity(depth + 2);
-            // VIP 0: rdtsc (pushes non-zero timestamp)
-            plain_bc.push(VmOp::op_rdtsc());
+        let mut plain_bc = Vec::with_capacity(depth + 2);
+        // VIP 0: rdtsc (pushes non-zero timestamp)
+        plain_bc.push(VmOp::op_rdtsc());
 
-            // VIP 1..depth-1: 1-byte opcodes strictly advancing VIP by 1
-            for vip in 1..depth {
-                if vip % 2 == 1 {
-                    plain_bc.push(VmOp::op_dup()); // duplicate stack top
-                } else {
-                    plain_bc.push(VmOp::op_add()); // add duplicate to top
-                }
+        // VIP 1..depth-1: 1-byte opcodes strictly advancing VIP by 1
+        for vip in 1..depth {
+            if vip % 2 == 1 {
+                plain_bc.push(VmOp::op_dup()); // duplicate stack top
+            } else {
+                plain_bc.push(VmOp::op_add()); // add duplicate to top
             }
+        }
 
-            // Final VIP: exit VM and return top of stack
-            plain_bc.push(VmOp::op_exit());
+        // Final VIP: exit VM and return top of stack
+        plain_bc.push(VmOp::op_exit());
 
-            let encoded = encode_bytecode_stream(&plain_bc, input.enc_key);
+        let encoded = encode_bytecode_stream(&plain_bc, input.enc_key);
 
-            // Execute TinyVM
-            let result = vm_execute(&encoded, input.enc_key, input.ctx_key);
+        // Execute TinyVM
+        let result = vm_execute(&encoded, input.enc_key, input.ctx_key);
 
-            // Invariant 1: Result must NEVER be 0 (op_trap sets exit_value to 0)
-            assert_ne!(
-                result, 0,
-                "TinyVM trapped (returned 0) on deep bytecode stream of depth {} (VIP > 3)",
-                depth
-            );
+        // Invariant 1: Result must NEVER be 0 (op_trap sets exit_value to 0)
+        assert_ne!(
+            result, 0,
+            "TinyVM trapped (returned 0) on deep bytecode stream of depth {} (VIP > 3)",
+            depth
+        );
 
-            // Invariant 2: Execution successfully crossed VIP 3, VIP 16, and VIP 32 boundaries
-            assert!(
-                plain_bc.len() >= 4,
-                "Bytecode stream length must be at least 4"
-            );
-        });
+        // Invariant 2: Execution successfully crossed VIP 3, VIP 16, and VIP 32 boundaries
+        assert!(
+            plain_bc.len() >= 4,
+            "Bytecode stream length must be at least 4"
+        );
+    });
 }
 
 /// Adversarial Challenge 1b: Verify rolling key bijectivity and lockstep state evolution
@@ -149,7 +147,8 @@ fn prop_adversarial_rolling_key_lockstep_synchronization() {
 
             for (vip, &raw_byte) in encoded.iter().enumerate() {
                 let pos_salt = (vip as u8).wrapping_mul(0x7);
-                let decoded_opcode = (raw_byte ^ enc_key ^ dec_state_key ^ token).wrapping_add(pos_salt);
+                let decoded_opcode =
+                    (raw_byte ^ enc_key ^ dec_state_key ^ token).wrapping_add(pos_salt);
                 decoded.push(decoded_opcode);
 
                 dec_state_key = dec_state_key.wrapping_add(raw_byte).wrapping_mul(0x1F);
@@ -159,12 +158,16 @@ fn prop_adversarial_rolling_key_lockstep_synchronization() {
                 // Invariant: Encoder and decoder state keys must match at EVERY SINGLE VIP STEP
                 assert_eq!(
                     enc_state_key, dec_state_key,
-                    "Rolling key desynchronized at VIP {}", vip
+                    "Rolling key desynchronized at VIP {}",
+                    vip
                 );
             }
 
             // Invariant: Decoded bytecode perfectly restores original plaintext
-            assert_eq!(&decoded, plain_bytes, "Rolling key roundtrip decoding mismatch");
+            assert_eq!(
+                &decoded, plain_bytes,
+                "Rolling key roundtrip decoding mismatch"
+            );
         });
 }
 
@@ -187,16 +190,16 @@ fn prop_adversarial_preemption_cycle_spike_boundaries() {
 
     // 1. Boundary tests at critical thresholds
     let boundary_deltas: [(u64, bool); 10] = [
-        (0, false),                   // Zero delta
-        (1, false),                   // Minimal delta
-        (50_000, false),              // Old broken threshold lower bound
-        (50_001, false),              // Old broken threshold trip point (FLAW-13)
-        (100_000, false),             // Typical OS thread preemption quantum
-        (200_000, false),             // Maximum typical thread switch overhead
-        (1_000_000, false),           // Heavy context switch / page fault
-        (1_999_999, false),           // Just below new threshold
-        (2_000_000, false),           // Exact threshold boundary (delta > 2,000,000 is FALSE)
-        (2_000_001, true),            // First cycle tripping debugger detection (delta > 2,000,000 is TRUE)
+        (0, false),         // Zero delta
+        (1, false),         // Minimal delta
+        (50_000, false),    // Old broken threshold lower bound
+        (50_001, false),    // Old broken threshold trip point (FLAW-13)
+        (100_000, false),   // Typical OS thread preemption quantum
+        (200_000, false),   // Maximum typical thread switch overhead
+        (1_000_000, false), // Heavy context switch / page fault
+        (1_999_999, false), // Just below new threshold
+        (2_000_000, false), // Exact threshold boundary (delta > 2,000,000 is FALSE)
+        (2_000_001, true),  // First cycle tripping debugger detection (delta > 2,000,000 is TRUE)
     ];
 
     for &(delta, should_trip) in &boundary_deltas {
@@ -207,7 +210,8 @@ fn prop_adversarial_preemption_cycle_spike_boundaries() {
 
         if should_trip {
             assert_eq!(
-                key, 0xAA ^ 0x55,
+                key,
+                0xAA ^ 0x55,
                 "Debugger single-stepping delta {} failed to trip key corruption",
                 delta
             );
@@ -241,7 +245,8 @@ fn prop_adversarial_preemption_cycle_spike_boundaries() {
             } else {
                 // Invariant for debugger tracing: key is strictly corrupted
                 assert_eq!(
-                    key, input.initial_key ^ 0x55,
+                    key,
+                    input.initial_key ^ 0x55,
                     "Debugger trace delta ({}) failed to corrupt key",
                     input.delta
                 );
@@ -259,51 +264,58 @@ fn prop_adversarial_preemption_cycle_spike_boundaries() {
 fn prop_adversarial_128_shard_exact_partition_conservation() {
     let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
-    check!()
-        .with_arbitrary::<u64>()
-        .for_each(|pair_map| {
-            let mut active_count = 0;
-            let mut decoy_count = 0;
+    check!().with_arbitrary::<u64>().for_each(|pair_map| {
+        let mut active_count = 0;
+        let mut decoy_count = 0;
 
-            // Test every pair (0..64)
-            for pair_idx in 0..64 {
-                let s0 = pair_idx * 2;
-                let s1 = pair_idx * 2 + 1;
+        // Test every pair (0..64)
+        for pair_idx in 0..64 {
+            let s0 = pair_idx * 2;
+            let s1 = pair_idx * 2 + 1;
 
-                let is_s0_active = is_active_shard_ref(s0, *pair_map);
-                let is_s1_active = is_active_shard_ref(s1, *pair_map);
+            let is_s0_active = is_active_shard_ref(s0, *pair_map);
+            let is_s1_active = is_active_shard_ref(s1, *pair_map);
 
-                // Pair-wise mutual exclusion: EXACTLY one shard per pair is Active
-                assert_ne!(
-                    is_s0_active, is_s1_active,
-                    "Pair {} failed mutual exclusion for pair_map {:#018X}",
-                    pair_idx, pair_map
-                );
+            // Pair-wise mutual exclusion: EXACTLY one shard per pair is Active
+            assert_ne!(
+                is_s0_active, is_s1_active,
+                "Pair {} failed mutual exclusion for pair_map {:#018X}",
+                pair_idx, pair_map
+            );
 
-                if is_s0_active { active_count += 1; } else { decoy_count += 1; }
-                if is_s1_active { active_count += 1; } else { decoy_count += 1; }
+            if is_s0_active {
+                active_count += 1;
+            } else {
+                decoy_count += 1;
             }
+            if is_s1_active {
+                active_count += 1;
+            } else {
+                decoy_count += 1;
+            }
+        }
 
-            // Invariant 1: Exactly 64 Active shards
-            assert_eq!(
-                active_count, 64,
-                "Active shard count violated: expected 64, got {}",
-                active_count
-            );
+        // Invariant 1: Exactly 64 Active shards
+        assert_eq!(
+            active_count, 64,
+            "Active shard count violated: expected 64, got {}",
+            active_count
+        );
 
-            // Invariant 2: Exactly 64 Decoy shards
-            assert_eq!(
-                decoy_count, 64,
-                "Decoy shard count violated: expected 64, got {}",
-                decoy_count
-            );
+        // Invariant 2: Exactly 64 Decoy shards
+        assert_eq!(
+            decoy_count, 64,
+            "Decoy shard count violated: expected 64, got {}",
+            decoy_count
+        );
 
-            // Invariant 3: Total shards identically 128
-            assert_eq!(
-                active_count + decoy_count, 128,
-                "Total shard conservation violated"
-            );
-        });
+        // Invariant 3: Total shards identically 128
+        assert_eq!(
+            active_count + decoy_count,
+            128,
+            "Total shard conservation violated"
+        );
+    });
 }
 
 /// Adversarial Challenge 3b: Verify 128-shard active/decoy conservation under multithreaded concurrent access.
@@ -313,86 +325,87 @@ fn prop_adversarial_128_shard_exact_partition_conservation() {
 fn prop_adversarial_128_shard_multithreaded_concurrency_stress() {
     let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
-    check!()
-        .with_arbitrary::<u8>()
-        .for_each(|_unused| {
-            initialize_veh_protection();
+    check!().with_arbitrary::<u8>().for_each(|_unused| {
+        initialize_veh_protection();
 
-            let seed = get_dynamic_seed();
-            let pair_map = mix_seed_to_u64_ref(seed);
+        let seed = get_dynamic_seed();
+        let pair_map = mix_seed_to_u64_ref(seed);
 
-            let thread_count = 8;
-            let iterations_per_thread = 500;
-            let barrier = Arc::new(Barrier::new(thread_count));
-            let mut handles = Vec::with_capacity(thread_count);
+        let thread_count = 8;
+        let iterations_per_thread = 500;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut handles = Vec::with_capacity(thread_count);
 
-            for thread_idx in 0..thread_count {
-                let b = Arc::clone(&barrier);
-                let handle = thread::spawn(move || {
-                    b.wait();
+        for thread_idx in 0..thread_count {
+            let b = Arc::clone(&barrier);
+            let handle = thread::spawn(move || {
+                b.wait();
 
-                    for iter in 0..iterations_per_thread {
-                        match thread_idx % 4 {
-                            0 => {
-                                // Writer thread: add suspicion
-                                global_state::add_suspicion(DetectionSeverity::Low);
-                            }
-                            1 => {
-                                // Reader thread: reconstruct threat score
-                                let score = global_state::reconstruct_threat_score();
-                                std::hint::black_box(score);
-                            }
-                            2 => {
-                                // Shard partition verification thread: verify 64/64 conservation
-                                let mut active = 0;
-                                let mut decoy = 0;
-                                for i in 0..128 {
-                                    if is_active_shard_ref(i, pair_map) {
-                                        active += 1;
-                                    } else {
-                                        decoy += 1;
-                                    }
-                                }
-                                assert_eq!(active, 64);
-                                assert_eq!(decoy, 64);
-                            }
-                            _ => {
-                                // Integrity validator thread
-                                let valid = global_state::validate_global_integrity();
-                                std::hint::black_box(valid);
-                            }
+                for iter in 0..iterations_per_thread {
+                    match thread_idx % 4 {
+                        0 => {
+                            // Writer thread: add suspicion
+                            global_state::add_suspicion(DetectionSeverity::Low);
                         }
-
-                        if iter % 100 == 0 {
-                            thread::yield_now();
+                        1 => {
+                            // Reader thread: reconstruct threat score
+                            let score = global_state::reconstruct_threat_score();
+                            std::hint::black_box(score);
+                        }
+                        2 => {
+                            // Shard partition verification thread: verify 64/64 conservation
+                            let mut active = 0;
+                            let mut decoy = 0;
+                            for i in 0..128 {
+                                if is_active_shard_ref(i, pair_map) {
+                                    active += 1;
+                                } else {
+                                    decoy += 1;
+                                }
+                            }
+                            assert_eq!(active, 64);
+                            assert_eq!(decoy, 64);
+                        }
+                        _ => {
+                            // Integrity validator thread
+                            let valid = global_state::validate_global_integrity();
+                            std::hint::black_box(valid);
                         }
                     }
-                });
-                handles.push(handle);
-            }
 
-            for handle in handles {
-                handle.join().expect("Concurrent stress thread panicked");
-            }
-
-            // Post-concurrency invariants:
-            // 1. Shard partition remains exactly 64 active / 64 decoy
-            let mut final_active = 0;
-            let mut final_decoy = 0;
-            for i in 0..128 {
-                if is_active_shard_ref(i, pair_map) {
-                    final_active += 1;
-                } else {
-                    final_decoy += 1;
+                    if iter % 100 == 0 {
+                        thread::yield_now();
+                    }
                 }
-            }
-            assert_eq!(final_active, 64, "Post-stress active shard count != 64");
-            assert_eq!(final_decoy, 64, "Post-stress decoy shard count != 64");
+            });
+            handles.push(handle);
+        }
 
-            // 2. Reconstructed threat score is finite and computable without panic
-            let final_score = global_state::reconstruct_threat_score();
-            assert!(final_score > 0, "Concurrent suspicion additions must be reflected in score");
-        });
+        for handle in handles {
+            handle.join().expect("Concurrent stress thread panicked");
+        }
+
+        // Post-concurrency invariants:
+        // 1. Shard partition remains exactly 64 active / 64 decoy
+        let mut final_active = 0;
+        let mut final_decoy = 0;
+        for i in 0..128 {
+            if is_active_shard_ref(i, pair_map) {
+                final_active += 1;
+            } else {
+                final_decoy += 1;
+            }
+        }
+        assert_eq!(final_active, 64, "Post-stress active shard count != 64");
+        assert_eq!(final_decoy, 64, "Post-stress decoy shard count != 64");
+
+        // 2. Reconstructed threat score is finite and computable without panic
+        let final_score = global_state::reconstruct_threat_score();
+        assert!(
+            final_score > 0,
+            "Concurrent suspicion additions must be reflected in score"
+        );
+    });
 }
 
 // ============================================================================
@@ -451,7 +464,8 @@ fn prop_adversarial_encode_bytecode_mathematical_bijectivity() {
             let _guard = VmGlobalStateGuard::new(input.token_byte, input.entropy_byte);
 
             // 1. Production encoder
-            let encoded = verification_suite::protector::tiny_vm::encode_bytecode(plain_bytes, input.enc_key);
+            let encoded =
+                verification_suite::protector::tiny_vm::encode_bytecode(plain_bytes, input.enc_key);
 
             // Invariant: Output length must strictly equal input length
             assert_eq!(encoded.len(), plain_bytes.len());
@@ -464,7 +478,8 @@ fn prop_adversarial_encode_bytecode_mathematical_bijectivity() {
 
             for (vip, &raw_byte) in encoded.iter().enumerate() {
                 let pos_salt = (vip as u8).wrapping_mul(0x7);
-                let val = (raw_byte ^ input.enc_key ^ dec_state_key ^ integrity_val).wrapping_add(pos_salt);
+                let val = (raw_byte ^ input.enc_key ^ dec_state_key ^ integrity_val)
+                    .wrapping_add(pos_salt);
                 decoded.push(val);
 
                 dec_state_key = dec_state_key.wrapping_add(raw_byte).wrapping_mul(0x1F);
@@ -473,7 +488,11 @@ fn prop_adversarial_encode_bytecode_mathematical_bijectivity() {
             }
 
             // Invariant: decode(encode(plain)) == plain
-            assert_eq!(&decoded, plain_bytes, "Bijectivity violated for length {}", len);
+            assert_eq!(
+                &decoded, plain_bytes,
+                "Bijectivity violated for length {}",
+                len
+            );
         });
 }
 
@@ -483,29 +502,33 @@ fn prop_adversarial_encode_bytecode_mathematical_bijectivity() {
 fn prop_adversarial_encode_bytecode_array_parity_and_bijectivity() {
     let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
-    check!()
-        .with_arbitrary::<(u8, u8, u8, u8)>()
-        .for_each(|&(enc_key, token, entropy, seed_pattern)| {
+    check!().with_arbitrary::<(u8, u8, u8, u8)>().for_each(
+        |&(enc_key, token, entropy, seed_pattern)| {
             let _guard = VmGlobalStateGuard::new(token, entropy);
 
             // Test N = 1 (single-byte)
             let p1 = [seed_pattern];
-            let arr_enc1 = verification_suite::protector::tiny_vm::encode_bytecode_array(&p1, enc_key);
+            let arr_enc1 =
+                verification_suite::protector::tiny_vm::encode_bytecode_array(&p1, enc_key);
             let vec_enc1 = verification_suite::protector::tiny_vm::encode_bytecode(&p1, enc_key);
             assert_eq!(&arr_enc1[..], vec_enc1.as_slice());
 
             // Test N = 2 (matches tls_callback_entry)
             let p2 = [seed_pattern, seed_pattern.wrapping_add(0x42)];
-            let arr_enc2 = verification_suite::protector::tiny_vm::encode_bytecode_array(&p2, enc_key);
+            let arr_enc2 =
+                verification_suite::protector::tiny_vm::encode_bytecode_array(&p2, enc_key);
             let vec_enc2 = verification_suite::protector::tiny_vm::encode_bytecode(&p2, enc_key);
             assert_eq!(&arr_enc2[..], vec_enc2.as_slice());
 
             // Test N = 28 (matches checkpoint_memory_integrity)
             let mut p28 = [0u8; 28];
             for i in 0..28 {
-                p28[i] = seed_pattern.wrapping_mul(i as u8 + 1).wrapping_add(i as u8 * 7);
+                p28[i] = seed_pattern
+                    .wrapping_mul(i as u8 + 1)
+                    .wrapping_add(i as u8 * 7);
             }
-            let arr_enc28 = verification_suite::protector::tiny_vm::encode_bytecode_array(&p28, enc_key);
+            let arr_enc28 =
+                verification_suite::protector::tiny_vm::encode_bytecode_array(&p28, enc_key);
             let vec_enc28 = verification_suite::protector::tiny_vm::encode_bytecode(&p28, enc_key);
             assert_eq!(&arr_enc28[..], vec_enc28.as_slice());
 
@@ -514,7 +537,8 @@ fn prop_adversarial_encode_bytecode_array_parity_and_bijectivity() {
             for i in 0..64 {
                 p64[i] = seed_pattern.wrapping_add(i as u8);
             }
-            let arr_enc64 = verification_suite::protector::tiny_vm::encode_bytecode_array(&p64, enc_key);
+            let arr_enc64 =
+                verification_suite::protector::tiny_vm::encode_bytecode_array(&p64, enc_key);
             let vec_enc64 = verification_suite::protector::tiny_vm::encode_bytecode(&p64, enc_key);
             assert_eq!(&arr_enc64[..], vec_enc64.as_slice());
 
@@ -523,10 +547,13 @@ fn prop_adversarial_encode_bytecode_array_parity_and_bijectivity() {
             for i in 0..256 {
                 p256[i] = seed_pattern.wrapping_mul(0x31).wrapping_add(i as u8);
             }
-            let arr_enc256 = verification_suite::protector::tiny_vm::encode_bytecode_array(&p256, enc_key);
-            let vec_enc256 = verification_suite::protector::tiny_vm::encode_bytecode(&p256, enc_key);
+            let arr_enc256 =
+                verification_suite::protector::tiny_vm::encode_bytecode_array(&p256, enc_key);
+            let vec_enc256 =
+                verification_suite::protector::tiny_vm::encode_bytecode(&p256, enc_key);
             assert_eq!(&arr_enc256[..], vec_enc256.as_slice());
-        });
+        },
+    );
 }
 
 /// Adversarial Challenge 4c: Verify zero heap allocation in `encode_bytecode_array`.
@@ -540,7 +567,8 @@ fn prop_adversarial_encode_bytecode_array_zero_allocation_guarantee() {
     let plain_stack = [0x55u8; 28];
     let plain_addr = plain_stack.as_ptr() as usize;
 
-    let encoded_stack = verification_suite::protector::tiny_vm::encode_bytecode_array(&plain_stack, 0xAA);
+    let encoded_stack =
+        verification_suite::protector::tiny_vm::encode_bytecode_array(&plain_stack, 0xAA);
     let encoded_addr = encoded_stack.as_ptr() as usize;
 
     // Both addresses must be within standard stack proximity (within 4096 bytes on thread stack)
@@ -552,14 +580,16 @@ fn prop_adversarial_encode_bytecode_array_zero_allocation_guarantee() {
     assert!(
         stack_distance < 4096,
         "Addresses should be adjacent stack frames: plain at {:#X}, encoded at {:#X}",
-        plain_addr, encoded_addr
+        plain_addr,
+        encoded_addr
     );
 
     // 2. High-frequency loop execution without allocator pressure
     // 50,000 iterations must execute in sub-millisecond range with zero allocations
     for i in 0..50_000u32 {
         let input = [((i ^ 0xA5) & 0xFF) as u8; 28];
-        let out = verification_suite::protector::tiny_vm::encode_bytecode_array(&input, (i & 0xFF) as u8);
+        let out =
+            verification_suite::protector::tiny_vm::encode_bytecode_array(&input, (i & 0xFF) as u8);
         std::hint::black_box(out);
     }
 }
@@ -574,8 +604,16 @@ fn prop_adversarial_tinyvm_full_execution_load_imm_lockstep() {
     check!()
         .with_arbitrary::<(u8, u64, u64, u64)>()
         .for_each(|&(enc_key, ctx_key, imm1, imm2)| {
-            let imm1_safe = if imm1 == 0 { 0x1234_5678_9ABC_DEF0 } else { imm1 };
-            let imm2_safe = if imm2 == 0 { 0x0FED_CBA9_8765_4321 } else { imm2 };
+            let imm1_safe = if imm1 == 0 {
+                0x1234_5678_9ABC_DEF0
+            } else {
+                imm1
+            };
+            let imm2_safe = if imm2 == 0 {
+                0x0FED_CBA9_8765_4321
+            } else {
+                imm2
+            };
 
             let mut plain = Vec::with_capacity(20);
             plain.push(VmOp::op_load_imm());
@@ -597,4 +635,3 @@ fn prop_adversarial_tinyvm_full_execution_load_imm_lockstep() {
             );
         });
 }
-

@@ -2,7 +2,7 @@
 
 ## 1. Architectural Overview and Philosophy
 
-The `fdebug` protection engine (Cargo package `fuckDebug` v0.2.4) is a user-mode software protection and anti-analysis framework engineered specifically for 64-bit Windows platforms (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`). The framework implements defensive mechanisms across five concentric layers, integrating physical hardware entropy derivation, sharded PE image integrity verification, low-level exception dispatching, indirect system call invocations, bytecode virtualization, and a decentralized suspicion state machine.
+The `fdebug` protection engine (Cargo package `fuckDebug` v0.3.0) is a user-mode software protection and anti-analysis framework engineered specifically for 64-bit Windows platforms (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`). The framework implements defensive mechanisms across five concentric layers, integrating physical hardware entropy derivation, sharded PE image integrity verification, low-level exception dispatching, indirect system call invocations, bytecode virtualization, and a decentralized suspicion state machine.
 
 ### 1.1 The Concentric Defense Model
 
@@ -230,9 +230,9 @@ Three entropy shards are sampled:
 Shard 1: Build Seed (b)       Shard 2: Hardware (h)         Shard 3: PE Hash (p)
          |                             |                             |
          v                             v                             v
-[Pipeline 1: Additive]       [Pipeline 2: Coprime Mult]    [Pipeline 3: Rotational]
- s1 = b + 0x61C88647           s2 = ((h ^ 0x85EBCA6B)        s3 = (p <<< 13)
-       (mod 2^32)                   * 0x9E3779B9) (mod 2^32)      + 0xC2B2AE35 (mod 2^32)
+[Pipeline 1: Rot/Add/Diff]   [Pipeline 2: Mult/Diff]       [Pipeline 3: Gray/Rot/Diff]
+ s1_a = (b <<< 1)+0x61C88647  s2_a = (h^0x85EBCA6B)*G       p0 = p^(p>>1); s3_a=(p0<<<14)+C2
+ s1   = fold_mul(s1_a, C2)    s2   = fold_mul(s2_a, C2)     s3 = fold_mul(s3_a, 0x61C88647)
          |                             |                             |
          +--------------+--------------+                             |
                         |                                            |
@@ -242,26 +242,23 @@ Shard 1: Build Seed (b)       Shard 2: Hardware (h)         Shard 3: PE Hash (p)
                         +----------------------+---------------------+
                                                |
                                                v
-                               (s1 XOR s2) + s3 (mod 2^32)
-                                               |
-                                               v
-                                        Recomposed Seed
+                              combined = (s1 XOR s2) + s3 (mod 2^32)
+                              recomposed = combined ^ (combined >> 16)
 ```
 
 #### Mathematical Formulation
 $$\begin{aligned}
-s_1 &= (b \boxplus \text{FIBONACCI\_HASH\_32}) \pmod{2^{32}} = (b \boxplus 0x61C88647) \pmod{2^{32}} \\
-s_2 &= ((h \oplus \text{MURMUR3\_C1}) \odot \text{GOLDEN\_RATIO\_32}) \pmod{2^{32}} = ((h \oplus 0x85EBCA6B) \odot 0x9E3779B9) \pmod{2^{32}} \\
-s_3 &= ((p \lll 13) \boxplus \text{MURMUR3\_C2}) \pmod{2^{32}} = ((p \lll 13) \boxplus 0xC2B2AE35) \pmod{2^{32}} \\
-S_{\text{recomposed}} &= ((s_1 \oplus s_2) \boxplus s_3) \pmod{2^{32}}
+s_{1a} &= ((b \lll 1) \boxplus 0x61C88647) \pmod{2^{32}}, \quad s_1 = ((s_{1a} \oplus ((s_{1a} \gg 15) \ll 1)) \odot 0xC2B2AE35) \pmod{2^{32}} \\
+s_{2a} &= ((h \oplus 0x85EBCA6B) \odot 0x9E3779B9) \pmod{2^{32}}, \quad s_2 = ((s_{2a} \oplus ((s_{2a} \gg 16) \ll 1)) \odot 0xC2B2AE35) \pmod{2^{32}} \\
+p_0 &= p \oplus (p \gg 1), \quad s_{3a} = ((p_0 \lll 14) \boxplus 0xC2B2AE35) \pmod{2^{32}}, \quad s_3 = ((s_{3a} \oplus ((s_{3a} \gg 15) \ll 1)) \odot 0x61C88647) \pmod{2^{32}} \\
+S_{\text{combined}} &= ((s_1 \oplus s_2) \boxplus s_3) \pmod{2^{32}}, \quad S_{\text{recomposed}} = S_{\text{combined}} \oplus (S_{\text{combined}} \gg 16)
 \end{aligned}$$
 
 #### Cryptanalytic Properties
-- **Resistance to Linear XOR Cancellation**: Simple symmetric XOR combinations ($\bigoplus x_i$) are vulnerable to cancellation under identical perturbations ($\Delta \oplus \Delta = 0$). By applying modular addition in $s_1$, odd coprime multiplication in $s_2$, and bitwise rotation in $s_3$, any simultaneous differential perturbation $(h \oplus \Delta, p \oplus \Delta)$ produces strictly divergent recomposed outputs:
-  $$\text{hardened\_recompose}(b, h \oplus \Delta, p \oplus \Delta) \neq \text{hardened\_recompose}(b, h, p) \quad \forall \Delta \neq 0$$
+- **Resistance to Linear XOR & MSB Differential Cancellation (`GAP-12`)**: Simple symmetric XOR combinations ($\bigoplus x_i$) cancel under identical perturbations ($\Delta \oplus \Delta = 0$), and pure upward-carrying addition/multiplication preserves bit-31 linearity. Downward bit diffusion (`x ^ ((x >> k) << 1)`, `p ^ (p >> 1)`, and `combined ^ (combined >> 16)`) combined with distinct odd multipliers preserves per-shard bijectivity while breaking simultaneous symmetric (`0x5A5A5A5A`) and MSB (`0x80000000`, `(0x80000000, 0x00040000)`) cancellations universally across $\mathbb{Z}_{2^{32}}^3$.
 - **Zero-Sum Collapse Resistance**: If all input shards are zero $(0, 0, 0)$, the pipelines evaluate to:
-  $$s_1 = 0x61C88647, \quad s_2 = 0x960E185D, \quad s_3 = 0xC2B2AE35$$
-  $$(s_1 \oplus s_2) \boxplus s_3 = 0xF7C69E14 \boxplus 0xC2B2AE35 = 0xC5AFC6F9 \neq 0$$
+  $$s_1 = 0x5FC9EFE9, \quad s_2 = 0xAB20FA5B, \quad s_3 = 0x81DA3CB9$$
+  $$S_{\text{combined}} = (s_1 \oplus s_2) \boxplus s_3 = 0xF4E915B2 \boxplus 0x81DA3CB9 = 0x76C3526B, \quad S_{\text{recomposed}} = 0x76C324A8 \neq 0$$
 
 ### 3.2 Pure Bijective Fixed-Point-Free Key Derivation Function
 

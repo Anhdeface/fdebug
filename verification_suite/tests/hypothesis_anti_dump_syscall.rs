@@ -63,8 +63,8 @@ use std::sync::Mutex;
 
 use verification_suite::protector::anti_dump::{self, SYSCALL_STACK_RESERVED_BYTES};
 
-use verus_builtin_macros::verus;
 use verus_builtin::*;
+use verus_builtin_macros::verus;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -252,7 +252,11 @@ fn test_hypothesis_f9_callee_entry_stack_alignment_counterexample() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let initial_rsp = 0x0000_7FFF_FFFF_0000usize;
-    assert_eq!(initial_rsp % 16, 0, "Initial compiler RSP must be 16-byte aligned");
+    assert_eq!(
+        initial_rsp % 16,
+        0,
+        "Initial compiler RSP must be 16-byte aligned"
+    );
 
     let reserved = anti_dump::SYSCALL_STACK_RESERVED_BYTES;
     let rsp_pre_call = initial_rsp.wrapping_sub(reserved);
@@ -315,8 +319,10 @@ fn test_hypothesis_f9_shadow_space_scrubbing_specification() {
     }
 
     // Verify unscrubbed state contains pointer leak
-    let unscrubbed_20 = unsafe { std::ptr::read_unaligned(stack_frame.as_ptr().add(0x20) as *const u64) };
-    let unscrubbed_28 = unsafe { std::ptr::read_unaligned(stack_frame.as_ptr().add(0x28) as *const u64) };
+    let unscrubbed_20 =
+        unsafe { std::ptr::read_unaligned(stack_frame.as_ptr().add(0x20) as *const u64) };
+    let unscrubbed_28 =
+        unsafe { std::ptr::read_unaligned(stack_frame.as_ptr().add(0x28) as *const u64) };
     assert_eq!(unscrubbed_20, dummy_p_old);
     assert_eq!(unscrubbed_28, dummy_p_old);
 
@@ -326,8 +332,10 @@ fn test_hypothesis_f9_shadow_space_scrubbing_specification() {
         std::ptr::write_unaligned(stack_frame.as_mut_ptr().add(0x28) as *mut u64, 0u64);
     }
 
-    let scrubbed_20 = unsafe { std::ptr::read_unaligned(stack_frame.as_ptr().add(0x20) as *const u64) };
-    let scrubbed_28 = unsafe { std::ptr::read_unaligned(stack_frame.as_ptr().add(0x28) as *const u64) };
+    let scrubbed_20 =
+        unsafe { std::ptr::read_unaligned(stack_frame.as_ptr().add(0x20) as *const u64) };
+    let scrubbed_28 =
+        unsafe { std::ptr::read_unaligned(stack_frame.as_ptr().add(0x28) as *const u64) };
     assert_eq!(scrubbed_20, 0, "Param 5 slot must be scrubbed to 0");
     assert_eq!(scrubbed_28, 0, "Param 6 slot must be scrubbed to 0");
 }
@@ -343,10 +351,10 @@ fn test_hypothesis_f10_edr_64bit_detour_hook_counterexample() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let mut edr_hook = vec![
-        0x48, 0xB8,                         // mov rax, imm64
-        0x34, 0x12, 0x00, 0x80,             // Lower 32 bits: 0x80001234 (>= 0x1000)
-        0xFA, 0x7F, 0x00, 0x00,             // Upper 32 bits: 0x00007FFA
-        0xFF, 0xE0,                         // jmp rax
+        0x48, 0xB8, // mov rax, imm64
+        0x34, 0x12, 0x00, 0x80, // Lower 32 bits: 0x80001234 (>= 0x1000)
+        0xFA, 0x7F, 0x00, 0x00, // Upper 32 bits: 0x00007FFA
+        0xFF, 0xE0, // jmp rax
     ];
     edr_hook.extend_from_slice(&[0x90; 20]); // padding
 
@@ -432,31 +440,31 @@ fn test_hypothesis_f10_canonical_nt_protect_stub_roundtrip() {
         (
             0x50,
             &[
-                0x4C, 0x8B, 0xD1,       // mov r10, rcx
+                0x4C, 0x8B, 0xD1, // mov r10, rcx
                 0xB8, 0x50, 0x00, 0x00, 0x00, // mov eax, 0x50
-                0x0F, 0x05,             // syscall
-                0xC3,                   // ret
+                0x0F, 0x05, // syscall
+                0xC3, // ret
             ],
         ),
         // Case 2: Standard NtTerminateProcess (SSN = 0x2C = 44)
         (
             0x2C,
             &[
-                0x4C, 0x8B, 0xD1,       // mov r10, rcx
+                0x4C, 0x8B, 0xD1, // mov r10, rcx
                 0xB8, 0x2C, 0x00, 0x00, 0x00, // mov eax, 0x2C
-                0x0F, 0x05,             // syscall
-                0xC3,                   // ret
+                0x0F, 0x05, // syscall
+                0xC3, // ret
             ],
         ),
         // Case 3: Preamble hotpatch padding (2 bytes: 8B FF mov edi, edi)
         (
             0x18,
             &[
-                0x8B, 0xFF,             // mov edi, edi
-                0x4C, 0x8B, 0xD1,       // mov r10, rcx
+                0x8B, 0xFF, // mov edi, edi
+                0x4C, 0x8B, 0xD1, // mov r10, rcx
                 0xB8, 0x18, 0x00, 0x00, 0x00, // mov eax, 0x18
-                0x0F, 0x05,             // syscall
-                0xC3,                   // ret
+                0x0F, 0x05, // syscall
+                0xC3, // ret
             ],
         ),
     ];
@@ -551,7 +559,8 @@ fn prop_hypothesis_f9_callee_vector_alignment_bolero() {
             let remediated_callee_body = remediated_entry.wrapping_sub(callee_alloc);
 
             assert_eq!(
-                remediated_callee_body % 16, 0,
+                remediated_callee_body % 16,
+                0,
                 "Remediated stack guarantees callee body is strictly 16-byte aligned (0 mod 16)"
             );
         });
@@ -564,7 +573,8 @@ fn prop_hypothesis_f9_syscall_stack_alignment_bolero() {
 
     let reserved = SYSCALL_STACK_RESERVED_BYTES;
     assert_eq!(
-        reserved % 16, 0,
+        reserved % 16,
+        0,
         "SYSCALL_STACK_RESERVED_BYTES must be 16-byte aligned"
     );
     assert!(
@@ -621,7 +631,8 @@ fn prop_hypothesis_f10_canonical_ssn_roundtrip_bolero() {
                 extracted,
                 Some(valid_ssn),
                 "Failed to parse canonical stub with SSN {:#X} (preamble {})",
-                valid_ssn, preamble_len
+                valid_ssn,
+                preamble_len
             );
         });
 }

@@ -87,12 +87,30 @@ fn test_adversarial_differential_hw_pe_structured_patterns() {
     ];
 
     let structured_deltas = [
-        0x00000001u32, 0x00000002u32, 0x00000004u32, 0x00000008u32,
-        0x00000010u32, 0x000000FFu32, 0x0000FF00u32, 0x00FF0000u32,
-        0xFF000000u32, 0x0000FFFFu32, 0xFFFF0000u32, 0x55555555u32,
-        0xAAAAAAAAu32, 0x33333333u32, 0xCCCCCCCCu32, 0x0F0F0F0Fu32,
-        0xF0F0F0F0u32, 0x7FFFFFFFu32, 0x80000000u32, 0xFFFFFFFEu32,
-        0xFFFFFFFFu32, 0x9E3779B9u32, 0x61C88647u32, 0x85EBCA6Bu32,
+        0x00000001u32,
+        0x00000002u32,
+        0x00000004u32,
+        0x00000008u32,
+        0x00000010u32,
+        0x000000FFu32,
+        0x0000FF00u32,
+        0x00FF0000u32,
+        0xFF000000u32,
+        0x0000FFFFu32,
+        0xFFFF0000u32,
+        0x55555555u32,
+        0xAAAAAAAAu32,
+        0x33333333u32,
+        0xCCCCCCCCu32,
+        0x0F0F0F0Fu32,
+        0xF0F0F0F0u32,
+        0x7FFFFFFFu32,
+        0x80000000u32,
+        0xFFFFFFFEu32,
+        0xFFFFFFFFu32,
+        0x9E3779B9u32,
+        0x61C88647u32,
+        0x85EBCA6Bu32,
     ];
 
     for &(b, h, p) in &base_shards {
@@ -116,7 +134,9 @@ fn test_adversarial_differential_hw_pe_large_scale_random_search() {
     // 1,000,000 empirical randomized tests of f(HW ^ Delta, PE ^ Delta, BUILD) != f(HW, PE, BUILD)
     let mut rng_state = 0x123456789ABCDEF0u64;
     let mut next_u32 = || {
-        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (rng_state >> 32) as u32
     };
 
@@ -182,14 +202,22 @@ fn test_adversarial_investigate_other_shard_pairings() {
     for bit in 0..32 {
         let delta = 1u32 << bit;
         let tampered_b_pe = SeedOrchestrator::hardened_recompose(b ^ delta, h, p ^ delta);
-        assert_ne!(clean, tampered_b_pe, "Collision on (BUILD ^ delta, PE ^ delta) for bit {}", bit);
+        assert_ne!(
+            clean, tampered_b_pe,
+            "Collision on (BUILD ^ delta, PE ^ delta) for bit {}",
+            bit
+        );
     }
 
     // Scenario D: All 3 shards perturbed simultaneously
     for bit in 0..32 {
         let delta = 1u32 << bit;
         let tampered_all = SeedOrchestrator::hardened_recompose(b ^ delta, h ^ delta, p ^ delta);
-        assert_ne!(clean, tampered_all, "Collision on all 3 shards for bit {}", bit);
+        assert_ne!(
+            clean, tampered_all,
+            "Collision on all 3 shards for bit {}",
+            bit
+        );
     }
 }
 
@@ -249,7 +277,10 @@ fn test_adversarial_zero_sum_entropy_collapse_resistance() {
     let live_u8 = get_dynamic_seed_u8();
     assert_ne!(live_u8, 0, "Live get_dynamic_seed_u8() must never be zero");
     let hardened_u8 = get_hardened_seed_u8();
-    assert_ne!(hardened_u8, 0, "Live get_hardened_seed_u8() must never be zero");
+    assert_ne!(
+        hardened_u8, 0,
+        "Live get_hardened_seed_u8() must never be zero"
+    );
 }
 
 #[derive(Arbitrary, Debug, Clone)]
@@ -260,18 +291,22 @@ struct ZeroSumModel {
 
 #[test]
 fn prop_adversarial_bolero_zero_sum_collapse_resistance() {
-    check!()
-        .with_arbitrary::<ZeroSumModel>()
-        .for_each(|m| {
-            let build = m.hw ^ m.pe; // Ensures XOR zero-sum: build ^ hw ^ pe == 0
-            assert_eq!(build ^ m.hw ^ m.pe, 0);
+    check!().with_arbitrary::<ZeroSumModel>().for_each(|m| {
+        let build = m.hw ^ m.pe; // Ensures XOR zero-sum: build ^ hw ^ pe == 0
+        assert_eq!(build ^ m.hw ^ m.pe, 0);
 
-            let recomposed = SeedOrchestrator::hardened_recompose(build, m.hw, m.pe);
-            assert_ne!(recomposed, 0, "hardened_recompose produced 0 under zero-sum condition");
+        let recomposed = SeedOrchestrator::hardened_recompose(build, m.hw, m.pe);
+        assert_ne!(
+            recomposed, 0,
+            "hardened_recompose produced 0 under zero-sum condition"
+        );
 
-            let kdf_out = SeedOrchestrator::pure_bijective_kdf(recomposed);
-            assert_ne!(kdf_out, 0, "pure_bijective_kdf produced 0 under zero-sum condition");
-        });
+        let kdf_out = SeedOrchestrator::pure_bijective_kdf(recomposed);
+        assert_ne!(
+            kdf_out, 0,
+            "pure_bijective_kdf produced 0 under zero-sum condition"
+        );
+    });
 }
 
 // ============================================================================
@@ -304,21 +339,52 @@ fn test_adversarial_key_derivation_bidirectional_roundtrip_algebra() {
     let _lock = SUITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let boundary_cases = [
-        0u32, 1, 2, 3, 42, 0x7F, 0x80, 0xFF, 0x100, 0x7FFF, 0x8000, 0xFFFF,
-        0x10000, 0x7FFFFFFF, 0x80000000, 0x80000001, 0xFFFFFFFE, 0xFFFFFFFF,
-        GOLDEN_RATIO_32, MURMUR3_C1, MURMUR3_C2, MURMUR3_C1_INV, MURMUR3_C2_INV,
-        0x1337BEEF, 0xCAFEBABE, 0xDEADFACE, 0x01020408,
+        0u32,
+        1,
+        2,
+        3,
+        42,
+        0x7F,
+        0x80,
+        0xFF,
+        0x100,
+        0x7FFF,
+        0x8000,
+        0xFFFF,
+        0x10000,
+        0x7FFFFFFF,
+        0x80000000,
+        0x80000001,
+        0xFFFFFFFE,
+        0xFFFFFFFF,
+        GOLDEN_RATIO_32,
+        MURMUR3_C1,
+        MURMUR3_C2,
+        MURMUR3_C1_INV,
+        MURMUR3_C2_INV,
+        0x1337BEEF,
+        0xCAFEBABE,
+        0xDEADFACE,
+        0x01020408,
     ];
 
     for &x in &boundary_cases {
         // Forward then inverse: f^-1(f(x)) == x
         let y = SeedOrchestrator::pure_bijective_kdf(x);
         let roundtrip_x = SeedOrchestrator::inv_pure_bijective_kdf(y);
-        assert_eq!(roundtrip_x, x, "Two-sided left inverse failed for {:#010X}", x);
+        assert_eq!(
+            roundtrip_x, x,
+            "Two-sided left inverse failed for {:#010X}",
+            x
+        );
 
         // Inverse then forward: f(f^-1(y)) == y
         let roundtrip_y = SeedOrchestrator::pure_bijective_kdf(roundtrip_x);
-        assert_eq!(roundtrip_y, y, "Two-sided right inverse failed for {:#010X}", y);
+        assert_eq!(
+            roundtrip_y, y,
+            "Two-sided right inverse failed for {:#010X}",
+            y
+        );
 
         // Hardened alias parity
         assert_eq!(SeedOrchestrator::hardened_kdf(x), y);
@@ -345,18 +411,20 @@ struct KdfModel {
 
 #[test]
 fn prop_adversarial_bolero_kdf_two_sided_bijectivity() {
-    check!()
-        .with_arbitrary::<KdfModel>()
-        .for_each(|m| {
-            let fwd = SeedOrchestrator::pure_bijective_kdf(m.val);
-            let rev = SeedOrchestrator::inv_pure_bijective_kdf(fwd);
-            assert_eq!(rev, m.val, "Roundtrip bijectivity failed for {:#X}", m.val);
+    check!().with_arbitrary::<KdfModel>().for_each(|m| {
+        let fwd = SeedOrchestrator::pure_bijective_kdf(m.val);
+        let rev = SeedOrchestrator::inv_pure_bijective_kdf(fwd);
+        assert_eq!(rev, m.val, "Roundtrip bijectivity failed for {:#X}", m.val);
 
-            // Right inverse: f(f^-1(x)) == x
-            let unmixed = SeedOrchestrator::inv_pure_bijective_kdf(m.val);
-            let remixed = SeedOrchestrator::pure_bijective_kdf(unmixed);
-            assert_eq!(remixed, m.val, "Right inverse bijectivity failed for {:#X}", m.val);
-        });
+        // Right inverse: f(f^-1(x)) == x
+        let unmixed = SeedOrchestrator::inv_pure_bijective_kdf(m.val);
+        let remixed = SeedOrchestrator::pure_bijective_kdf(unmixed);
+        assert_eq!(
+            remixed, m.val,
+            "Right inverse bijectivity failed for {:#X}",
+            m.val
+        );
+    });
 }
 
 #[test]
@@ -371,10 +439,19 @@ fn test_adversarial_key_derivation_zero_collision_empirical_hashset() {
         let input = (i as u32).wrapping_mul(0x9E3779B9) ^ 0x5A5A5A5A;
         let output = SeedOrchestrator::pure_bijective_kdf(input);
         let inserted = outputs.insert(output);
-        assert!(inserted, "Collision detected in pure_bijective_kdf at input {:#X}", input);
+        assert!(
+            inserted,
+            "Collision detected in pure_bijective_kdf at input {:#X}",
+            input
+        );
     }
 
-    assert_eq!(outputs.len(), count, "Expected {} unique outputs with zero collisions", count);
+    assert_eq!(
+        outputs.len(),
+        count,
+        "Expected {} unique outputs with zero collisions",
+        count
+    );
 }
 
 // ============================================================================
@@ -386,9 +463,18 @@ fn test_adversarial_sac_bit_diffusion_statistics() {
     let _lock = SUITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let test_seeds = [
-        0x00000000u32, 0xFFFFFFFFu32, 0x12345678u32, 0x9ABCDEF0u32,
-        0x55555555u32, 0xAAAAAAAAu32, 0x1337BEEFu32, 0xCAFEBABEu32,
-        0x9E3779B9u32, 0x61C88647u32, 0x85EBCA6Bu32, 0xC2B2AE35u32,
+        0x00000000u32,
+        0xFFFFFFFFu32,
+        0x12345678u32,
+        0x9ABCDEF0u32,
+        0x55555555u32,
+        0xAAAAAAAAu32,
+        0x1337BEEFu32,
+        0xCAFEBABEu32,
+        0x9E3779B9u32,
+        0x61C88647u32,
+        0x85EBCA6Bu32,
+        0xC2B2AE35u32,
     ];
 
     let mut total_bit_flips = 0u64;
@@ -404,7 +490,11 @@ fn test_adversarial_sac_bit_diffusion_statistics() {
             let bit_flips = diff.count_ones();
 
             // Strictly positive diffusion: every bit flip MUST propagate
-            assert!(bit_flips > 0, "Dead bit detected: flipping bit {} produced 0 changes!", bit);
+            assert!(
+                bit_flips > 0,
+                "Dead bit detected: flipping bit {} produced 0 changes!",
+                bit
+            );
 
             total_bit_flips += bit_flips as u64;
             test_count += 1;
@@ -442,7 +532,8 @@ fn test_adversarial_u8_projection_full_range_and_entropy() {
         assert!(
             hits > 0,
             "Byte {:#04X} was never generated by project_u8_hardened across {} inputs!",
-            byte, count
+            byte,
+            count
         );
     }
 
@@ -465,8 +556,14 @@ fn test_adversarial_u8_projection_full_range_and_entropy() {
     // Elements of ker(pi) where b0 ^ b1 ^ b2 ^ b3 == 0 (e.g., 0x01010101, 0x02020202)
     // must NOT produce zero or collapse in project_u8_hardened
     let nullspace_vectors = [
-        0x01010101u32, 0x02020202u32, 0x04040404u32, 0x08080808u32,
-        0x10101010u32, 0x20202020u32, 0x40404040u32, 0x80808080u32,
+        0x01010101u32,
+        0x02020202u32,
+        0x04040404u32,
+        0x08080808u32,
+        0x10101010u32,
+        0x20202020u32,
+        0x40404040u32,
+        0x80808080u32,
         0x01020407u32, // 1 ^ 2 ^ 4 ^ 7 == 0
         0x00010203u32, // 0 ^ 1 ^ 2 ^ 3 == 0
     ];
@@ -564,7 +661,9 @@ fn test_adversarial_concurrency_cache_stability_and_epoch_transitions() {
 
     let start = Instant::now();
     for handle in handles {
-        handle.join().expect("Worker thread panicked in concurrency test");
+        handle
+            .join()
+            .expect("Worker thread panicked in concurrency test");
     }
     let elapsed = start.elapsed();
     assert!(

@@ -21,7 +21,11 @@ struct ChallengeRng {
 impl ChallengeRng {
     fn new(seed: u64) -> Self {
         Self {
-            state: if seed == 0 { 0xCAFE_BABE_DEAD_BEEF } else { seed },
+            state: if seed == 0 {
+                0xCAFE_BABE_DEAD_BEEF
+            } else {
+                seed
+            },
         }
     }
 
@@ -286,8 +290,15 @@ fn test_challenge_tinyvm_adversarial_sequence_100_ops_with_invalid_instructions(
                 let sp_before = vm.sp;
                 let top_before = vm.peek();
                 // vm state remains completely unchanged by trapped opcode
-                assert_eq!(vm.sp, sp_before, "Stack pointer modified by invalid opcode trap");
-                assert_eq!(vm.peek(), top_before, "Stack top modified by invalid opcode trap");
+                assert_eq!(
+                    vm.sp, sp_before,
+                    "Stack pointer modified by invalid opcode trap"
+                );
+                assert_eq!(
+                    vm.peek(),
+                    top_before,
+                    "Stack top modified by invalid opcode trap"
+                );
             }
             4 => {
                 // Adversarial boundary barrage: push 35 items immediately, then pop 40 items
@@ -307,8 +318,14 @@ fn test_challenge_tinyvm_adversarial_sequence_100_ops_with_invalid_instructions(
 
         // Global invariant check after every single operation:
         assert!(vm.sp <= 32, "Invariant violation: vm.sp > 32");
-        assert_eq!(vm.key, 0x8888_4444_2222_1111, "vm.key memory corruption detected");
-        assert_eq!(vm.accumulator, 0, "vm.accumulator memory corruption detected");
+        assert_eq!(
+            vm.key, 0x8888_4444_2222_1111,
+            "vm.key memory corruption detected"
+        );
+        assert_eq!(
+            vm.accumulator, 0,
+            "vm.accumulator memory corruption detected"
+        );
     }
 }
 
@@ -346,11 +363,11 @@ fn test_challenge_tinyvm_bytecode_invalid_instructions_execution() {
 #[test]
 fn test_challenge_murmur3_specified_boundary_inputs() {
     let boundary_inputs: [u32; 5] = [
-        0,              // Zero
-        1,              // Unit
-        u32::MAX,       // 2^32 - 1 (0xFFFFFFFF)
-        0x85EBCA6B,     // Murmur3 constant C1
-        0xC2B2AE35,     // Murmur3 constant C2
+        0,          // Zero
+        1,          // Unit
+        u32::MAX,   // 2^32 - 1 (0xFFFFFFFF)
+        0x85EBCA6B, // Murmur3 constant C1
+        0xC2B2AE35, // Murmur3 constant C2
     ];
 
     for &x in &boundary_inputs {
@@ -374,7 +391,10 @@ fn test_challenge_murmur3_specified_boundary_inputs() {
         if x == 0 {
             assert_eq!(forward, 0, "Murmur3 must map 0 to 0 (origin preservation)");
         } else {
-            assert_ne!(forward, 0, "Murmur3 must not map non-zero input {x:#010X} to 0");
+            assert_ne!(
+                forward, 0,
+                "Murmur3 must not map non-zero input {x:#010X} to 0"
+            );
         }
     }
 }
@@ -382,28 +402,23 @@ fn test_challenge_murmur3_specified_boundary_inputs() {
 #[test]
 fn test_challenge_murmur3_extended_pathological_boundaries() {
     let pathological_inputs: [u32; 16] = [
-        2,
-        0x80000000,     // 2^31 (MSB set)
-        0x7FFFFFFF,     // 2^31 - 1
-        0xA5CB9243,     // C1 inverse
-        0x7ED1B41D,     // C2 inverse
-        0x55555555,     // Alternating bits 0101
-        0xAAAAAAAA,     // Alternating bits 1010
-        0x33333333,
-        0xCCCCCCCC,
-        0x0F0F0F0F,
-        0xF0F0F0F0,
-        0x0000FFFF,
-        0xFFFF0000,
-        0x00FF00FF,
-        0xFF00FF00,
-        0xDEADBEEF,
+        2, 0x80000000, // 2^31 (MSB set)
+        0x7FFFFFFF, // 2^31 - 1
+        0xA5CB9243, // C1 inverse
+        0x7ED1B41D, // C2 inverse
+        0x55555555, // Alternating bits 0101
+        0xAAAAAAAA, // Alternating bits 1010
+        0x33333333, 0xCCCCCCCC, 0x0F0F0F0F, 0xF0F0F0F0, 0x0000FFFF, 0xFFFF0000, 0x00FF00FF,
+        0xFF00FF00, 0xDEADBEEF,
     ];
 
     for &x in &pathological_inputs {
         let y = exec_murmur3_finalizer(x);
         let x_rec = exec_inv_murmur3_finalizer(y);
-        assert_eq!(x_rec, x, "Pathological boundary {x:#010X} failed round-trip");
+        assert_eq!(
+            x_rec, x,
+            "Pathological boundary {x:#010X} failed round-trip"
+        );
     }
 }
 
@@ -453,7 +468,10 @@ fn test_challenge_murmur3_constants_multiplicative_inverses() {
 /// Independent Extended Euclidean Algorithm oracle for modular inverse mod 2^64
 /// Computes modular inverse of odd integer `a` in Z_{2^64} via Hensel's lemma / Newton's method
 fn compute_mod_inverse_2_64(a: u64) -> u64 {
-    assert!(a & 1 == 1, "Modular inverse mod 2^64 exists only for odd integers");
+    assert!(
+        a & 1 == 1,
+        "Modular inverse mod 2^64 exists only for odd integers"
+    );
     // Newton-Raphson iteration for modular inverse: x_{k+1} = x_k * (2 - a * x_k) mod 2^64
     let mut x: u64 = 1; // 1-bit accurate
     x = x.wrapping_mul(2u64.wrapping_sub(a.wrapping_mul(x))); // 2 bits
@@ -624,12 +642,12 @@ fn test_challenge_128_shard_arbitrary_pair_maps_exhaustive() {
 
     // Test extreme 64-bit pair maps
     let extreme_maps: [u64; 8] = [
-        0u64,                      // All bits 0 (all even shards active)
-        u64::MAX,                  // All bits 1 (all odd shards active)
-        0x5555_5555_5555_5555,     // Alternating bits
-        0xAAAA_AAAA_AAAA_AAAA,     // Inverted alternating bits
-        0x0000_0000_FFFF_FFFF,     // Low half 1s, high half 0s
-        0xFFFF_FFFF_0000_0000,     // Low half 0s, high half 1s
+        0u64,                  // All bits 0 (all even shards active)
+        u64::MAX,              // All bits 1 (all odd shards active)
+        0x5555_5555_5555_5555, // Alternating bits
+        0xAAAA_AAAA_AAAA_AAAA, // Inverted alternating bits
+        0x0000_0000_FFFF_FFFF, // Low half 1s, high half 0s
+        0xFFFF_FFFF_0000_0000, // Low half 0s, high half 1s
         0x0123_4567_89AB_CDEF,
         0xFEDC_BA98_7654_3210,
     ];
@@ -703,42 +721,50 @@ fn test_challenge_tinyvm_wrapping_arithmetic_invariance() {
     for &(a, b) in &boundary_pairs {
         // Additive inverse cancellation: (a + b) - b == a
         assert_eq!(
-            a.wrapping_add(b).wrapping_sub(b), a,
+            a.wrapping_add(b).wrapping_sub(b),
+            a,
             "Additive cancellation failed for ({a:#018X}, {b:#018X})"
         );
         // Subtractive inverse cancellation: (a - b) + b == a
         assert_eq!(
-            a.wrapping_sub(b).wrapping_add(b), a,
+            a.wrapping_sub(b).wrapping_add(b),
+            a,
             "Subtractive cancellation failed for ({a:#018X}, {b:#018X})"
         );
         // Additive commutativity: a + b == b + a
         assert_eq!(
-            a.wrapping_add(b), b.wrapping_add(a),
+            a.wrapping_add(b),
+            b.wrapping_add(a),
             "Additive commutativity failed for ({a:#018X}, {b:#018X})"
         );
         // Multiplicative commutativity: a * b == b * a
         assert_eq!(
-            a.wrapping_mul(b), b.wrapping_mul(a),
+            a.wrapping_mul(b),
+            b.wrapping_mul(a),
             "Multiplicative commutativity failed for ({a:#018X}, {b:#018X})"
         );
         // Self-subtraction: a - a == 0
         assert_eq!(
-            a.wrapping_sub(a), 0,
+            a.wrapping_sub(a),
+            0,
             "Self-subtraction failed for {a:#018X}"
         );
         // Additive identity: a + 0 == a
         assert_eq!(
-            a.wrapping_add(0), a,
+            a.wrapping_add(0),
+            a,
             "Additive identity failed for {a:#018X}"
         );
         // Multiplicative identity: a * 1 == a
         assert_eq!(
-            a.wrapping_mul(1), a,
+            a.wrapping_mul(1),
+            a,
             "Multiplicative identity failed for {a:#018X}"
         );
         // Multiplicative annihilator: a * 0 == 0
         assert_eq!(
-            a.wrapping_mul(0), 0,
+            a.wrapping_mul(0),
+            0,
             "Multiplicative annihilator failed for {a:#018X}"
         );
     }
@@ -750,8 +776,16 @@ fn test_challenge_tinyvm_wrapping_arithmetic_invariance() {
         let c = rng.next_u64();
 
         // Cancellation laws
-        assert_eq!(a.wrapping_add(b).wrapping_sub(b), a, "Stress cancellation failed at {i}");
-        assert_eq!(a.wrapping_sub(b).wrapping_add(b), a, "Stress cancellation failed at {i}");
+        assert_eq!(
+            a.wrapping_add(b).wrapping_sub(b),
+            a,
+            "Stress cancellation failed at {i}"
+        );
+        assert_eq!(
+            a.wrapping_sub(b).wrapping_add(b),
+            a,
+            "Stress cancellation failed at {i}"
+        );
 
         // Ring properties
         assert_eq!(a.wrapping_add(b), b.wrapping_add(a));
@@ -813,11 +847,13 @@ fn test_challenge_tinyvm_lifo_conservation_rigorous() {
             // 1. Formal specification model push
             let pushed_vm = model_push(initial_vm, val);
             assert_eq!(
-                pushed_vm.sp, sp_init + 1,
+                pushed_vm.sp,
+                sp_init + 1,
                 "Model push must increment sp by 1 for unsaturated stack (sp={sp_init})"
             );
             assert_eq!(
-                model_peek(pushed_vm), val,
+                model_peek(pushed_vm),
+                val,
                 "Model peek must return pushed val immediately after push"
             );
 
@@ -838,8 +874,14 @@ fn test_challenge_tinyvm_lifo_conservation_rigorous() {
             );
 
             // Theorem 9 Invariant 3: Machine registers completely preserved
-            assert_eq!(popped_vm.vip, initial_vm.vip, "VIP corrupted by push/pop cycle");
-            assert_eq!(popped_vm.accumulator, initial_vm.accumulator, "Accumulator corrupted");
+            assert_eq!(
+                popped_vm.vip, initial_vm.vip,
+                "VIP corrupted by push/pop cycle"
+            );
+            assert_eq!(
+                popped_vm.accumulator, initial_vm.accumulator,
+                "Accumulator corrupted"
+            );
             assert_eq!(popped_vm.key, initial_vm.key, "Key corrupted");
 
             // Theorem 9 Invariant 4: Active stack frame below sp is pristine

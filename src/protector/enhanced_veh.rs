@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 
 //! Enhanced Vectored Exception Handler (VEH)
-//! 
+//!
 //! Implements a 5-phase exception filtering system:
 //! 1. Entry Filtering (Bounds Check)
 //! 2. Stack Validation (RtlVirtualUnwind)
@@ -15,17 +15,30 @@ use core::ptr;
 use std::arch::asm;
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 
 use crate::protector::global_state::{
-    CONTEXT, EXCEPTION_POINTERS, POISON_SEED, GLOBAL_VIRTUAL_MACHINE_KEY, 
-    AddVectoredExceptionHandler
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, GLOBAL_VIRTUAL_MACHINE_KEY,
 };
 use crate::protector::pe_integrity::get_text_section_bounds;
-use crate::protector::tiny_vm::{vm_execute, VmOp};
+use crate::protector::tiny_vm::VmOp;
 
 // ============================================================================
 // FFI DEFINITIONS (Strict Zero-Dependency)
 // ============================================================================
+
+#[repr(C)]
+struct MemoryBasicInformation {
+    base_address: *mut c_void,
+    allocation_base: *mut c_void,
+    allocation_protect: u32,
+    alignment1: u32,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    type_: u32,
+    alignment2: u32,
+}
 
 #[repr(C)]
 pub struct RUNTIME_FUNCTION {
@@ -37,11 +50,16 @@ pub struct RUNTIME_FUNCTION {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> *mut u8;
+    fn VirtualQuery(
+        lpAddress: *const c_void,
+        lpBuffer: *mut MemoryBasicInformation,
+        dwLength: usize,
+    ) -> usize;
     // RtlCaptureContext not strictly needed here if we only use ContextRecord
     fn RtlLookupFunctionEntry(
         control_pc: u64,
         image_base: *mut u64,
-        history_table: *mut c_void
+        history_table: *mut c_void,
     ) -> *mut RUNTIME_FUNCTION;
     fn RtlVirtualUnwind(
         handler_type: u32,
@@ -51,14 +69,221 @@ extern "system" {
         context: *mut CONTEXT,
         handler_data: *mut *mut c_void,
         establisher_frame: *mut u64,
-        context_pointers: *mut c_void
+        context_pointers: *mut c_void,
     ) -> *mut c_void;
+}
+
+#[inline(always)]
+unsafe fn is_valid_readable_range(addr: usize, len: usize) -> bool {
+    if !(0x10000..=0x7FFF_FFFF_FFFF).contains(&addr) || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    if end > 0x8000_0000_0000 {
+        return false;
+    }
+    const READ_MASK: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+    let mut cur = addr;
+    while cur < end {
+        let mut mbi: MemoryBasicInformation = std::mem::zeroed();
+        let res = VirtualQuery(
+            cur as *const c_void,
+            &mut mbi,
+            std::mem::size_of::<MemoryBasicInformation>(),
+        );
+        if res == 0 || mbi.state != 0x1000 || (mbi.protect & 0x101) != 0 {
+            return false;
+        }
+        if (mbi.protect & READ_MASK) == 0 {
+            return false;
+        }
+        let region_base = mbi.base_address as usize;
+        let Some(region_end) = region_base.checked_add(mbi.region_size) else {
+            return false;
+        };
+        if region_end <= cur {
+            return false;
+        }
+        cur = region_end;
+    }
+    true
+}
+
+#[inline(always)]
+unsafe fn is_valid_writable_range(addr: usize, len: usize) -> bool {
+    if !(0x10000..=0x7FFF_FFFF_FFFF).contains(&addr) || len == 0 {
+        return false;
+    }
+    let mut mbi: MemoryBasicInformation = std::mem::zeroed();
+    let res = VirtualQuery(
+        addr as *const c_void,
+        &mut mbi,
+        std::mem::size_of::<MemoryBasicInformation>(),
+    );
+    if res == 0 || mbi.state != 0x1000 || (mbi.protect & 0x101) != 0 {
+        return false;
+    }
+    const WRITE_MASK: u32 = 0x04 | 0x08 | 0x40 | 0x80;
+    if (mbi.protect & WRITE_MASK) == 0 {
+        return false;
+    }
+    let offset_in_region = addr.saturating_sub(mbi.base_address as usize);
+    offset_in_region.saturating_add(len) <= mbi.region_size
 }
 
 // Exception Constants
 const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 const EXCEPTION_SINGLE_STEP: u32 = 0x80000004;
+
+// ============================================================================
+// PE .TEXT SECTION BOUNDS RESOLUTION (M2-SCOPED FULL SECTION COVERAGE)
+// ============================================================================
+
+#[repr(C)]
+struct PeDosHeader {
+    e_magic: u16,
+    _res: [u8; 58],
+    e_lfanew: i32,
+}
+
+#[repr(C)]
+struct PeFileHeader {
+    _machine: u16,
+    number_of_sections: u16,
+    _pad: [u8; 12],
+    size_of_optional_header: u16,
+    _pad2: u16,
+}
+
+#[repr(C)]
+struct PeOptionalHeader64 {
+    magic: u16,
+    _pad1: [u8; 54],
+    _size_of_image: u32,
+    size_of_headers: u32,
+    _pad2: [u8; 176],
+}
+
+#[repr(C)]
+struct PeNtHeaders64 {
+    signature: u32,
+    file_header: PeFileHeader,
+    optional_header: PeOptionalHeader64,
+}
+
+#[repr(C)]
+struct PeSectionHeader {
+    name: [u8; 8],
+    virtual_size: u32,
+    virtual_address: u32,
+    _size_of_raw_data: u32,
+    _pointer_to_raw_data: u32,
+    _res: [u8; 16],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<PeDosHeader>() == 64);
+    assert!(std::mem::size_of::<PeOptionalHeader64>() == 240);
+    assert!(std::mem::size_of::<PeNtHeaders64>() == 264);
+    assert!(std::mem::size_of::<PeSectionHeader>() == 40);
+};
+
+static FULL_TEXT_BOUNDS: OnceLock<(usize, u32, u32)> = OnceLock::new();
+
+/// Parses the full PE32+ `.text` section `(virtual_address, virtual_size)` from `base_addr`.
+///
+/// Does NOT rely on `AddressOfEntryPoint` or `SizeOfImage` (which `anti_dump::erase_critical_headers`
+/// obfuscates) and uses `VirtualQuery` + `ptr::read_unaligned` for safety on arbitrary bases.
+///
+/// # Safety
+/// `base_addr` may be null or any virtual address; memory reads are gated by `VirtualQuery`.
+pub unsafe fn resolve_pe_text_bounds_from_base(base_addr: *const u8) -> Option<(u32, u32)> {
+    if base_addr.is_null() {
+        return None;
+    }
+    let base_usize = base_addr as usize;
+    if !is_valid_readable_range(base_usize, std::mem::size_of::<PeDosHeader>()) {
+        return None;
+    }
+    let dos = ptr::read_unaligned(base_addr as *const PeDosHeader);
+    if dos.e_magic != 0x5A4D || !(64..=0x10_0000).contains(&dos.e_lfanew) {
+        return None;
+    }
+
+    let nt_offset = dos.e_lfanew as usize;
+    let nt_addr = base_usize.checked_add(nt_offset)?;
+    if !is_valid_readable_range(nt_addr, std::mem::size_of::<PeNtHeaders64>()) {
+        return None;
+    }
+    let nt = ptr::read_unaligned(nt_addr as *const PeNtHeaders64);
+    if nt.signature != 0x0000_4550 || nt.optional_header.magic != 0x020B {
+        return None;
+    }
+
+    let opt_size = nt.file_header.size_of_optional_header;
+    let num_sections = nt.file_header.number_of_sections;
+    let size_of_headers = nt.optional_header.size_of_headers;
+    if opt_size < 240 || num_sections == 0 || num_sections > 96 {
+        return None;
+    }
+
+    let sec_hdr_off = nt_offset
+        .checked_add(4 + 20)?
+        .checked_add(opt_size as usize)?;
+    let sec_bytes = (num_sections as usize).checked_mul(std::mem::size_of::<PeSectionHeader>())?;
+    let headers_end = sec_hdr_off.checked_add(sec_bytes)?;
+    if headers_end > size_of_headers as usize {
+        return None;
+    }
+
+    let sec_addr = base_usize.checked_add(sec_hdr_off)?;
+    if !is_valid_readable_range(sec_addr, sec_bytes) {
+        return None;
+    }
+
+    let sec_ptr = sec_addr as *const PeSectionHeader;
+    let mut fallback_text: Option<(u32, u32)> = None;
+    for i in 0..(num_sections as usize) {
+        let sec = ptr::read_unaligned(sec_ptr.add(i));
+        if sec.virtual_address > 0
+            && sec.virtual_size > 0
+            && sec.virtual_address.checked_add(sec.virtual_size).is_some()
+        {
+            if sec.name == *b".text\0\0\0" {
+                return Some((sec.virtual_address, sec.virtual_size));
+            }
+            if fallback_text.is_none() && &sec.name[0..5] == b".text" {
+                fallback_text = Some((sec.virtual_address, sec.virtual_size));
+            }
+        }
+    }
+    fallback_text
+}
+
+/// Returns full `.text` section `(rva, size)` for `base_addr`, caching the primary image
+/// result in `FULL_TEXT_BOUNDS` and falling back to `pe_integrity::get_text_section_bounds()`.
+///
+/// # Safety
+/// `base_addr` may be null or point to a mapped PE module base.
+pub unsafe fn get_full_text_section_bounds(base_addr: *const u8) -> Option<(u32, u32)> {
+    if base_addr.is_null() {
+        return get_text_section_bounds();
+    }
+    let base_usize = base_addr as usize;
+    if let Some(&(cached_base, rva, size)) = FULL_TEXT_BOUNDS.get() {
+        if cached_base == base_usize {
+            return Some((rva, size));
+        }
+    }
+    if let Some((rva, size)) = resolve_pe_text_bounds_from_base(base_addr) {
+        let _ = FULL_TEXT_BOUNDS.set((base_usize, rva, size));
+        return Some((rva, size));
+    }
+    get_text_section_bounds()
+}
 
 // ============================================================================
 // VEH LOGIC
@@ -72,6 +297,10 @@ pub fn init_master_veh() {
 
     INIT.call_once(|| {
         unsafe {
+            let base = GetModuleHandleW(ptr::null());
+            if !base.is_null() {
+                let _ = get_full_text_section_bounds(base);
+            }
             // Register as FIRST handler (1) to pre-empt everything else
             AddVectoredExceptionHandler(1, Some(master_veh_handler));
         }
@@ -79,7 +308,13 @@ pub fn init_master_veh() {
 }
 
 /// Reference evaluation of VEH Phase 1 entry filtering with guard page exception preservation (FLAW-04)
-pub fn evaluate_veh_phase1(exc_addr: u64, rip: u64, text_start: u64, text_size: u64, exception_code: u32) -> i32 {
+pub fn evaluate_veh_phase1(
+    exc_addr: u64,
+    rip: u64,
+    text_start: u64,
+    text_size: u64,
+    exception_code: u32,
+) -> i32 {
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
     const EXCEPTION_INTERCEPTED: i32 = -1; // Proceeds to Phase 2..5
 
@@ -96,9 +331,17 @@ pub fn evaluate_veh_phase1(exc_addr: u64, rip: u64, text_start: u64, text_size: 
     }
 }
 
-/// The MASTER VEH handler implementing the multi-phase protection logic
-unsafe extern "system" fn master_veh_handler(exception_info: *mut EXCEPTION_POINTERS) -> i32 {
+/// The MASTER VEH handler implementing the multi-phase protection logic.
+///
+/// # Safety
+/// `exception_info` must be null or point to a valid `EXCEPTION_POINTERS` structure.
+pub unsafe extern "system" fn master_veh_handler(exception_info: *mut EXCEPTION_POINTERS) -> i32 {
     if exception_info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    let ep = &*exception_info;
+    if ep.ExceptionRecord.is_null() || ep.ContextRecord.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
@@ -114,9 +357,9 @@ unsafe extern "system" fn master_veh_handler(exception_info: *mut EXCEPTION_POIN
         }
     };
 
-    let record = &mut *(*exception_info).ExceptionRecord;
-    let context = &mut *(*exception_info).ContextRecord;
-    
+    let record = &mut *ep.ExceptionRecord;
+    let context = &mut *ep.ContextRecord;
+
     // ========================================================================
     // PHASE 0: WATCHDOG & LIVENESS CHECK
     // ========================================================================
@@ -129,32 +372,29 @@ unsafe extern "system" fn master_veh_handler(exception_info: *mut EXCEPTION_POIN
     // PHASE 1: ENTRY FILTERING
     // ========================================================================
     // Ensure the exception occurs within the legitimate .text section
-    
+
     let base_addr = GetModuleHandleW(ptr::null());
     if base_addr.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    
+
     let exc_addr = record.ExceptionAddress as u64;
     let rip = context.Rip;
-    let exc_code = record.ExceptionCode as u32;
-    
+    let exc_code = record.ExceptionCode;
+
     // Guard page violations (0x80000001) from decoy honeytraps must NOT be dropped by Phase 1!
     let is_guard_page = exc_code == 0x80000001;
 
     if !is_guard_page {
-        // Get trusted .text bounds from pe_integrity
-        if let Some((rva, size)) = get_text_section_bounds() {
-            let start = base_addr as u64 + rva as u64;
-            let end = start + size as u64;
-            
-            // Check ExceptionAddress
-            if exc_addr < start || exc_addr >= end {
-                // Check RIP as well (often same, but just in case of weird traps)
-                if rip < start || rip >= end {
-                    // Exception from outside .text -> External code/hooks/system
-                    return EXCEPTION_CONTINUE_SEARCH; 
-                }
+        if let Some((rva, size)) = get_full_text_section_bounds(base_addr) {
+            let Some(start) = (base_addr as u64).checked_add(rva as u64) else {
+                return EXCEPTION_CONTINUE_SEARCH;
+            };
+            if evaluate_veh_phase1(exc_addr, rip, start, size as u64, exc_code)
+                == EXCEPTION_CONTINUE_SEARCH
+            {
+                // Exception from outside .text -> External code/hooks/system
+                return EXCEPTION_CONTINUE_SEARCH;
             }
         } else {
             // Validation data not ready, fail open to avoid crashing legitimate early exceptions
@@ -166,7 +406,7 @@ unsafe extern "system" fn master_veh_handler(exception_info: *mut EXCEPTION_POIN
     // PHASE 2: STACK VALIDATION
     // ========================================================================
     // Shallow stack walk (2 frames) to verify call stack integrity using RtlVirtualUnwind
-    
+
     if !validate_stack_frames(context, base_addr as u64) {
         // Stack looks spoofed or invalid -> Tampering
         return poison_thread_context(context);
@@ -176,7 +416,7 @@ unsafe extern "system" fn master_veh_handler(exception_info: *mut EXCEPTION_POIN
     // PHASE 3: ANTI-DUMP DISPATCH
     // ========================================================================
     // Delegate to anti_dump module for Guard Page violations (Decoy Traps)
-    
+
     if crate::protector::anti_dump::handle_guard_page_violation(exception_info) {
         // Honeypot hit: poison state and redirect instruction pointer away from guarded page
         return poison_thread_context(context);
@@ -186,7 +426,7 @@ unsafe extern "system" fn master_veh_handler(exception_info: *mut EXCEPTION_POIN
     // PHASE 4: ANTI-DEBUG DISPATCH
     // ========================================================================
     // Delegate to anti_debug module for INT3 and HW Breakpoints
-    
+
     if crate::protector::anti_debug::handle_debug_exception(exception_info) {
         // Debugger artifact detected (INT3 or DRx).
         // Logic already applied side-effects (poisoning).
@@ -197,7 +437,7 @@ unsafe extern "system" fn master_veh_handler(exception_info: *mut EXCEPTION_POIN
     // ========================================================================
     // PHASE 5: INTERNAL VM INTEGRITY CHECK (Backup Heartbeat)
     // ========================================================================
-    
+
     if record.ExceptionCode == EXCEPTION_SINGLE_STEP {
         // Enforce Integrity Heartbeat during Debugging/Stepping
         // If an attacker steps through, we verify memory integrity using their current location as entropy
@@ -211,28 +451,85 @@ unsafe extern "system" fn master_veh_handler(exception_info: *mut EXCEPTION_POIN
             return poison_thread_context(context);
         }
 
-        // Authorized heartbeat verified cleanly: continue execution
+        // Authorized heartbeat verified cleanly: set Resume Flag (RF) if hardware DRx is active
+        // so an execute breakpoint on RIP advances instead of re-faulting indefinitely.
+        if context.Dr7 != 0 {
+            context.EFlags |= 0x10000;
+        }
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 
-    // Pass through legitimate system exceptions (Access Violation, etc.) 
+    // Pass through legitimate system exceptions (Access Violation, etc.)
     // to inner handlers or crash reporter if they are valid
     EXCEPTION_CONTINUE_SEARCH
 }
 
-/// Graceful exit stub for redirected threads when decoy returns
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe extern "system" fn safe_exit_inner() {
+    let _ = crate::protector::global_state::release_integrity_lock_if_owned_by_current_thread();
+    let _ = crate::protector::anti_dump::release_decoy_write_lock_if_owned_by_current_thread();
+    let _ =
+        crate::protector::anti_debug::release_detection_vector_lock_if_owned_by_current_thread();
+    windows::Win32::System::Threading::ExitThread(0);
+}
+
+/// Graceful exit stub for redirected threads when decoy returns.
+///
+/// Realigns `RSP` to the Windows x64 ABI (`and rsp, -16; sub rsp, 0x20; call safe_exit_inner`)
+/// so `safe_exit_inner` enters with `RSP % 16 == 8` and 32-byte shadow space regardless of whether
+/// `safe_exit_stub` was entered via `ret` (`RSP % 16 == 0`) or `call` (`RSP % 16 == 8`).
+/// Releases any thread-owned global spinlocks (`INTEGRITY_LOCK_OWNER`, `DECOY_WRITE_LOCK_OWNER`,
+/// `DV_LOCK_OWNER`, plus odd `DECOY_SEQ` / `DV_SEQ` parity repair) if and only if owned by the
+/// exiting thread before calling `ExitThread(0)`, because VEH `Rip` redirection bypasses Rust
+/// stack unwinding (`Drop`).
+///
+/// # Safety
+/// Terminates the calling thread via Windows `ExitThread(0)`.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[no_mangle]
+#[unsafe(naked)]
+pub unsafe extern "system" fn safe_exit_stub() {
+    core::arch::naked_asm!(
+        "and rsp, -16",
+        "sub rsp, 0x20",
+        "call {inner}",
+        "ud2",
+        inner = sym safe_exit_inner,
+    );
+}
+
+/// Graceful exit stub for redirected threads when decoy returns (non-x86_64 fallback).
+///
+/// # Safety
+/// Terminates the calling thread via Windows `ExitThread(0)`.
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 #[no_mangle]
 pub unsafe extern "system" fn safe_exit_stub() {
+    let _ = crate::protector::global_state::release_integrity_lock_if_owned_by_current_thread();
+    let _ = crate::protector::anti_dump::release_decoy_write_lock_if_owned_by_current_thread();
+    let _ =
+        crate::protector::anti_debug::release_detection_vector_lock_if_owned_by_current_thread();
     windows::Win32::System::Threading::ExitThread(0);
 }
 
 // Helper function (Phase 6 implementation)
 /// Phase 6: Silent Redirection & Poisoning with Call Frame Synthesis (FLAW-10)
+///
+/// # Safety
+/// `context` must be a valid mutable `CONTEXT` reference. Stack write is gated by `VirtualQuery`.
 pub unsafe fn poison_thread_context(context: &mut CONTEXT) -> i32 {
-    // 1. Update Global State (Poisoning) via centralized function
+    // 1. Update Global State (Poisoning) via non-involutory MSB-latched function
     crate::protector::global_state::poison_encryption_on_dump_attempt();
-    POISON_SEED.store(0xDEAD6666BEEF, Ordering::SeqCst);
-    
+
+    // 2. Sanitize hardware debug registers and CPU Trap Flag so redirected execution
+    //    never retains armed breakpoints, Dr7.GD, or TF single-stepping.
+    context.Dr0 = 0;
+    context.Dr1 = 0;
+    context.Dr2 = 0;
+    context.Dr3 = 0;
+    context.Dr7 = 0;
+    context.EFlags &= !0x100;
+
     // 2. Synthesize valid call frame on stack before redirection to prevent RET crash
     // Windows x64 ABI requires:
     // - RSP aligned to 16 bytes minus 8 on entry to called function
@@ -240,19 +537,19 @@ pub unsafe fn poison_thread_context(context: &mut CONTEXT) -> i32 {
     // - [Rsp] contains return address (pointing to safe_exit_stub)
     let aligned_rsp = (context.Rsp & !0xFu64).wrapping_sub(0x28);
     let ret_addr = safe_exit_stub as *const () as usize as u64;
-    let rsp_ptr = aligned_rsp as *mut u64;
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ptr::write_volatile(rsp_ptr, ret_addr);
-    }));
+    if is_valid_writable_range(aligned_rsp as usize, 8) {
+        ptr::write_volatile(aligned_rsp as *mut u64, ret_addr);
+    }
     context.Rsp = aligned_rsp;
 
     // 3. Set RIP to Decoy function
-    context.Rip = crate::protector::decoy_system::is_process_being_debugged as *const () as usize as u64;
-    
+    context.Rip =
+        crate::protector::decoy_system::is_process_being_debugged as *const () as usize as u64;
+
     // 4. Set RAX to Poison Value (derived from VM Key)
     let key = GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Relaxed) as u64;
     context.Rax = key.wrapping_mul(0xDEADBEEF);
-    
+
     EXCEPTION_CONTINUE_EXECUTION
 }
 
@@ -266,7 +563,7 @@ pub struct VehReentrancyGuard;
 impl Drop for VehReentrancyGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        VEH_REENTRANCY_DEPTH.with(|d| {
+        let _ = VEH_REENTRANCY_DEPTH.try_with(|d| {
             let cur = d.get();
             d.set(cur.saturating_sub(1));
         });
@@ -276,7 +573,7 @@ impl Drop for VehReentrancyGuard {
 impl VehReentrancyGuard {
     #[inline(always)]
     pub fn enter() -> Result<Self, usize> {
-        VEH_REENTRANCY_DEPTH.with(|d| {
+        match VEH_REENTRANCY_DEPTH.try_with(|d| {
             let cur = d.get();
             if cur >= 1 {
                 Err(cur)
@@ -284,12 +581,15 @@ impl VehReentrancyGuard {
                 d.set(cur + 1);
                 Ok(VehReentrancyGuard)
             }
-        })
+        }) {
+            Ok(res) => res,
+            Err(_) => Err(1),
+        }
     }
 
     #[inline(always)]
     pub fn current_depth() -> usize {
-        VEH_REENTRANCY_DEPTH.with(|d| d.get())
+        VEH_REENTRANCY_DEPTH.try_with(|d| d.get()).unwrap_or(0)
     }
 }
 
@@ -306,6 +606,9 @@ pub fn is_veh_reentrant() -> bool {
 /// Query current thread stack bounds from Windows x64 TEB
 /// gs:[0x08] = StackBase (high memory bound)
 /// gs:[0x10] = StackLimit (low memory bound)
+///
+/// # Safety
+/// Reads Windows x64 `gs:[0x08]` and `gs:[0x10]` TEB fields.
 #[inline(always)]
 pub unsafe fn get_teb_stack_limits() -> (u64, u64) {
     let mut stack_base: u64;
@@ -321,22 +624,30 @@ pub unsafe fn get_teb_stack_limits() -> (u64, u64) {
 }
 
 /// Strict stack frame validation with explicit boundary parameters (supports testing & shims)
+///
+/// # Safety
+/// `initial_context` must be a valid `CONTEXT` reference. Stack reads are gated by bounds
+/// and `VirtualQuery` readability checks.
 pub unsafe fn validate_stack_frames_with_bounds(
     initial_context: &CONTEXT,
-    image_base: u64,
+    _image_base: u64,
     stack_limit: u64,
     stack_base: u64,
 ) -> bool {
-    // 1. Initial frame validation
-    if initial_context.Rip == 0 || initial_context.Rsp == 0 || (initial_context.Rsp % 8 != 0) {
+    // 1. Initial frame and bounds validation (reject inverted or zero stack bounds)
+    if stack_base <= stack_limit
+        || initial_context.Rip == 0
+        || initial_context.Rsp == 0
+        || !initial_context.Rsp.is_multiple_of(8)
+    {
         return false;
     }
 
-    // Enforce stack boundaries if valid bounds are provided
-    if stack_base > stack_limit {
-        if initial_context.Rsp < stack_limit || initial_context.Rsp.saturating_add(8) > stack_base {
-            return false;
-        }
+    let Some(init_end) = initial_context.Rsp.checked_add(8) else {
+        return false;
+    };
+    if initial_context.Rsp < stack_limit || init_end > stack_base {
+        return false;
     }
 
     let mut ctx = ptr::read(initial_context);
@@ -344,14 +655,18 @@ pub unsafe fn validate_stack_frames_with_bounds(
 
     // Walk at least 2 frames (Caller -> Callee)
     while frames_walked < 2 {
-        if ctx.Rip == 0 || ctx.Rsp == 0 || (ctx.Rsp % 8 != 0) {
+        if ctx.Rip == 0 || ctx.Rsp == 0 || !ctx.Rsp.is_multiple_of(8) {
             return false;
         }
 
-        if stack_base > stack_limit {
-            if ctx.Rsp < stack_limit || ctx.Rsp.saturating_add(8) > stack_base {
-                return false;
-            }
+        let Some(frame_end) = ctx.Rsp.checked_add(8) else {
+            return false;
+        };
+        if ctx.Rsp < stack_limit || frame_end > stack_base {
+            return false;
+        }
+        if !is_valid_readable_range(ctx.Rsp as usize, 8) {
+            return false;
         }
 
         let mut image_base_out = 0u64;
@@ -359,13 +674,13 @@ pub unsafe fn validate_stack_frames_with_bounds(
 
         if entry.is_null() {
             // Leaf function unwinding: ret_addr is stored at [Rsp]
-            // Safe leaf frame dereference: RSP is 8-byte aligned and within stack bounds
-            let ret_addr = *(ctx.Rsp as *const u64);
+            // Safe leaf frame dereference: RSP is 8-byte aligned, in bounds, and VirtualQuery-readable
+            let ret_addr = ptr::read_volatile(ctx.Rsp as *const u64);
             if ret_addr == 0 {
                 return false;
             }
             ctx.Rip = ret_addr;
-            ctx.Rsp = ctx.Rsp.saturating_add(8);
+            ctx.Rsp = frame_end;
         } else {
             // Non-leaf function: RtlVirtualUnwind
             let mut handler_data: *mut c_void = ptr::null_mut();
@@ -395,67 +710,100 @@ pub unsafe fn validate_stack_frames_with_bounds(
 }
 
 /// Production entry point querying live TEB stack bounds
+///
+/// # Safety
+/// Reads TEB stack bounds and unwinds the current thread's stack frames.
 #[inline(always)]
 pub unsafe fn validate_stack_frames(initial_context: &CONTEXT, image_base: u64) -> bool {
     let (stack_limit, stack_base) = get_teb_stack_limits();
     validate_stack_frames_with_bounds(initial_context, image_base, stack_limit, stack_base)
 }
 
-/// Verify DRx registers using TinyVM
-unsafe fn verify_drx_integrity(context: &CONTEXT) -> bool {
-    // Requirements: 
-    // 1. Dr7 should be 0 (No HW BPs active) 
-    // 2. OR if active, Dr0-Dr3 must match "Internal Protection Heartbeat"
-    // We delegate this decision logic to TinyVM obfuscation.
-    
+/// Verify DRx registers using TinyVM.
+///
+/// Enforces:
+/// 1. Clean state: `Dr7 == 0 && Dr0 == 0 && Dr1 == 0 && Dr2 == 0 && Dr3 == 0`
+/// 2. Authorized heartbeat: `vm_key != 0 && Dr7 != 0 && (Dr7 & 0x2000) == 0 && Dr0 == vm_key * 0x13371337 && Dr1 == 0 && Dr2 == 0 && Dr3 == 0`
+///
+/// # Safety
+/// `context` must be a valid `CONTEXT` reference.
+pub unsafe fn verify_drx_integrity(context: &CONTEXT) -> bool {
     let dr7 = context.Dr7;
     let dr0 = context.Dr0;
-    
-    let vm_key = GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Relaxed) as u64;
-    // Magic match value: Key * 0x1337
-    let expected_heartbeat = vm_key.wrapping_mul(0x13371337); 
-    
-    let mut plain_bc = Vec::with_capacity(32);
-    let k = 0x55u8;
-    
-    // 1. Check Dr7 == 0
-    plain_bc.push(VmOp::op_load_imm());
-    plain_bc.extend_from_slice(&dr7.to_le_bytes());
-    plain_bc.push(VmOp::op_load_imm());
-    plain_bc.extend_from_slice(&0u64.to_le_bytes());
-    plain_bc.push(VmOp::op_cmp_eq()); // Pushes boolean result to stack (NO op_push)
-    
-    // 2. Check Dr0 == Expected
-    plain_bc.push(VmOp::op_load_imm());
-    plain_bc.extend_from_slice(&dr0.to_le_bytes());
-    plain_bc.push(VmOp::op_load_imm());
-    plain_bc.extend_from_slice(&expected_heartbeat.to_le_bytes());
-    plain_bc.push(VmOp::op_cmp_eq()); // Pushes boolean result to stack (NO op_push)
-    
-    // 3. OR results and exit
-    plain_bc.push(VmOp::op_or());
-    plain_bc.push(VmOp::op_exit());
-    
-    // 4. Encode using authentic rolling-key recurrence, position salt, and integrity token
-    let mut encoded = Vec::with_capacity(plain_bc.len());
-    let mut state_key: u8 = 0;
-    let token_raw = crate::protector::pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed);
-    let integrity_val = crate::protector::tiny_vm::diffuse_token(token_raw);
-    let global_entropy = crate::protector::global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Relaxed);
-    
-    for (vip, &plain) in plain_bc.iter().enumerate() {
-        let pos_salt = (vip as u8).wrapping_mul(0x7);
-        let raw_byte = plain.wrapping_sub(pos_salt) ^ k ^ state_key ^ integrity_val;
-        encoded.push(raw_byte);
-        
-        state_key = state_key.wrapping_add(raw_byte).wrapping_mul(0x1F);
-        state_key ^= (state_key << 1) ^ 0x3C;
-        let nl = ((state_key >> 2) & (state_key >> 3)) & 1;
-        state_key ^= nl;
-        state_key ^= global_entropy;
-    }
-    
-    let result = vm_execute(&encoded, k, 0);
-    result != 0
-}
+    let dr1 = context.Dr1;
+    let dr2 = context.Dr2;
+    let dr3 = context.Dr3;
 
+    // Snapshot vm_key and integrity_token ONCE so encoder and TinyVM share identical state
+    let vm_key_u8 = GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Acquire);
+    let integrity_token = crate::protector::pe_integrity::INTEGRITY_TOKEN.load(Ordering::Acquire);
+    let vm_key = vm_key_u8 as u64;
+    let expected_heartbeat = vm_key.wrapping_mul(0x13371337);
+
+    // Zero-allocation stack bytecode buffer (99 + 139 + 2 = 240 bytes)
+    let mut plain_bc = [0u8; 240];
+    let mut idx = 0usize;
+    let k = 0x55u8;
+
+    let push_byte = |bc: &mut [u8; 240], cursor: &mut usize, b: u8| {
+        bc[*cursor] = b;
+        *cursor += 1;
+    };
+    let push_u64 = |bc: &mut [u8; 240], cursor: &mut usize, v: u64| {
+        bc[*cursor..*cursor + 8].copy_from_slice(&v.to_le_bytes());
+        *cursor += 8;
+    };
+    let push_eq = |bc: &mut [u8; 240], cursor: &mut usize, a: u64, b: u64| {
+        push_byte(bc, cursor, VmOp::op_load_imm());
+        push_u64(bc, cursor, a);
+        push_byte(bc, cursor, VmOp::op_load_imm());
+        push_u64(bc, cursor, b);
+        push_byte(bc, cursor, VmOp::op_cmp_eq());
+    };
+    let push_ne = |bc: &mut [u8; 240], cursor: &mut usize, a: u64, b: u64| {
+        push_byte(bc, cursor, VmOp::op_load_imm());
+        push_u64(bc, cursor, a);
+        push_byte(bc, cursor, VmOp::op_load_imm());
+        push_u64(bc, cursor, b);
+        push_byte(bc, cursor, VmOp::op_cmp_ne());
+    };
+
+    // Branch A: clean = (dr7 == 0) & (dr0 == 0) & (dr1 == 0) & (dr2 == 0) & (dr3 == 0)
+    push_eq(&mut plain_bc, &mut idx, dr7, 0);
+    push_eq(&mut plain_bc, &mut idx, dr0, 0);
+    push_byte(&mut plain_bc, &mut idx, VmOp::op_and());
+    push_eq(&mut plain_bc, &mut idx, dr1, 0);
+    push_byte(&mut plain_bc, &mut idx, VmOp::op_and());
+    push_eq(&mut plain_bc, &mut idx, dr2, 0);
+    push_byte(&mut plain_bc, &mut idx, VmOp::op_and());
+    push_eq(&mut plain_bc, &mut idx, dr3, 0);
+    push_byte(&mut plain_bc, &mut idx, VmOp::op_and());
+
+    // Branch B: auth = (vm_key != 0) & (dr7 != 0) & ((dr7 & 0x2000) == 0) & (dr0 == expected_heartbeat) & (dr1 == 0) & (dr2 == 0) & (dr3 == 0)
+    push_ne(&mut plain_bc, &mut idx, vm_key, 0);
+    push_ne(&mut plain_bc, &mut idx, dr7, 0);
+    push_byte(&mut plain_bc, &mut idx, VmOp::op_and());
+    push_eq(&mut plain_bc, &mut idx, dr7 & 0x2000, 0);
+    push_byte(&mut plain_bc, &mut idx, VmOp::op_and());
+    push_eq(&mut plain_bc, &mut idx, dr0, expected_heartbeat);
+    push_byte(&mut plain_bc, &mut idx, VmOp::op_and());
+    push_eq(&mut plain_bc, &mut idx, dr1, 0);
+    push_byte(&mut plain_bc, &mut idx, VmOp::op_and());
+    push_eq(&mut plain_bc, &mut idx, dr2, 0);
+    push_byte(&mut plain_bc, &mut idx, VmOp::op_and());
+    push_eq(&mut plain_bc, &mut idx, dr3, 0);
+    push_byte(&mut plain_bc, &mut idx, VmOp::op_and());
+
+    // Result = clean | auth
+    push_byte(&mut plain_bc, &mut idx, VmOp::op_or());
+    push_byte(&mut plain_bc, &mut idx, VmOp::op_exit());
+    debug_assert_eq!(idx, 240);
+
+    let encoded = crate::protector::tiny_vm::encode_bytecode_array_with_keys(
+        &plain_bc,
+        k,
+        integrity_token,
+        vm_key_u8,
+    );
+    crate::protector::tiny_vm::vm_execute_with_keys(&encoded, k, 0, integrity_token, vm_key_u8) != 0
+}

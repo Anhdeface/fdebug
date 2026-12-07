@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use verification_suite::protector::{
-    global_state::{self, POISON_SEED, GLOBAL_VIRTUAL_MACHINE_KEY},
-    seed_orchestrator::get_dynamic_seed,
+    global_state::{self, GLOBAL_VIRTUAL_MACHINE_KEY, POISON_SEED},
     pe_integrity::{self, INTEGRITY_TOKEN},
+    seed_orchestrator::get_dynamic_seed,
     tiny_vm::{
         anti_trace_mutate_key, diffuse_token, encode_bytecode, is_anti_trace_heartbeat_active,
         is_environment_poisoned, vm_execute, TinyVm, VmOp,
@@ -145,7 +145,10 @@ fn test_adversarial_manual_bytecode_mode_h_and_legacy_fallback() {
 
     let encoded_h = encode_bytecode(&plain_h, enc_key);
     let result_h = vm_execute(&encoded_h, enc_key, 0);
-    assert_eq!(result_h, 579, "Modern Mode H execution must compute 123 + 456 = 579");
+    assert_eq!(
+        result_h, 579,
+        "Modern Mode H execution must compute 123 + 456 = 579"
+    );
 
     // Test 2: Arithmetic sequence in Legacy Mode L (encoded with legacy rotation)
     // [load_imm 100, load_imm 250, add, exit] -> 350
@@ -159,26 +162,32 @@ fn test_adversarial_manual_bytecode_mode_h_and_legacy_fallback() {
 
     let encoded_l = encode_manual_legacy(&plain_l, enc_key);
     let result_l = vm_execute(&encoded_l, enc_key, 0);
-    assert_eq!(result_l, 350, "Legacy Mode L fallback must compute 100 + 250 = 350");
+    assert_eq!(
+        result_l, 350,
+        "Legacy Mode L fallback must compute 100 + 250 = 350"
+    );
 
     // Test 3: Legacy jumping bytecode (Mode L fallback must also synchronize jump keys)
     // [load_imm 0, jz target(vip 14), load_imm 999, exit, target: load_imm 777, exit] -> 777
     let mut jump_l = Vec::new();
     jump_l.push(VmOp::op_load_imm());
     jump_l.extend_from_slice(&(0u64.to_le_bytes())); // vip 0..9
-    jump_l.push(VmOp::op_jz());                      // vip 9
-    jump_l.push(21u8);                               // target operand: vip 10 -> jumps to vip 21
-    jump_l.push(VmOp::op_load_imm());                // vip 11
+    jump_l.push(VmOp::op_jz()); // vip 9
+    jump_l.push(21u8); // target operand: vip 10 -> jumps to vip 21
+    jump_l.push(VmOp::op_load_imm()); // vip 11
     jump_l.extend_from_slice(&(999u64.to_le_bytes())); // vip 12..20
-    jump_l.push(VmOp::op_exit());                    // vip 20
-    // vip 21 target:
-    jump_l.push(VmOp::op_load_imm());                // vip 21
+    jump_l.push(VmOp::op_exit()); // vip 20
+                                  // vip 21 target:
+    jump_l.push(VmOp::op_load_imm()); // vip 21
     jump_l.extend_from_slice(&(777u64.to_le_bytes())); // vip 22..30
-    jump_l.push(VmOp::op_exit());                    // vip 30
+    jump_l.push(VmOp::op_exit()); // vip 30
 
     let encoded_jump_l = encode_manual_legacy(&jump_l, enc_key);
     let result_jump_l = vm_execute(&encoded_jump_l, enc_key, 0);
-    assert_eq!(result_jump_l, 777, "Legacy jump must execute target at vip=21 and return 777");
+    assert_eq!(
+        result_jump_l, 777,
+        "Legacy jump must execute target at vip=21 and return 777"
+    );
 }
 
 // ============================================================================
@@ -195,7 +204,10 @@ fn test_adversarial_clean_vs_poisoned_environment_distinction() {
 
     // Case A: Clean Uninitialized State (POISON_SEED = 0)
     POISON_SEED.store(0, Ordering::SeqCst);
-    assert!(!is_environment_poisoned(), "POISON_SEED = 0 must NOT be poisoned");
+    assert!(
+        !is_environment_poisoned(),
+        "POISON_SEED = 0 must NOT be poisoned"
+    );
 
     let s1 = fuckDebug::enc_string!("Clean uninitialized");
     assert_eq!(String::from_utf8_lossy(&s1), "Clean uninitialized");
@@ -225,7 +237,10 @@ fn test_adversarial_clean_vs_poisoned_environment_distinction() {
     let enc_bytes = encode_bytecode(&plain, 0x33);
 
     let res_poisoned = vm_execute(&enc_bytes, 0x33, 0);
-    assert_eq!(res_poisoned, 0, "vm_execute must return 0 when environment is poisoned");
+    assert_eq!(
+        res_poisoned, 0,
+        "vm_execute must return 0 when environment is poisoned"
+    );
 
     // Verify dynamic_str! returns decoy string under poisoned state
     let s_poisoned = fuckDebug::enc_string!("TopSecretSecret");
@@ -244,13 +259,19 @@ fn test_adversarial_clean_vs_poisoned_environment_distinction() {
     );
 
     let res_perturbed = vm_execute(&enc_bytes, 0x33, 0);
-    assert_eq!(res_perturbed, 0, "vm_execute must return 0 under perturbed seed");
+    assert_eq!(
+        res_perturbed, 0,
+        "vm_execute must return 0 under perturbed seed"
+    );
 
     // Case E: Restoration to Clean State
     POISON_SEED.store(clean_veh_seed, Ordering::SeqCst);
     assert!(!is_environment_poisoned(), "Restored seed must be clean");
     let res_restored = vm_execute(&enc_bytes, 0x33, 0);
-    assert_eq!(res_restored, 42, "vm_execute must resume returning 42 when clean");
+    assert_eq!(
+        res_restored, 42,
+        "vm_execute must resume returning 42 when clean"
+    );
 }
 
 // ============================================================================
@@ -275,7 +296,10 @@ fn test_adversarial_infinite_loop_budget_enforcement() {
     let result = vm_execute(&enc_loop, enc_key, 0);
     let elapsed = start.elapsed();
 
-    assert_eq!(result, 0, "Infinite loop bytecode must terminate and return 0");
+    assert_eq!(
+        result, 0,
+        "Infinite loop bytecode must terminate and return 0"
+    );
     assert!(
         elapsed.as_millis() < 500,
         "MAX_VM_STEPS must abort bounded loop quickly without hanging (took {:?})",
@@ -299,7 +323,10 @@ fn test_adversarial_stack_underflow_safety() {
 
     let enc_underflow = encode_bytecode(&underflow_bc, enc_key);
     let result = vm_execute(&enc_underflow, enc_key, 0);
-    assert_eq!(result, 0, "Empty stack operations must not synthesize non-zero exit values");
+    assert_eq!(
+        result, 0,
+        "Empty stack operations must not synthesize non-zero exit values"
+    );
 }
 
 #[test]
@@ -307,7 +334,10 @@ fn test_adversarial_anti_trace_permutation_derangement() {
     // Invariant: anti_trace_mutate_key has zero fixed points: f(k) != k for all k
     for k in 0..=255u8 {
         let mutated = anti_trace_mutate_key(k);
-        assert_ne!(mutated, k, "anti_trace_mutate_key must have zero fixed points (k={k})");
+        assert_ne!(
+            mutated, k,
+            "anti_trace_mutate_key must have zero fixed points (k={k})"
+        );
     }
 
     // Invariant: anti_trace_mutate_key has zero 2-cycles: f(f(k)) != k for all k

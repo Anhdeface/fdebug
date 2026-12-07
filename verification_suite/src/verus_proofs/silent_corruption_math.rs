@@ -217,6 +217,199 @@ verus! {
     {
         assert_bitvector_by({});
     }
+
+    // ========================================================================
+    // 4. F9: OVERFLOW-FREE SOFT CORRUPTION DELAY CLAMPING
+    // ========================================================================
+
+    pub open spec fn spec_soft_corruption_delay(score: u32, is_main: bool) -> u64 {
+        if score < 50u32 {
+            0u64
+        } else {
+            let delta = (score - 50u32) as nat;
+            let sq = delta * delta;
+            let cap_ms: nat = if is_main { 50nat } else { 500nat };
+            if sq >= cap_ms {
+                cap_ms as u64
+            } else {
+                sq as u64
+            }
+        }
+    }
+
+    pub proof fn theorem_soft_corruption_delay_bounded_and_exact(score: u32, is_main: bool)
+        ensures
+            spec_soft_corruption_delay(score, is_main) <= 500u64,
+            is_main ==> spec_soft_corruption_delay(score, is_main) <= 50u64,
+            score < 50u32 ==> spec_soft_corruption_delay(score, is_main) == 0u64,
+            score == 50u32 ==> spec_soft_corruption_delay(score, is_main) == 0u64,
+            score == 51u32 ==> spec_soft_corruption_delay(score, is_main) == 1u64,
+            spec_soft_corruption_delay(0xFFFF_FFFFu32, true) == 50u64,
+            spec_soft_corruption_delay(0xFFFF_FFFFu32, false) == 500u64,
+    {
+    }
+
+    // ========================================================================
+    // 5. F9: TWO-LAYER PROTECTOR ENCRYPT / DECRYPT BYTEWISE ROUNDTRIP
+    // ========================================================================
+
+    pub open spec fn spec_protector_byte_shift(key: u64, idx: u32) -> u32
+        recommends idx < 8u32
+    {
+        ((key >> (idx * 2u32)) & 0x7u64) as u32
+    }
+
+    pub open spec fn spec_rotl8(val: u8, shift: u32) -> u8 {
+        let s = shift % 8u32;
+        if s == 0u32 {
+            val
+        } else {
+            ((val << s) | (val >> (8u32 - s)))
+        }
+    }
+
+    pub open spec fn spec_rotr8(val: u8, shift: u32) -> u8 {
+        let s = shift % 8u32;
+        if s == 0u32 {
+            val
+        } else {
+            ((val >> s) | (val << (8u32 - s)))
+        }
+    }
+
+    pub open spec fn spec_protector_encrypt_byte(
+        b: u8,
+        idx: u32,
+        key: u64,
+        anti_debug_key: u8,
+    ) -> u8 {
+        let layer1 = if idx < 8u32 {
+            let shift = spec_protector_byte_shift(key, idx);
+            spec_rotl8(b, shift) ^ (key as u8)
+        } else {
+            b
+        };
+        layer1 ^ anti_debug_key
+    }
+
+    pub open spec fn spec_protector_decrypt_byte(
+        b: u8,
+        idx: u32,
+        key: u64,
+        anti_debug_key: u8,
+    ) -> u8 {
+        let unmasked = b ^ anti_debug_key;
+        if idx < 8u32 {
+            let shift = spec_protector_byte_shift(key, idx);
+            spec_rotr8(unmasked ^ (key as u8), shift)
+        } else {
+            unmasked
+        }
+    }
+
+    pub proof fn theorem_protector_byte_roundtrip(
+        b: u8,
+        idx: u32,
+        key: u64,
+        anti_debug_key: u8,
+    )
+        ensures
+            spec_protector_decrypt_byte(
+                spec_protector_encrypt_byte(b, idx, key, anti_debug_key),
+                idx,
+                key,
+                anti_debug_key,
+            ) == b,
+            spec_protector_encrypt_byte(
+                spec_protector_decrypt_byte(b, idx, key, anti_debug_key),
+                idx,
+                key,
+                anti_debug_key,
+            ) == b,
+    {
+        assert_bitvector_by({});
+    }
+
+    pub proof fn theorem_protector_byte_key_divergence(
+        b: u8,
+        idx: u32,
+        key: u64,
+        ad1: u8,
+        ad2: u8,
+    )
+        requires ad1 != ad2
+        ensures
+            spec_protector_decrypt_byte(
+                spec_protector_encrypt_byte(b, idx, key, ad1),
+                idx,
+                key,
+                ad2,
+            ) != b,
+    {
+        assert_bitvector_by({});
+    }
+
+    // ========================================================================
+    // 6. F9: VALIDATE_LICENSE PARITY & TOKEN COUPLING SOUNDNESS
+    // ========================================================================
+
+    pub open spec fn spec_validate_license_coupled(
+        format_valid: bool,
+        token: u64,
+        canonical_clean: u64,
+    ) -> bool {
+        format_valid && ((token ^ canonical_clean) == 0u64)
+    }
+
+    pub proof fn theorem_validate_license_soundness(
+        format_valid: bool,
+        token: u64,
+        canonical_clean: u64,
+    )
+        ensures
+            !format_valid ==> !spec_validate_license_coupled(format_valid, token, canonical_clean),
+            token != canonical_clean ==> !spec_validate_license_coupled(format_valid, token, canonical_clean),
+            (format_valid && token == canonical_clean)
+                ==> spec_validate_license_coupled(format_valid, token, canonical_clean),
+    {
+        assert_bitvector_by({});
+    }
+
+    // ========================================================================
+    // 7. F9: UTF-8 CHAR-INDEX BOUNDS & NON-ASCII SCALAR MUTATION SAFETY
+    // ========================================================================
+
+    pub open spec fn spec_is_valid_unicode_scalar(cp: u32) -> bool {
+        cp <= 0x10_FFFFu32 && (cp < 0xD800u32 || cp > 0xDFFFu32)
+    }
+
+    pub open spec fn spec_corrupt_char_index(selector: u64, char_count: usize) -> usize
+        recommends char_count > 0usize
+    {
+        (selector % (char_count as u64)) as usize
+    }
+
+    pub open spec fn spec_corrupt_non_ascii_scalar(cp: u32) -> u32 {
+        cp ^ 1u32
+    }
+
+    pub proof fn theorem_utf8_char_index_in_bounds(selector: u64, char_count: usize)
+        requires char_count > 0usize
+        ensures spec_corrupt_char_index(selector, char_count) < char_count
+    {
+    }
+
+    pub proof fn theorem_non_ascii_scalar_flip_valid_and_distinct(cp: u32)
+        requires
+            cp >= 0x80u32,
+            spec_is_valid_unicode_scalar(cp),
+        ensures ({
+            let mutated = spec_corrupt_non_ascii_scalar(cp);
+            mutated != cp && mutated >= 0x80u32 && spec_is_valid_unicode_scalar(mutated)
+        }),
+    {
+        assert_bitvector_by({});
+    }
 }
 
 // ============================================================================
@@ -228,11 +421,55 @@ pub const GOLDEN_RATIO_INVERSE_64: u64 = 0xF1DE83E19937733D;
 pub const BASE_KEY_MASK_64: u64 = 0x61C8864680B583EB;
 
 #[inline(always)]
+pub fn exec_soft_corruption_delay(score: u32, is_main: bool) -> u64 {
+    if score < 50 {
+        0
+    } else {
+        let delta = score.saturating_sub(50) as u64;
+        let cap_ms = if is_main { 50u64 } else { 500u64 };
+        delta.saturating_mul(delta).min(cap_ms)
+    }
+}
+
+#[inline(always)]
+pub fn exec_protector_encrypt_byte(b: u8, idx: usize, key: u64, anti_debug_key: u8) -> u8 {
+    let layer1 = if idx < 8 {
+        let shift = ((key >> (idx * 2)) & 0x7) as u32;
+        b.rotate_left(shift) ^ (key as u8)
+    } else {
+        b
+    };
+    layer1 ^ anti_debug_key
+}
+
+#[inline(always)]
+pub fn exec_protector_decrypt_byte(b: u8, idx: usize, key: u64, anti_debug_key: u8) -> u8 {
+    let unmasked = b ^ anti_debug_key;
+    if idx < 8 {
+        let shift = ((key >> (idx * 2)) & 0x7) as u32;
+        (unmasked ^ (key as u8)).rotate_right(shift)
+    } else {
+        unmasked
+    }
+}
+
+#[inline(always)]
+pub fn exec_validate_license_coupled(format_valid: bool, token: u64, canonical_clean: u64) -> bool {
+    format_valid && ((token ^ canonical_clean) == 0)
+}
+
+#[inline(always)]
+pub fn exec_corrupt_non_ascii_scalar(cp: u32) -> u32 {
+    cp ^ 1
+}
+
+#[inline(always)]
 pub fn exec_derive_transformation_key(seed: u32, score: u32, poison: u64) -> u64 {
     let base_key = (seed as u64) ^ BASE_KEY_MASK_64;
     let mut key = base_key;
     if score > 0 {
-        key = key.wrapping_add(score as u64)
+        key = key
+            .wrapping_add(score as u64)
             .rotate_left(score % 61)
             .wrapping_mul(GOLDEN_RATIO_PRIME_64);
     }
@@ -270,8 +507,14 @@ mod tests {
     #[test]
     fn test_canonical_key_matches_formula() {
         let test_seeds = [
-            0x00000000u32, 0x00000001, 0x0000002A, 0x12345678,
-            0x55AA55AA, 0xDEADBEEF, 0x80000000, 0xFFFFFFFF,
+            0x00000000u32,
+            0x00000001,
+            0x0000002A,
+            0x12345678,
+            0x55AA55AA,
+            0xDEADBEEF,
+            0x80000000,
+            0xFFFFFFFF,
         ];
         let test_poisons = [
             0x0000_0000_0000_0000u64,
@@ -285,7 +528,11 @@ mod tests {
             for &poison in &test_poisons {
                 let base_key = (seed as u64) ^ BASE_KEY_MASK_64;
                 let key = exec_derive_transformation_key(seed, 0, poison);
-                assert_eq!(key, base_key ^ poison, "Canonical key failed to match closed-form formula");
+                assert_eq!(
+                    key,
+                    base_key ^ poison,
+                    "Canonical key failed to match closed-form formula"
+                );
 
                 // Invertibility check
                 let recovered_base = exec_invert_transformation_key(key, 0, poison);
@@ -299,28 +546,55 @@ mod tests {
         // 1. Two-sided modular inverse identity
         let prod_lr = GOLDEN_RATIO_PRIME_64.wrapping_mul(GOLDEN_RATIO_INVERSE_64);
         let prod_rl = GOLDEN_RATIO_INVERSE_64.wrapping_mul(GOLDEN_RATIO_PRIME_64);
-        assert_eq!(prod_lr, 1u64, "Left-right modular inverse multiplication must equal 1 (mod 2^64)");
-        assert_eq!(prod_rl, 1u64, "Right-left modular inverse multiplication must equal 1 (mod 2^64)");
+        assert_eq!(
+            prod_lr, 1u64,
+            "Left-right modular inverse multiplication must equal 1 (mod 2^64)"
+        );
+        assert_eq!(
+            prod_rl, 1u64,
+            "Right-left modular inverse multiplication must equal 1 (mod 2^64)"
+        );
 
         // 2. Bidirectional round-trip across boundary values
         let test_vals = [
-            0u64, 1, 2, u64::MAX, u64::MAX - 1, 1 << 63, (1 << 63) - 1,
-            0x1234_5678_9ABC_DEF0, 0xCAFE_BABE_1337_C0DE,
-            GOLDEN_RATIO_PRIME_64, GOLDEN_RATIO_INVERSE_64,
+            0u64,
+            1,
+            2,
+            u64::MAX,
+            u64::MAX - 1,
+            1 << 63,
+            (1 << 63) - 1,
+            0x1234_5678_9ABC_DEF0,
+            0xCAFE_BABE_1337_C0DE,
+            GOLDEN_RATIO_PRIME_64,
+            GOLDEN_RATIO_INVERSE_64,
         ];
         for &x in &test_vals {
-            let fwd_rev = x.wrapping_mul(GOLDEN_RATIO_PRIME_64).wrapping_mul(GOLDEN_RATIO_INVERSE_64);
-            assert_eq!(fwd_rev, x, "Golden ratio multiplication forward-reverse roundtrip failed for {x:#018X}");
+            let fwd_rev = x
+                .wrapping_mul(GOLDEN_RATIO_PRIME_64)
+                .wrapping_mul(GOLDEN_RATIO_INVERSE_64);
+            assert_eq!(
+                fwd_rev, x,
+                "Golden ratio multiplication forward-reverse roundtrip failed for {x:#018X}"
+            );
 
-            let rev_fwd = x.wrapping_mul(GOLDEN_RATIO_INVERSE_64).wrapping_mul(GOLDEN_RATIO_PRIME_64);
-            assert_eq!(rev_fwd, x, "Golden ratio multiplication reverse-forward roundtrip failed for {x:#018X}");
+            let rev_fwd = x
+                .wrapping_mul(GOLDEN_RATIO_INVERSE_64)
+                .wrapping_mul(GOLDEN_RATIO_PRIME_64);
+            assert_eq!(
+                rev_fwd, x,
+                "Golden ratio multiplication reverse-forward roundtrip failed for {x:#018X}"
+            );
 
             // 3. Bitwise left rotation two-sided invertibility across all shifts 0..=64
             for shift in 0..=64u32 {
                 let s = shift % 64;
                 let inv_s = if s == 0 { 0 } else { 64 - s };
                 let rot_roundtrip = x.rotate_left(s).rotate_left(inv_s);
-                assert_eq!(rot_roundtrip, x, "Rotation roundtrip failed at shift {shift} for {x:#018X}");
+                assert_eq!(
+                    rot_roundtrip, x,
+                    "Rotation roundtrip failed at shift {shift} for {x:#018X}"
+                );
             }
         }
     }
@@ -340,7 +614,8 @@ mod tests {
         for &score in &test_scores {
             let corrupted_key = exec_derive_transformation_key(seed, score, poison);
             assert_ne!(
-                corrupted_key, clean_key,
+                corrupted_key,
+                clean_key,
                 "Score {score} (rot={}) failed to diverge transformation key!",
                 score % 61
             );
@@ -365,21 +640,37 @@ mod tests {
         for bit in 0..64 {
             let delta = 1u64 << bit;
             let key_corrupt = exec_derive_transformation_key(seed, score, poison_clean ^ delta);
-            assert_ne!(key_corrupt, key_clean, "Poison delta at bit {bit} failed to diverge key!");
+            assert_ne!(
+                key_corrupt, key_clean,
+                "Poison delta at bit {bit} failed to diverge key!"
+            );
 
             // Vernam cipher failure under corrupted key
             let plaintext = 0xDEAD_BEEF_FEED_F00Du64;
             let ciphertext = plaintext ^ key_clean;
             let recovered_clean = ciphertext ^ key_clean;
             let recovered_corrupt = ciphertext ^ key_corrupt;
-            assert_eq!(recovered_clean, plaintext, "Pristine decryption roundtrip failed");
-            assert_ne!(recovered_corrupt, plaintext, "Corrupted key should fail to recover plaintext at bit {bit}!");
+            assert_eq!(
+                recovered_clean, plaintext,
+                "Pristine decryption roundtrip failed"
+            );
+            assert_ne!(
+                recovered_corrupt, plaintext,
+                "Corrupted key should fail to recover plaintext at bit {bit}!"
+            );
         }
 
         // 2. Multi-bit poison perturbations
-        for &pattern in &[0x5555_5555_5555_5555u64, 0xAAAA_AAAA_AAAA_AAAA, 0xFFFF_FFFF_FFFF_FFFF] {
+        for &pattern in &[
+            0x5555_5555_5555_5555u64,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0xFFFF_FFFF_FFFF_FFFF,
+        ] {
             let key_corrupt = exec_derive_transformation_key(seed, score, poison_clean ^ pattern);
-            assert_ne!(key_corrupt, key_clean, "Multi-bit poison pattern failed to diverge key!");
+            assert_ne!(
+                key_corrupt, key_clean,
+                "Multi-bit poison pattern failed to diverge key!"
+            );
         }
     }
 }

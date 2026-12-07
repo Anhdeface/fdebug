@@ -36,10 +36,7 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
-use verification_suite::protector::{
-    global_state,
-    seed_orchestrator,
-};
+use verification_suite::protector::{global_state, seed_orchestrator};
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -111,14 +108,18 @@ fn is_active_shard_local(index: usize, pair_map: u64) -> bool {
 fn get_active_shard_indices() -> Vec<usize> {
     let seed = seed_orchestrator::get_dynamic_seed();
     let pair_map = mix_seed_to_u64_local(seed);
-    (0..128).filter(|&i| is_active_shard_local(i, pair_map)).collect()
+    (0..128)
+        .filter(|&i| is_active_shard_local(i, pair_map))
+        .collect()
 }
 
 /// Retrieve all 64 decoy shard indices under the dynamic seed
 fn get_decoy_shard_indices() -> Vec<usize> {
     let seed = seed_orchestrator::get_dynamic_seed();
     let pair_map = mix_seed_to_u64_local(seed);
-    (0..128).filter(|&i| !is_active_shard_local(i, pair_map)).collect()
+    (0..128)
+        .filter(|&i| !is_active_shard_local(i, pair_map))
+        .collect()
 }
 
 /// Write a decoded numerical value directly into a shard
@@ -160,7 +161,10 @@ fn extract_decoy_prng_multiplier() -> u64 {
 
 /// Compute modular inverse of odd `a` modulo 2^64 using Newton-Raphson iteration
 fn mod_inverse_u64(a: u64) -> u64 {
-    assert!(a & 1 == 1, "Modular inverse mod 2^64 exists only for odd numbers");
+    assert!(
+        a & 1 == 1,
+        "Modular inverse mod 2^64 exists only for odd numbers"
+    );
     // Start with 3 bits of inverse
     let mut inv = (3u64.wrapping_mul(a)) ^ 2;
     // Newton-Raphson: x_{k+1} = x_k * (2 - a * x_k) doubles precision each step
@@ -183,7 +187,11 @@ fn test_adversarial_task1_boundary_sums_around_2_to_32() {
 
     global_state::initialize_veh_protection();
     let active_shards = get_active_shard_indices();
-    assert_eq!(active_shards.len(), 64, "Must have exactly 64 active shards");
+    assert_eq!(
+        active_shards.len(),
+        64,
+        "Must have exactly 64 active shards"
+    );
     clear_active_shards(&active_shards);
 
     let a0 = active_shards[0];
@@ -203,7 +211,8 @@ fn test_adversarial_task1_boundary_sums_around_2_to_32() {
     write_shard_value(a1, 0x8000_0000);
     let s_at_2_32 = global_state::reconstruct_threat_score();
     assert_eq!(
-        s_at_2_32, u32::MAX,
+        s_at_2_32,
+        u32::MAX,
         "Sum == 2^32 must saturate at u32::MAX without wrapping to 0!"
     );
 
@@ -212,7 +221,8 @@ fn test_adversarial_task1_boundary_sums_around_2_to_32() {
     write_shard_value(a1, 0x8000_0001);
     let s_2_32_plus_1 = global_state::reconstruct_threat_score();
     assert_eq!(
-        s_2_32_plus_1, u32::MAX,
+        s_2_32_plus_1,
+        u32::MAX,
         "Sum == 2^32 + 1 must saturate at u32::MAX without wrapping to 1!"
     );
 
@@ -221,7 +231,8 @@ fn test_adversarial_task1_boundary_sums_around_2_to_32() {
     write_shard_value(a1, 0x8000_0010);
     let s_2_32_plus_16 = global_state::reconstruct_threat_score();
     assert_eq!(
-        s_2_32_plus_16, u32::MAX,
+        s_2_32_plus_16,
+        u32::MAX,
         "Sum == 2^32 + 16 must saturate at u32::MAX without wrapping to 16!"
     );
 
@@ -232,7 +243,8 @@ fn test_adversarial_task1_boundary_sums_around_2_to_32() {
     write_shard_value(a2, 0x8000_0000);
     let s_2_33_minus_1 = global_state::reconstruct_threat_score();
     assert_eq!(
-        s_2_33_minus_1, u32::MAX,
+        s_2_33_minus_1,
+        u32::MAX,
         "Sum == 2^33 - 1 must saturate at u32::MAX without wrapping!"
     );
 
@@ -242,7 +254,8 @@ fn test_adversarial_task1_boundary_sums_around_2_to_32() {
     write_shard_value(a2, 2);
     let s_at_2_33 = global_state::reconstruct_threat_score();
     assert_eq!(
-        s_at_2_33, u32::MAX,
+        s_at_2_33,
+        u32::MAX,
         "Sum >= 2^33 must saturate at u32::MAX without wrapping!"
     );
 
@@ -254,7 +267,8 @@ fn test_adversarial_task1_boundary_sums_around_2_to_32() {
     write_shard_value(a3, 0xFFFF_FFFF);
     let s_at_2_34 = global_state::reconstruct_threat_score();
     assert_eq!(
-        s_at_2_34, u32::MAX,
+        s_at_2_34,
+        u32::MAX,
         "Sum == 4 * (2^32 - 1) must saturate at u32::MAX!"
     );
 
@@ -265,7 +279,8 @@ fn test_adversarial_task1_boundary_sums_around_2_to_32() {
     }
     let s_max_all_64 = global_state::reconstruct_threat_score();
     assert_eq!(
-        s_max_all_64, u32::MAX,
+        s_max_all_64,
+        u32::MAX,
         "All 64 active shards at u32::MAX (~2^38 sum) must saturate strictly at u32::MAX!"
     );
 
@@ -298,9 +313,11 @@ fn test_adversarial_task1_multi_shard_combinatorial_partitions() {
 
         let score = global_state::reconstruct_threat_score();
         assert_eq!(
-            score, u32::MAX,
+            score,
+            u32::MAX,
             "Partition across {} shards with sum (2^32 + 42) must saturate at u32::MAX (got {})",
-            k, score
+            k,
+            score
         );
     }
 
@@ -327,7 +344,7 @@ fn test_adversarial_task1_monotonicity_bolero_property() {
         .with_arbitrary::<ArbitraryActiveShardDelta>()
         .for_each(|input| {
             let shard_idx = active_shards[(input.shard_selector as usize) % active_shards.len()];
-            
+
             // Set base value
             write_shard_value(shard_idx, input.base_value);
             let score_before = global_state::reconstruct_threat_score();
@@ -386,7 +403,9 @@ fn test_adversarial_task2_decay_remainder_sequences() {
     global_state::recalculate_global_integrity();
     assert!(global_state::validate_global_integrity());
 
-    let jumps = [299u64, 301u64, 599u64, 601u64, 0u64, 300u64, 150u64, 150u64, 450u64, 900u64, 1u64];
+    let jumps = [
+        299u64, 301u64, 599u64, 601u64, 0u64, 300u64, 150u64, 150u64, 450u64, 900u64, 1u64,
+    ];
     let mut simulated_current_time = base_start_time;
     let mut total_simulated_elapsed = 0u64;
 
@@ -402,13 +421,15 @@ fn test_adversarial_task2_decay_remainder_sequences() {
             if decay_intervals > 0 {
                 let new_last_decay_time = last_time_val + decay_intervals * 300;
                 global_state::GLOBAL_LAST_DECAY_TIME.store(new_last_decay_time, Ordering::SeqCst);
-                
+
                 // Decay active shards proportionally
                 let total_decay = (decay_intervals as u32).saturating_mul(5);
                 let active_shards = get_active_shard_indices();
                 let mut rem_decay = total_decay;
                 for &idx in &active_shards {
-                    if rem_decay == 0 { break; }
+                    if rem_decay == 0 {
+                        break;
+                    }
                     let mask = global_state::get_shard_mask(idx);
                     let enc = global_state::SUSPICION_SHARDS[idx].load(Ordering::SeqCst);
                     let val = (enc ^ mask).rotate_right(idx as u32 % 32);
@@ -476,14 +497,16 @@ fn test_adversarial_task2_sub_threshold_micro_steps_accumulation() {
         let intervals = elapsed / 300;
 
         if intervals > 0 {
-            let new_time = global_state::GLOBAL_LAST_DECAY_TIME.load(Ordering::Relaxed) + intervals * 300;
+            let new_time =
+                global_state::GLOBAL_LAST_DECAY_TIME.load(Ordering::Relaxed) + intervals * 300;
             global_state::GLOBAL_LAST_DECAY_TIME.store(new_time, Ordering::SeqCst);
             global_state::recalculate_global_integrity();
         }
 
         assert!(
             global_state::validate_global_integrity(),
-            "Integrity must hold at micro-step {}", step
+            "Integrity must hold at micro-step {}",
+            step
         );
 
         if step < 100 {
@@ -491,7 +514,8 @@ fn test_adversarial_task2_sub_threshold_micro_steps_accumulation() {
             assert_eq!(
                 global_state::GLOBAL_LAST_DECAY_TIME.load(Ordering::SeqCst),
                 base_start_time,
-                "Micro-step {} should not trigger decay yet", step
+                "Micro-step {} should not trigger decay yet",
+                step
             );
             assert_eq!(
                 current_time - global_state::GLOBAL_LAST_DECAY_TIME.load(Ordering::SeqCst),
@@ -571,8 +595,12 @@ fn test_adversarial_task2_massive_time_jump_conservation() {
 
 /// Compute gcd of two u64 integers using binary Euclidean algorithm
 fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    if a == 0 { return b; }
-    if b == 0 { return a; }
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
 
     let shift = (a | b).trailing_zeros();
     a >>= a.trailing_zeros();
@@ -597,30 +625,33 @@ fn test_adversarial_task3_multiplier_oddness_gcd_and_modular_inverse() {
 
     // 1. Oddness proof
     assert_eq!(
-        m & 1, 1,
-        "Multiplier 0x{:016X} MUST be odd (bit 0 == 1) for coprimality with 2^64", m
+        m & 1,
+        1,
+        "Multiplier 0x{:016X} MUST be odd (bit 0 == 1) for coprimality with 2^64",
+        m
     );
 
     // 2. GCD with 2^64: since 2^64 has only prime factor 2, gcd(M, 2^64) == 1 iff M is odd
     let gcd = gcd_u64(m, 1u64 << 63); // test with large power of 2
-    assert_eq!(
-        gcd, 1,
-        "gcd(M, 2^63) must be 1. Got: {}", gcd
-    );
+    assert_eq!(gcd, 1, "gcd(M, 2^63) must be 1. Got: {}", gcd);
 
     // 3. Modular Inverse mod 2^64
     let m_inv = mod_inverse_u64(m);
     let identity = m.wrapping_mul(m_inv);
     assert_eq!(
         identity, 1u64,
-        "Modular inverse verification failed: M * M^-1 mod 2^64 must be 1. Got: 0x{:016X}", identity
+        "Modular inverse verification failed: M * M^-1 mod 2^64 must be 1. Got: 0x{:016X}",
+        identity
     );
 
     println!("[Task 3] PRNG Multiplier: 0x{:016X}", m);
     println!("[Task 3] Parity bit (M & 1): {}", m & 1);
     println!("[Task 3] gcd(M, 2^64): 1 (Proven coprime)");
     println!("[Task 3] Modular Inverse M^-1 mod 2^64: 0x{:016X}", m_inv);
-    println!("[Task 3] Bijective Identity: (0x{:016X} * 0x{:016X}) mod 2^64 == {}", m, m_inv, identity);
+    println!(
+        "[Task 3] Bijective Identity: (0x{:016X} * 0x{:016X}) mod 2^64 == {}",
+        m, m_inv, identity
+    );
 
     // 4. Injectivity verification: x1 != x2 ==> x1 * M != x2 * M
     // Test across all 64 basis vector single-bit perturbations
@@ -654,7 +685,11 @@ fn test_adversarial_task3_bit_coverage_and_entropy_distribution() {
         let target_y = 1u64 << bit;
         let target_x = target_y.wrapping_mul(m_inv);
         let actual_y = target_x.wrapping_mul(m);
-        assert_eq!(actual_y, target_y, "Bijection inverted target_y bit {}", bit);
+        assert_eq!(
+            actual_y, target_y,
+            "Bijection inverted target_y bit {}",
+            bit
+        );
 
         if (actual_y >> bit) & 1 == 1 {
             bit_can_be_one[bit] = true;
@@ -674,11 +709,13 @@ fn test_adversarial_task3_bit_coverage_and_entropy_distribution() {
     for bit in 0..64 {
         assert!(
             bit_can_be_zero[bit],
-            "Output bit {} is permanently stuck at 1!", bit
+            "Output bit {} is permanently stuck at 1!",
+            bit
         );
         assert!(
             bit_can_be_one[bit],
-            "Output bit {} is permanently stuck at 0!", bit
+            "Output bit {} is permanently stuck at 0!",
+            bit
         );
     }
 
@@ -696,19 +733,22 @@ fn test_adversarial_task3_knuth_mmix_hull_dobell_full_period() {
 
     // Condition 1: c and m are coprime (since m = 2^64, c must be odd)
     assert_eq!(
-        c & 1, 1,
+        c & 1,
+        1,
         "Hull-Dobell Condition 1 violated: c must be odd (coprime to 2^64)"
     );
 
     // Condition 2: a - 1 is divisible by all prime factors of m (prime factor is 2, so a must be odd)
     assert_eq!(
-        a & 1, 1,
+        a & 1,
+        1,
         "Hull-Dobell Condition 2 violated: a must be odd so a - 1 is divisible by 2"
     );
 
     // Condition 3: a - 1 is divisible by 4 (since m is divisible by 4)
     assert_eq!(
-        (a.wrapping_sub(1)) & 3, 0,
+        (a.wrapping_sub(1)) & 3,
+        0,
         "Hull-Dobell Condition 3 violated: (a - 1) mod 4 must be 0"
     );
 
@@ -727,13 +767,18 @@ fn test_adversarial_task3_knuth_mmix_hull_dobell_full_period() {
         rng = rng.wrapping_mul(a).wrapping_add(c);
         let idx = ((rng >> 32) & 0x7F) as usize;
         if !is_active_shard_local(idx, pair_map) {
-            assert!(decoy_shards.contains(&idx), "Generated index {} must be a valid decoy shard", idx);
+            assert!(
+                decoy_shards.contains(&idx),
+                "Generated index {} must be a valid decoy shard",
+                idx
+            );
             visited_decoys.insert(idx);
         }
     }
 
     assert_eq!(
-        visited_decoys.len(), 64,
+        visited_decoys.len(),
+        64,
         "All 64 decoy shards must be reachable by the PRNG! Visited: {}/64",
         visited_decoys.len()
     );
@@ -764,14 +809,25 @@ fn test_adversarial_task4_decoy_shard_tamper_isolation() {
         assert!(all_shards.insert(a), "Duplicate active shard {}", a);
     }
     for &d in &decoy_shards {
-        assert!(all_shards.insert(d), "Active and Decoy shards overlap on {}!", d);
+        assert!(
+            all_shards.insert(d),
+            "Active and Decoy shards overlap on {}!",
+            d
+        );
     }
-    assert_eq!(all_shards.len(), 128, "Active + Decoy must partition all 128 shards exactly");
+    assert_eq!(
+        all_shards.len(),
+        128,
+        "Active + Decoy must partition all 128 shards exactly"
+    );
 
     // 1. Clean state: active shards = 0
     clear_active_shards(&active_shards);
     let base_score = global_state::reconstruct_threat_score();
-    assert_eq!(base_score, 0, "Clean active shards must yield threat score = 0");
+    assert_eq!(
+        base_score, 0,
+        "Clean active shards must yield threat score = 0"
+    );
 
     // 2. Adversarial Tamper: Write maximum 0xFFFFFFFF into ALL 64 DECOY shards!
     for &d in &decoy_shards {
@@ -790,7 +846,8 @@ fn test_adversarial_task4_decoy_shard_tamper_isolation() {
     write_shard_value(active_shards[1], 456);
     let legitimate_score = global_state::reconstruct_threat_score();
     assert_eq!(
-        legitimate_score, 123 + 456,
+        legitimate_score,
+        123 + 456,
         "Legitimate score from active shards must be exactly 579"
     );
 
@@ -802,7 +859,8 @@ fn test_adversarial_task4_decoy_shard_tamper_isolation() {
 
     let legitimate_score_after_noise = global_state::reconstruct_threat_score();
     assert_eq!(
-        legitimate_score_after_noise, 123 + 456,
+        legitimate_score_after_noise,
+        123 + 456,
         "Chaotic noise in decoy shards altered active threat score!"
     );
 
@@ -837,11 +895,18 @@ fn test_adversarial_task2_interleaved_decay_and_suspicion_addition() {
         global_state::add_suspicion(sev);
         assert!(
             global_state::validate_global_integrity(),
-            "Integrity must hold after add_suspicion in round {}", round
+            "Integrity must hold after add_suspicion in round {}",
+            round
         );
 
         // 2. Advance time by varying deltas (some < 300, some > 300)
-        let delta = if round % 3 == 0 { 120 } else if round % 3 == 1 { 350 } else { 700 };
+        let delta = if round % 3 == 0 {
+            120
+        } else if round % 3 == 1 {
+            350
+        } else {
+            700
+        };
         sim_clock += delta;
 
         let last_time = global_state::GLOBAL_LAST_DECAY_TIME.load(Ordering::Relaxed);
@@ -859,7 +924,8 @@ fn test_adversarial_task2_interleaved_decay_and_suspicion_addition() {
         // 3. Verify integrity invariant
         assert!(
             global_state::validate_global_integrity(),
-            "Integrity must hold after interleaved decay round {}", round
+            "Integrity must hold after interleaved decay round {}",
+            round
         );
     }
 
@@ -918,4 +984,3 @@ fn test_adversarial_task2_concurrent_access_stress() {
 
     println!("[Task 2] Concurrent access stress (8 threads x 500 ops = 4,000 ops) completed without deadlock or panic.");
 }
-

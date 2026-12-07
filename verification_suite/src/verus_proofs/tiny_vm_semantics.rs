@@ -300,11 +300,362 @@ verus! {
             forall|i: int| 0 <= i < 31 ==> model_pop(model_push(vm, val)).0.v_stack[i] == vm.v_stack[i],
     {
     }
+
+    // ========================================================================
+    // 8. MODE H ROLLING-KEY NON-LINEAR FEEDBACK & JUMP SYNCHRONIZATION
+    // ========================================================================
+
+    pub open spec fn spec_mode_h_nl(k: u8) -> u8 {
+        ((k >> 2u8) & (k >> 3u8)) & 1u8
+    }
+
+    pub open spec fn spec_mode_h_next_key(key: u8, raw_byte: u8, global_entropy: u8) -> u8 {
+        let s1 = key.wrapping_add(raw_byte).wrapping_mul(0x1Fu8);
+        let s2 = s1 ^ ((s1 << 1u8) ^ 0x3Cu8);
+        let nl = spec_mode_h_nl(s2);
+        (s2 ^ nl) ^ global_entropy
+    }
+
+    pub proof fn theorem_mode_h_nl_involution_and_lsb_diffusion(s2: u8)
+        ensures
+            ({
+                let s3 = s2 ^ spec_mode_h_nl(s2);
+                spec_mode_h_nl(s3) == spec_mode_h_nl(s2)
+                    && (s3 ^ spec_mode_h_nl(s3)) == s2
+            }),
+    {
+        assert_bitvector_by({});
+    }
+
+    pub proof fn theorem_mode_h_next_key_injective_in_raw(
+        key: u8,
+        raw1: u8,
+        raw2: u8,
+        global_entropy: u8,
+    )
+        requires
+            spec_mode_h_next_key(key, raw1, global_entropy)
+                == spec_mode_h_next_key(key, raw2, global_entropy),
+        ensures
+            raw1 == raw2,
+    {
+        assert_bitvector_by({});
+    }
+
+    pub proof fn theorem_mode_h_2step_roundtrip(
+        op0: u8,
+        op1: u8,
+        enc_key: u8,
+        token: u8,
+        global_entropy: u8,
+    )
+        ensures
+            ({
+                let k0 = 0u8;
+                let raw0 = encode_byte(op0, 0usize, enc_key, k0, token);
+                let k1 = spec_mode_h_next_key(k0, raw0, global_entropy);
+                let raw1 = encode_byte(op1, 1usize, enc_key, k1, token);
+                let dec0 = decode_byte(raw0, 0usize, enc_key, k0, token);
+                let dk1 = spec_mode_h_next_key(k0, raw0, global_entropy);
+                let dec1 = decode_byte(raw1, 1usize, enc_key, dk1, token);
+                dec0 == op0 && dec1 == op1 && dk1 == k1
+            }),
+    {
+        assert_bitvector_by({});
+    }
+
+    pub proof fn theorem_jump_key_sync_prefix_equivalence(
+        raw0: u8,
+        raw1: u8,
+        global_entropy: u8,
+    )
+        ensures
+            ({
+                let k1_seq = spec_mode_h_next_key(0u8, raw0, global_entropy);
+                let k2_seq = spec_mode_h_next_key(k1_seq, raw1, global_entropy);
+                let k2_sync = spec_mode_h_next_key(
+                    spec_mode_h_next_key(0u8, raw0, global_entropy),
+                    raw1,
+                    global_entropy,
+                );
+                k2_seq == k2_sync
+            }),
+    {
+    }
+
+    // ========================================================================
+    // 9. ANTI-TRACE DERANGEMENT & DYNAMIC STRING ROUNDTRIP
+    // ========================================================================
+
+    pub open spec fn spec_anti_trace_mutate_key(k: u8) -> u8 {
+        let s = k.wrapping_add(0x37u8);
+        (s << 6u8) | (s >> 2u8)
+    }
+
+    pub proof fn theorem_anti_trace_derangement_and_non_involutory(k1: u8, k2: u8)
+        ensures
+            spec_anti_trace_mutate_key(k1) != k1,
+            spec_anti_trace_mutate_key(spec_anti_trace_mutate_key(k1)) != k1,
+            spec_anti_trace_mutate_key(k1) == spec_anti_trace_mutate_key(k2) ==> k1 == k2,
+    {
+        assert_bitvector_by({});
+    }
+
+    pub open spec fn spec_dynamic_str_encode(v: u8, salt: u8, trans_type: u64) -> u8 {
+        if trans_type == 0u64 {
+            ((v >> 3u8) | (v << 5u8)) ^ salt
+        } else if trans_type == 1u64 {
+            (v ^ 0x55u8).wrapping_add(salt)
+        } else if trans_type == 2u64 {
+            !(v.wrapping_sub(salt))
+        } else {
+            v ^ 0xAAu8
+        }
+    }
+
+    pub open spec fn spec_dynamic_str_decode(v: u8, salt: u8, trans_type: u64) -> u8 {
+        if trans_type == 0u64 {
+            let x = v ^ salt;
+            (x << 3u8) | (x >> 5u8)
+        } else if trans_type == 1u64 {
+            v.wrapping_sub(salt) ^ 0x55u8
+        } else if trans_type == 2u64 {
+            (!v).wrapping_add(salt)
+        } else {
+            v ^ 0xAAu8
+        }
+    }
+
+    pub proof fn theorem_dynamic_str_byte_roundtrip(v: u8, salt: u8, trans_type: u64)
+        ensures
+            spec_dynamic_str_decode(spec_dynamic_str_encode(v, salt, trans_type), salt, trans_type)
+                == v,
+            spec_dynamic_str_encode(spec_dynamic_str_decode(v, salt, trans_type), salt, trans_type)
+                == v,
+    {
+        assert_bitvector_by({});
+    }
+
+    // ========================================================================
+    // 10. MEMORY READ BOUNDS, UNALIGNED LE ASSEMBLY & CALL STACK SAFETY
+    // ========================================================================
+
+    pub open spec fn spec_is_readable_range(
+        addr: usize,
+        len: usize,
+        region_base: usize,
+        region_size: usize,
+        committed: bool,
+        readable_prot: bool,
+    ) -> bool {
+        addr >= 0x10000usize
+            && addr <= 0x7FFF_FFFF_FFFFusize
+            && len > 0usize
+            && committed
+            && readable_prot
+            && addr >= region_base
+            && (addr - region_base) + len <= region_size
+    }
+
+    pub proof fn theorem_read_mem_range_within_region(
+        addr: usize,
+        len: usize,
+        region_base: usize,
+        region_size: usize,
+        committed: bool,
+        readable_prot: bool,
+    )
+        requires
+            len == 4usize || len == 8usize,
+            spec_is_readable_range(addr, len, region_base, region_size, committed, readable_prot),
+        ensures
+            addr >= region_base,
+            (addr as nat) + (len as nat) <= (region_base as nat) + (region_size as nat),
+    {
+    }
+
+    pub open spec fn spec_u32_from_le_bytes(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+        (b0 as u32) | ((b1 as u32) << 8u32) | ((b2 as u32) << 16u32) | ((b3 as u32) << 24u32)
+    }
+
+    pub open spec fn spec_u64_from_le_bytes(
+        b0: u8,
+        b1: u8,
+        b2: u8,
+        b3: u8,
+        b4: u8,
+        b5: u8,
+        b6: u8,
+        b7: u8,
+    ) -> u64 {
+        (b0 as u64)
+            | ((b1 as u64) << 8u64)
+            | ((b2 as u64) << 16u64)
+            | ((b3 as u64) << 24u64)
+            | ((b4 as u64) << 32u64)
+            | ((b5 as u64) << 40u64)
+            | ((b6 as u64) << 48u64)
+            | ((b7 as u64) << 56u64)
+    }
+
+    pub proof fn theorem_unaligned_le_bytes_roundtrip(
+        v32: u32,
+        v64: u64,
+    )
+        ensures
+            spec_u32_from_le_bytes(
+                v32 as u8,
+                (v32 >> 8u32) as u8,
+                (v32 >> 16u32) as u8,
+                (v32 >> 24u32) as u8,
+            ) == v32,
+            spec_u64_from_le_bytes(
+                v64 as u8,
+                (v64 >> 8u64) as u8,
+                (v64 >> 16u64) as u8,
+                (v64 >> 24u64) as u8,
+                (v64 >> 32u64) as u8,
+                (v64 >> 40u64) as u8,
+                (v64 >> 48u64) as u8,
+                (v64 >> 56u64) as u8,
+            ) == v64,
+    {
+        assert_bitvector_by({});
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct VmCallStackModel {
+        pub stack: [usize; 16],
+        pub sp: usize,
+    }
+
+    pub open spec fn spec_call_stack_invariant(cs: VmCallStackModel) -> bool {
+        cs.sp <= 16usize
+    }
+
+    pub open spec fn spec_call_stack_update(stack: [usize; 16], idx: usize, val: usize) -> [usize; 16] {
+        let mut next = stack;
+        if idx < 16usize {
+            next[idx as int] = val;
+        }
+        next
+    }
+
+    pub open spec fn spec_call_push(cs: VmCallStackModel, ret_vip: usize) -> (VmCallStackModel, bool) {
+        if cs.sp < 16usize {
+            (
+                VmCallStackModel {
+                    stack: spec_call_stack_update(cs.stack, cs.sp, ret_vip),
+                    sp: (cs.sp + 1) as usize,
+                },
+                true,
+            )
+        } else {
+            (cs, false)
+        }
+    }
+
+    pub open spec fn spec_call_pop(cs: VmCallStackModel) -> (VmCallStackModel, usize, bool) {
+        if cs.sp > 0usize {
+            let next_sp = (cs.sp - 1) as usize;
+            (
+                VmCallStackModel {
+                    stack: cs.stack,
+                    sp: next_sp,
+                },
+                cs.stack[next_sp as int],
+                true,
+            )
+        } else {
+            (cs, 0usize, false)
+        }
+    }
+
+    pub proof fn theorem_call_ret_lifo_and_bounds(cs: VmCallStackModel, ret_vip: usize)
+        requires
+            spec_call_stack_invariant(cs),
+        ensures
+            spec_call_stack_invariant(spec_call_push(cs, ret_vip).0),
+            spec_call_stack_invariant(spec_call_pop(cs).0),
+            cs.sp < 16usize ==> ({
+                let (pushed, ok_push) = spec_call_push(cs, ret_vip);
+                let (popped, out_vip, ok_pop) = spec_call_pop(pushed);
+                ok_push && ok_pop && out_vip == ret_vip && popped.sp == cs.sp
+            }),
+            cs.sp >= 16usize ==> !spec_call_push(cs, ret_vip).1,
+            cs.sp == 0usize ==> !spec_call_pop(cs).2,
+    {
+    }
 }
 
 // ============================================================================
 // EXECUTABLE REFERENCE IMPLEMENTATIONS (FOR RUNTIME EXECUTION & BOLERO)
 // ============================================================================
+
+#[inline(always)]
+pub fn exec_mode_h_next_key(key: u8, raw_byte: u8, global_entropy: u8) -> u8 {
+    let s1 = key.wrapping_add(raw_byte).wrapping_mul(0x1F);
+    let s2 = s1 ^ ((s1 << 1) ^ 0x3C);
+    let nl = ((s2 >> 2) & (s2 >> 3)) & 1;
+    (s2 ^ nl) ^ global_entropy
+}
+
+#[inline(always)]
+pub fn exec_anti_trace_mutate_key(k: u8) -> u8 {
+    k.wrapping_add(0x37).rotate_left(6)
+}
+
+#[inline(always)]
+pub fn exec_dynamic_str_encode(v: u8, salt: u8, trans_type: u64) -> u8 {
+    match trans_type {
+        0 => v.rotate_right(3) ^ salt,
+        1 => (v ^ 0x55).wrapping_add(salt),
+        2 => !v.wrapping_sub(salt),
+        _ => v ^ 0xAA,
+    }
+}
+
+#[inline(always)]
+pub fn exec_dynamic_str_decode(v: u8, salt: u8, trans_type: u64) -> u8 {
+    match trans_type {
+        0 => (v ^ salt).rotate_left(3),
+        1 => v.wrapping_sub(salt) ^ 0x55,
+        2 => (!v).wrapping_add(salt),
+        _ => v ^ 0xAA,
+    }
+}
+
+#[inline(always)]
+pub fn exec_u32_from_le_bytes(b: [u8; 4]) -> u32 {
+    u32::from_le_bytes(b)
+}
+
+#[inline(always)]
+pub fn exec_u64_from_le_bytes(b: [u8; 8]) -> u64 {
+    u64::from_le_bytes(b)
+}
+
+#[inline(always)]
+pub fn exec_call_push(mut cs: VmCallStackModel, ret_vip: usize) -> (VmCallStackModel, bool) {
+    if cs.sp < 16 {
+        cs.stack[cs.sp] = ret_vip;
+        cs.sp += 1;
+        (cs, true)
+    } else {
+        (cs, false)
+    }
+}
+
+#[inline(always)]
+pub fn exec_call_pop(mut cs: VmCallStackModel) -> (VmCallStackModel, usize, bool) {
+    if cs.sp > 0 {
+        cs.sp -= 1;
+        let ret_vip = cs.stack[cs.sp];
+        (cs, ret_vip, true)
+    } else {
+        (cs, 0, false)
+    }
+}
 
 #[inline(always)]
 pub fn exec_encode_byte(real_op: u8, pos: usize, enc_key: u8, rolling_key: u8, token: u8) -> u8 {
@@ -394,21 +745,28 @@ mod tests {
                     // Left-inverse: decode(encode(x)) == x
                     let raw = exec_encode_byte(real_op, pos, enc_key, rolling_key, token);
                     let decoded = exec_decode_byte(raw, pos, enc_key, rolling_key, token);
-                    assert_eq!(decoded, real_op, "Left-inverse failed at op={real_op}, pos={pos}");
+                    assert_eq!(
+                        decoded, real_op,
+                        "Left-inverse failed at op={real_op}, pos={pos}"
+                    );
 
                     // Right-inverse: encode(decode(y)) == y
                     let raw_in = real_op;
                     let decoded_mid = exec_decode_byte(raw_in, pos, enc_key, rolling_key, token);
-                    let re_encoded = exec_encode_byte(decoded_mid, pos, enc_key, rolling_key, token);
-                    assert_eq!(re_encoded, raw_in, "Right-inverse failed at raw={raw_in}, pos={pos}");
+                    let re_encoded =
+                        exec_encode_byte(decoded_mid, pos, enc_key, rolling_key, token);
+                    assert_eq!(
+                        re_encoded, raw_in,
+                        "Right-inverse failed at raw={raw_in}, pos={pos}"
+                    );
                 }
             }
         }
 
         // 2. Multi-byte rolling key evolution simulation against TinyVM's exact state update formula
         let bytecode_stream: [u8; 16] = [
-            0x01, 0x42, 0x90, 0xFF, 0x00, 0x33, 0x77, 0xAA,
-            0x55, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE,
+            0x01, 0x42, 0x90, 0xFF, 0x00, 0x33, 0x77, 0xAA, 0x55, 0x12, 0x34, 0x56, 0x78, 0x9A,
+            0xBC, 0xDE,
         ];
         let enc_key = 0x6Eu8;
         let token = 0xB4u8;
@@ -420,8 +778,7 @@ mod tests {
         for (i, &plain) in bytecode_stream.iter().enumerate() {
             let raw = exec_encode_byte(plain, i, enc_key, enc_state_key, token);
             encoded_stream[i] = raw;
-            enc_state_key = (enc_state_key.wrapping_add(raw))
-                .wrapping_mul(0x1F)
+            enc_state_key = (enc_state_key.wrapping_add(raw)).wrapping_mul(0x1F)
                 ^ ((enc_state_key << 1) ^ 0x3C)
                 ^ global_entropy;
         }
@@ -430,13 +787,18 @@ mod tests {
         let mut dec_state_key = 0x47u8;
         for (i, &raw) in encoded_stream.iter().enumerate() {
             let decoded = exec_decode_byte(raw, i, enc_key, dec_state_key, token);
-            assert_eq!(decoded, bytecode_stream[i], "Dynamic multi-byte streaming roundtrip failed at index {i}");
-            dec_state_key = (dec_state_key.wrapping_add(raw))
-                .wrapping_mul(0x1F)
+            assert_eq!(
+                decoded, bytecode_stream[i],
+                "Dynamic multi-byte streaming roundtrip failed at index {i}"
+            );
+            dec_state_key = (dec_state_key.wrapping_add(raw)).wrapping_mul(0x1F)
                 ^ ((dec_state_key << 1) ^ 0x3C)
                 ^ global_entropy;
         }
-        assert_eq!(enc_state_key, dec_state_key, "Encoder/Decoder state key divergence");
+        assert_eq!(
+            enc_state_key, dec_state_key,
+            "Encoder/Decoder state key divergence"
+        );
     }
 
     #[test]
@@ -454,22 +816,34 @@ mod tests {
                 // 1. All 8 single-bit token corruptions strictly diverge
                 for bit in 0..8 {
                     let token_corrupt = token_true ^ (1u8 << bit);
-                    let decoded_bad = exec_decode_byte(raw, pos, enc_key, rolling_key, token_corrupt);
-                    assert_ne!(decoded_bad, real_op, "Single-bit token corruption at bit {bit} failed to diverge opcode!");
+                    let decoded_bad =
+                        exec_decode_byte(raw, pos, enc_key, rolling_key, token_corrupt);
+                    assert_ne!(
+                        decoded_bad, real_op,
+                        "Single-bit token corruption at bit {bit} failed to diverge opcode!"
+                    );
                 }
 
                 // 2. Single-bit rolling_key corruptions strictly diverge
                 for bit in 0..8 {
                     let rolling_corrupt = rolling_key ^ (1u8 << bit);
-                    let decoded_bad = exec_decode_byte(raw, pos, enc_key, rolling_corrupt, token_true);
-                    assert_ne!(decoded_bad, real_op, "Single-bit rolling_key corruption at bit {bit} failed to diverge opcode!");
+                    let decoded_bad =
+                        exec_decode_byte(raw, pos, enc_key, rolling_corrupt, token_true);
+                    assert_ne!(
+                        decoded_bad, real_op,
+                        "Single-bit rolling_key corruption at bit {bit} failed to diverge opcode!"
+                    );
                 }
 
                 // 3. Single-bit enc_key corruptions strictly diverge
                 for bit in 0..8 {
                     let enc_corrupt = enc_key ^ (1u8 << bit);
-                    let decoded_bad = exec_decode_byte(raw, pos, enc_corrupt, rolling_key, token_true);
-                    assert_ne!(decoded_bad, real_op, "Single-bit enc_key corruption at bit {bit} failed to diverge opcode!");
+                    let decoded_bad =
+                        exec_decode_byte(raw, pos, enc_corrupt, rolling_key, token_true);
+                    assert_ne!(
+                        decoded_bad, real_op,
+                        "Single-bit enc_key corruption at bit {bit} failed to diverge opcode!"
+                    );
                 }
             }
         }
@@ -487,23 +861,40 @@ mod tests {
             expected_stack[i - 1] = val;
             vm.push(val);
             assert_eq!(vm.sp, i, "Stack pointer should advance to {i}");
-            assert_eq!(vm.peek(), val, "Stack peek should match newly pushed value at sp={i}");
+            assert_eq!(
+                vm.peek(),
+                val,
+                "Stack peek should match newly pushed value at sp={i}"
+            );
 
             // Verify frame array invariance: all slots [0..i-1] are untouched
             for k in 0..i {
-                assert_eq!(vm.v_stack[k], expected_stack[k], "Frame slot {k} mutated during push {i}");
+                assert_eq!(
+                    vm.v_stack[k], expected_stack[k],
+                    "Frame slot {k} mutated during push {i}"
+                );
             }
         }
 
         // Test saturated stack: 100 excess pushes must strictly clamp at 32 without panic
         for excess in 1000..1100u64 {
             vm.push(excess);
-            assert_eq!(vm.sp, 32, "Stack pointer must remain clamped at 32 on excess push {excess}");
-            assert_eq!(vm.peek(), expected_stack[31], "Stack top should be unchanged by dropped push {excess}");
+            assert_eq!(
+                vm.sp, 32,
+                "Stack pointer must remain clamped at 32 on excess push {excess}"
+            );
+            assert_eq!(
+                vm.peek(),
+                expected_stack[31],
+                "Stack top should be unchanged by dropped push {excess}"
+            );
 
             // All 32 existing elements must remain strictly preserved
             for k in 0..32 {
-                assert_eq!(vm.v_stack[k], expected_stack[k], "Frame slot {k} corrupted during clamp!");
+                assert_eq!(
+                    vm.v_stack[k], expected_stack[k],
+                    "Frame slot {k} corrupted during clamp!"
+                );
             }
         }
     }
@@ -517,8 +908,15 @@ mod tests {
         for i in 0..100 {
             let val = vm.pop();
             assert_eq!(val, 0, "Pop on empty stack must return 0 at iteration {i}");
-            assert_eq!(vm.sp, 0, "Stack pointer must remain 0 on underflow at iteration {i}");
-            assert_eq!(vm.peek(), 0, "Peek must remain 0 on underflow at iteration {i}");
+            assert_eq!(
+                vm.sp, 0,
+                "Stack pointer must remain 0 on underflow at iteration {i}"
+            );
+            assert_eq!(
+                vm.peek(),
+                0,
+                "Peek must remain 0 on underflow at iteration {i}"
+            );
         }
 
         // 2. Push 10 items, pop 10 items, then execute 50 underflow pops
@@ -535,7 +933,10 @@ mod tests {
         for i in 0..50 {
             let val = vm.pop();
             assert_eq!(val, 0, "Pop after drain must return 0 at iteration {i}");
-            assert_eq!(vm.sp, 0, "Stack pointer must remain 0 after drain at iteration {i}");
+            assert_eq!(
+                vm.sp, 0,
+                "Stack pointer must remain 0 after drain at iteration {i}"
+            );
         }
     }
 
@@ -546,8 +947,14 @@ mod tests {
         assert_eq!(vm.sp, 0, "Peek on empty stack must not modify sp");
 
         let values = [
-            0xDEADBEEFu64, 0xCAFEBABE, 0x1337C0DE, 0x88889999,
-            0x00000001, 0xFFFFFFFF, 0x9E3779B9, 0xF1DE83E1,
+            0xDEADBEEFu64,
+            0xCAFEBABE,
+            0x1337C0DE,
+            0x88889999,
+            0x00000001,
+            0xFFFFFFFF,
+            0x9E3779B9,
+            0xF1DE83E1,
         ];
 
         // Verify peek tracks top value across sequential pushes without modifying sp or stack
@@ -555,14 +962,21 @@ mod tests {
             vm.push(val);
             assert_eq!(vm.sp, i + 1, "Push did not advance sp properly");
             assert_eq!(vm.peek(), val, "Peek must return top element {val:#X}");
-            assert_eq!(vm.peek(), val, "Subsequent peek must be idempotent and return {val:#X}");
+            assert_eq!(
+                vm.peek(),
+                val,
+                "Subsequent peek must be idempotent and return {val:#X}"
+            );
             assert_eq!(vm.sp, i + 1, "Peek must not mutate sp");
         }
 
         // Verify peek is strictly coherent with pop: peek() == pop()
         for &expected_val in values.iter().rev() {
             let peeked = vm.peek();
-            assert_eq!(peeked, expected_val, "Peek does not match expected top before pop");
+            assert_eq!(
+                peeked, expected_val,
+                "Peek does not match expected top before pop"
+            );
             let popped = vm.pop();
             assert_eq!(peeked, popped, "Peek was not coherent with pop value!");
         }
@@ -580,10 +994,16 @@ mod tests {
         let mut seen = [false; 256];
         for (idx, &byte) in map_ident.iter().enumerate() {
             assert_eq!(byte as usize, idx, "Identity mapping broken at {idx}");
-            assert!(!seen[byte as usize], "Duplicate byte {byte} in identity permutation");
+            assert!(
+                !seen[byte as usize],
+                "Duplicate byte {byte} in identity permutation"
+            );
             seen[byte as usize] = true;
         }
-        assert!(seen.iter().all(|&b| b), "Identity map must cover all 256 values");
+        assert!(
+            seen.iter().all(|&b| b),
+            "Identity map must cover all 256 values"
+        );
 
         // 2. Affine modular permutation: f(x) = (137 * x + 42) mod 256
         // gcd(137, 256) == 1 guarantees a strictly bijective permutation on Z_256
@@ -597,12 +1017,21 @@ mod tests {
 
         let mut seen_affine = [false; 256];
         for (i, &y) in map_affine.iter().enumerate() {
-            assert!(!seen_affine[y as usize], "Duplicate value {y} at index {i} in affine permutation");
+            assert!(
+                !seen_affine[y as usize],
+                "Duplicate value {y} at index {i} in affine permutation"
+            );
             seen_affine[y as usize] = true;
             // Invertibility check
-            assert_eq!(map_inv[y as usize] as usize, i, "Affine inverse failed at index {i}");
+            assert_eq!(
+                map_inv[y as usize] as usize, i,
+                "Affine inverse failed at index {i}"
+            );
         }
-        assert!(seen_affine.iter().all(|&b| b), "Affine permutation must be surjective over [0, 256)");
+        assert!(
+            seen_affine.iter().all(|&b| b),
+            "Affine permutation must be surjective over [0, 256)"
+        );
     }
 
     #[test]
@@ -627,22 +1056,58 @@ mod tests {
             let (add, sub, mul) = exec_wrapping_arithmetic(a, b);
 
             // Ring inverse laws
-            assert_eq!(add.wrapping_sub(b), a, "Additive right-inverse failed for ({a}, {b})");
-            assert_eq!(sub.wrapping_add(b), a, "Subtractive right-inverse failed for ({a}, {b})");
-            assert_eq!(b.wrapping_add(a).wrapping_sub(a), b, "Additive left-inverse failed for ({a}, {b})");
+            assert_eq!(
+                add.wrapping_sub(b),
+                a,
+                "Additive right-inverse failed for ({a}, {b})"
+            );
+            assert_eq!(
+                sub.wrapping_add(b),
+                a,
+                "Subtractive right-inverse failed for ({a}, {b})"
+            );
+            assert_eq!(
+                b.wrapping_add(a).wrapping_sub(a),
+                b,
+                "Additive left-inverse failed for ({a}, {b})"
+            );
 
             // Commutativity
-            assert_eq!(add, b.wrapping_add(a), "Addition commutativity failed for ({a}, {b})");
-            assert_eq!(mul, b.wrapping_mul(a), "Multiplication commutativity failed for ({a}, {b})");
+            assert_eq!(
+                add,
+                b.wrapping_add(a),
+                "Addition commutativity failed for ({a}, {b})"
+            );
+            assert_eq!(
+                mul,
+                b.wrapping_mul(a),
+                "Multiplication commutativity failed for ({a}, {b})"
+            );
 
             // Identity elements & annihilators
             assert_eq!(a.wrapping_sub(a), 0, "Self-subtraction failed for {a}");
             assert_eq!(a.wrapping_sub(0), a, "Subtraction by zero failed for {a}");
             assert_eq!(a.wrapping_add(0), a, "Additive identity failed for {a}");
-            assert_eq!(a.wrapping_mul(1), a, "Multiplicative identity failed for {a}");
-            assert_eq!(a.wrapping_mul(0), 0, "Multiplicative annihilator failed for {a}");
-            assert_eq!(0u64.wrapping_mul(a), 0, "Multiplicative left annihilator failed for {a}");
-            assert_eq!(1u64.wrapping_mul(a), a, "Multiplicative left identity failed for {a}");
+            assert_eq!(
+                a.wrapping_mul(1),
+                a,
+                "Multiplicative identity failed for {a}"
+            );
+            assert_eq!(
+                a.wrapping_mul(0),
+                0,
+                "Multiplicative annihilator failed for {a}"
+            );
+            assert_eq!(
+                0u64.wrapping_mul(a),
+                0,
+                "Multiplicative left annihilator failed for {a}"
+            );
+            assert_eq!(
+                1u64.wrapping_mul(a),
+                a,
+                "Multiplicative left identity failed for {a}"
+            );
         }
 
         // Associativity and distributivity over triples
@@ -692,19 +1157,34 @@ mod tests {
 
             let pushed = model_push(vm, val);
             assert_eq!(pushed.sp, sp + 1, "SP should increment on push at sp={sp}");
-            assert_eq!(pushed.v_stack[sp], val, "Pushed value should be placed at slot {sp}");
+            assert_eq!(
+                pushed.v_stack[sp], val,
+                "Pushed value should be placed at slot {sp}"
+            );
             assert_eq!(pushed.vip, vm.vip, "VIP mutated by push at sp={sp}");
-            assert_eq!(pushed.accumulator, vm.accumulator, "Accumulator mutated by push at sp={sp}");
+            assert_eq!(
+                pushed.accumulator, vm.accumulator,
+                "Accumulator mutated by push at sp={sp}"
+            );
             assert_eq!(pushed.key, vm.key, "Key mutated by push at sp={sp}");
 
             let (popped_vm, popped_val) = model_pop(pushed);
             assert_eq!(popped_val, val, "LIFO pop value mismatch at sp={sp}");
-            assert_eq!(popped_vm.sp, sp, "Stack pointer mismatch after pop at sp={sp}");
+            assert_eq!(
+                popped_vm.sp, sp,
+                "Stack pointer mismatch after pop at sp={sp}"
+            );
             assert_eq!(popped_vm.vip, vm.vip, "VIP mutated after pop at sp={sp}");
-            assert_eq!(popped_vm.accumulator, vm.accumulator, "Accumulator mutated after pop at sp={sp}");
+            assert_eq!(
+                popped_vm.accumulator, vm.accumulator,
+                "Accumulator mutated after pop at sp={sp}"
+            );
             assert_eq!(popped_vm.key, vm.key, "Key mutated after pop at sp={sp}");
             for i in 0..sp {
-                assert_eq!(popped_vm.v_stack[i], vm.v_stack[i], "Frame slot {i} mutated at sp={sp}");
+                assert_eq!(
+                    popped_vm.v_stack[i], vm.v_stack[i],
+                    "Frame slot {i} mutated at sp={sp}"
+                );
             }
         }
 
@@ -717,12 +1197,21 @@ mod tests {
 
         // Pushing to full stack must clamp (silent drop)
         let pushed_full = model_push(full_vm, 0xBAD_F00D);
-        assert_eq!(pushed_full.sp, 32, "Saturated stack push must clamp sp at 32");
-        assert_eq!(pushed_full, full_vm, "Saturated push must leave VM completely unchanged");
+        assert_eq!(
+            pushed_full.sp, 32,
+            "Saturated stack push must clamp sp at 32"
+        );
+        assert_eq!(
+            pushed_full, full_vm,
+            "Saturated push must leave VM completely unchanged"
+        );
 
         // Popping after saturated push recovers previous top item (v_stack[31]) and decrements sp to 31
         let (popped_full_vm, popped_full_val) = model_pop(pushed_full);
-        assert_eq!(popped_full_val, 32, "Pop on saturated stack must return slot 31 item");
+        assert_eq!(
+            popped_full_val, 32,
+            "Pop on saturated stack must return slot 31 item"
+        );
         assert_eq!(popped_full_vm.sp, 31, "SP must decrement to 31");
         assert_eq!(popped_full_vm.vip, full_vm.vip);
         assert_eq!(popped_full_vm.accumulator, full_vm.accumulator);
@@ -735,9 +1224,18 @@ mod tests {
         let mut sim_vm = initial_vm;
         let mut sim_model_stack: Vec<u64> = Vec::new();
         let ops = [
-            (true, 10u64), (true, 20), (true, 30), (false, 0),
-            (true, 40), (true, 50), (false, 0), (false, 0),
-            (true, 60), (false, 0), (false, 0), (false, 0),
+            (true, 10u64),
+            (true, 20),
+            (true, 30),
+            (false, 0),
+            (true, 40),
+            (true, 50),
+            (false, 0),
+            (false, 0),
+            (true, 60),
+            (false, 0),
+            (false, 0),
+            (false, 0),
         ];
 
         for (is_push, push_val) in ops {

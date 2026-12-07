@@ -1,6 +1,6 @@
 # fuckDebug Integration Guide
 
-Practical architectural patterns, implementation strategies, and testing requirements for integrating crate `fuckDebug` (version 0.2.4) into Windows x86_64 software.
+Practical architectural patterns, implementation strategies, and testing requirements for integrating crate `fuckDebug` (version 0.3.0) into Windows x86_64 software.
 
 ---
 
@@ -14,14 +14,14 @@ The crate is published under the canonical package name `fuckDebug`. Depending o
 ```toml
 # Cargo.toml
 [dependencies]
-fuckDebug = "0.2.4"
+fuckDebug = "0.3.0"
 ```
 
 #### Aliased Dependency (Recommended)
 ```toml
 # Cargo.toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.2.4" }
+fdebug = { package = "fuckDebug", version = "0.3.0" }
 ```
 
 ### 1.2 Platform and Toolchain Prerequisites
@@ -305,7 +305,7 @@ When testing the formal verification sub-workspace:
 cargo test --manifest-path verification_suite/Cargo.toml --lib -- --test-threads=1
 ```
 
-NOTE: In `verification_suite/run_verification.ps1`, Step 4 originally omitted `--test-threads=1`, which caused 7 bolero property tests to fail under multi-core environments. Running with `--test-threads=1` allows all 86 verification tests to pass cleanly.
+NOTE: In `verification_suite/run_verification.ps1`, Step 4 originally omitted `--test-threads=1`, which caused 7 bolero property tests to fail under multi-core environments. Running with `--test-threads=1` allows all 134 verification library tests to pass cleanly.
 
 ---
 

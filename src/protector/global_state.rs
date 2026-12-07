@@ -1,18 +1,35 @@
-#![allow(non_snake_case, dead_code, unused_variables, unused_imports, clippy::all)]
+#![allow(
+    non_snake_case,
+    dead_code,
+    unused_variables,
+    unused_imports,
+    clippy::all
+)]
 //! Global state management for the anti-debug system with SipHash-based encryption
 //! 128-shard architecture with 50% Active/Decoy distribution for enhanced obfuscation
 // github.com/anhdeface
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 /// Diagnostic mode for debugging false positives
 pub static DIAGNOSTIC_MODE: AtomicBool = AtomicBool::new(true);
 /// Guard to ensure shards are initialized before adding or reconstructing suspicion
 pub static GLOBAL_STATE_INITIALIZED: AtomicBool = AtomicBool::new(false);
+/// Pre-initialization suspicion accumulator (drained on `initialize_veh_protection`)
+pub static PRE_INIT_SUSPICION: AtomicU32 = AtomicU32::new(0);
+/// Lock-free deferred VEH suspicion accumulator (used when `INTEGRITY_LOCK` is held
+/// during a same-thread VEH fault; drained under `IntegrityLockGuard`).
+pub static PENDING_VEH_SUSPICION: AtomicU32 = AtomicU32::new(0);
 /// Array to track triggered checkpoints and their total suspicion
 pub static TRIGGERED_CHECKPOINTS: [AtomicU32; 8] = [
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
 ];
 
 /// Log a checkpoint trigger when diagnostic mode is enabled
@@ -23,7 +40,6 @@ pub fn log_checkpoint_trigger(id: u8, amount: u32) {
         }
     }
 }
-
 
 /// Severity levels for detection events
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +90,10 @@ pub struct EXCEPTION_POINTERS {
 
 #[link(name = "kernel32")]
 extern "system" {
-    pub fn AddVectoredExceptionHandler(First: u32, Handler: Option<unsafe extern "system" fn(*mut EXCEPTION_POINTERS) -> i32>) -> *mut std::ffi::c_void;
+    pub fn AddVectoredExceptionHandler(
+        First: u32,
+        Handler: Option<unsafe extern "system" fn(*mut EXCEPTION_POINTERS) -> i32>,
+    ) -> *mut std::ffi::c_void;
 }
 
 #[repr(C)]
@@ -172,9 +191,9 @@ pub struct CONTEXT {
     pub VectorControl: u64, // 0x4A0..0x4A8
 
     // 0x4A8..0x4D0: Special debug control & branch trace registers
-    pub DebugControl: u64,        // 0x4A8
-    pub LastBranchToRip: u64,     // 0x4B0
-    pub LastBranchFromRip: u64,   // 0x4B8
+    pub DebugControl: u64,         // 0x4A8
+    pub LastBranchToRip: u64,      // 0x4B0
+    pub LastBranchFromRip: u64,    // 0x4B8
     pub LastExceptionToRip: u64,   // 0x4C0
     pub LastExceptionFromRip: u64, // 0x4C8
 }
@@ -254,7 +273,7 @@ pub fn is_active_shard(index: usize, pair_map: u64) -> bool {
     let pair_index = index / 2; // Which pair does this index belong to (0..64)
     let is_second_in_pair = (index % 2) == 1; // Is this the second element (2*i+1)?
     let bit_value = ((pair_map >> pair_index) & 1) == 1; // Get bit for this pair
-    
+
     // If bit is 0: 2*i is Active (first element), 2*i+1 is Decoy
     // If bit is 1: 2*i+1 is Active (second element), 2*i is Decoy
     // Active if: (is_second && bit==1) || (!is_second && bit==0)
@@ -264,59 +283,161 @@ pub fn is_active_shard(index: usize, pair_map: u64) -> bool {
 // Cache for the 128 shard masks
 static SHARD_MASKS_CACHE: OnceLock<[u32; 128]> = OnceLock::new();
 
-/// Get shard mask for a specific index
-/// Lazily initializes the masks on first access using the reconstructed seed
+#[inline(always)]
+fn anchor_seed() -> u32 {
+    crate::protector::seed_orchestrator::get_base_seed()
+}
+
+/// Get shard mask for a specific index (safely bounded via `index & 0x7F`, guaranteed non-zero).
+/// Lazily initializes the masks on first access using the immutable baseline seed.
 #[inline(always)]
 pub fn get_shard_mask(index: usize) -> u32 {
     let masks = SHARD_MASKS_CACHE.get_or_init(|| {
-        // Get runtime-reconstructed seed
-        let seed = crate::protector::seed_orchestrator::get_dynamic_seed();
+        // Get immutable baseline seed so reseed_with_token never desynchronizes shards
+        let seed = anchor_seed();
         let mut arr = [0u32; 128];
         for i in 0..128 {
-            arr[i] = mix_seed(seed, i as u32);
+            let m = mix_seed(seed, i as u32);
+            arr[i] = if m == 0 { 0x9E3779B9 ^ (i as u32) } else { m };
         }
         arr
     });
-    masks[index]
+    masks[index & 0x7F]
 }
 
 // Distributed suspicion state - 128 shards (64 Active + 64 Decoy)
 // Initialized at runtime to SHARD_MASKS values to represent 0 score (Mask ^ Mask = 0)
 // If memory is zeroed (frozen), Val ^ Mask = Mask -> Huge Score -> Alarm
 pub static SUSPICION_SHARDS: [AtomicU32; 128] = [
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
     // 64 more for decoy/active pairs
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
 ];
 
 // Reconstruct threat score moved to lower section for better locality with distributed logic helpers.
@@ -368,7 +489,9 @@ fn siphash(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
     }
 }
 
-/// Calculate integrity hash using SipHash to detect mid-execution tampering
+/// Calculate integrity hash using SipHash to detect mid-execution tampering.
+/// Absorbs score, decay timestamp, and all 64 ACTIVE shards (while preserving
+/// decoy shard isolation).
 fn compute_integrity_siphash(score: u32, decay_time: u64) -> u64 {
     let mut v0 = GLOBAL_SIPHASH_V0.load(Ordering::SeqCst);
     let mut v1 = GLOBAL_SIPHASH_V1.load(Ordering::SeqCst);
@@ -393,6 +516,17 @@ fn compute_integrity_siphash(score: u32, decay_time: u64) -> u64 {
     v3 ^= 16;
     siphash(&mut v0, &mut v1, &mut v2, &mut v3);
 
+    // Blocks 3..66: Domain-separated 64 ACTIVE shards (decoy shards remain isolated)
+    let pair_map = mix_seed_to_u64(anchor_seed());
+    for i in 0..128 {
+        if is_active_shard(i, pair_map) {
+            let shard_val = SUSPICION_SHARDS[i].load(Ordering::SeqCst);
+            v2 ^= ((i as u64) << 32) ^ (shard_val as u64) ^ 0x452821E638D01377;
+            v3 ^= (i as u64).wrapping_add(24);
+            siphash(&mut v0, &mut v1, &mut v2, &mut v3);
+        }
+    }
+
     // Finalization rounds
     v2 ^= 0xFF;
     siphash(&mut v0, &mut v1, &mut v2, &mut v3);
@@ -407,27 +541,170 @@ fn is_poisoned_internal() -> bool {
     if poison_val == 0 {
         return false;
     }
-    let seed = crate::protector::seed_orchestrator::get_dynamic_seed();
+    let seed = anchor_seed();
     let expected_poison = 0xCAFEBABE1337BEEF_u64 ^ (seed as u64);
     poison_val == 0xDEADBEEF || poison_val != expected_poison
 }
 
-static INTEGRITY_LOCK: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+#[inline(always)]
+fn current_thread_lock_id() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    // SAFETY: GetCurrentThreadId has no preconditions and returns the OS thread identifier.
+    let tid = unsafe { GetCurrentThreadId() };
+    if tid == 0 {
+        1
+    } else {
+        tid
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[inline(always)]
+fn current_thread_lock_id() -> u32 {
+    use std::cell::Cell;
+    static NEXT_THREAD_LOCK_ID: AtomicU32 = AtomicU32::new(1);
+    thread_local! {
+        static THREAD_LOCK_ID: Cell<u32> = const { Cell::new(0) };
+    }
+    THREAD_LOCK_ID
+        .try_with(|cell| {
+            let id = cell.get();
+            if id != 0 {
+                id
+            } else {
+                let mut next = NEXT_THREAD_LOCK_ID.fetch_add(1, Ordering::Relaxed);
+                if next == 0 {
+                    next = NEXT_THREAD_LOCK_ID.fetch_add(1, Ordering::Relaxed);
+                }
+                let non_zero = if next == 0 { 1 } else { next };
+                cell.set(non_zero);
+                non_zero
+            }
+        })
+        .unwrap_or(1)
+}
+
+static INTEGRITY_LOCK_OWNER: AtomicU32 = AtomicU32::new(0);
+
+struct IntegrityLockGuard {
+    owner_tid: u32,
+}
+
+impl IntegrityLockGuard {
+    #[inline(always)]
+    fn acquire() -> Self {
+        let tid = current_thread_lock_id();
+        while INTEGRITY_LOCK_OWNER
+            .compare_exchange_weak(0, tid, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        Self { owner_tid: tid }
+    }
+
+    #[inline(always)]
+    fn try_acquire() -> Option<Self> {
+        let tid = current_thread_lock_id();
+        if INTEGRITY_LOCK_OWNER
+            .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(Self { owner_tid: tid })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for IntegrityLockGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let _ = INTEGRITY_LOCK_OWNER.compare_exchange(
+            self.owner_tid,
+            0,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Releases `INTEGRITY_LOCK_OWNER` if and only if it is currently owned by the calling thread.
+/// Intended for un-unwound abnormal thread termination paths (such as VEH `ExitThread(0)`),
+/// preserving RAII `Drop` semantics for normal callers and never releasing another thread's lock.
+#[inline(always)]
+pub(crate) fn release_integrity_lock_if_owned_by_current_thread() -> bool {
+    let tid = current_thread_lock_id();
+    INTEGRITY_LOCK_OWNER
+        .compare_exchange(tid, 0, Ordering::Release, Ordering::Relaxed)
+        .is_ok()
+}
+
+/// Executes `f` while holding `INTEGRITY_LOCK_OWNER` via RAII guard (supports contended-VEH verification).
+pub fn with_integrity_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _lock = IntegrityLockGuard::acquire();
+    f()
+}
+
+#[inline(always)]
+fn saturating_fetch_add_u32(slot: &AtomicU32, delta: u32) {
+    if delta == 0 {
+        return;
+    }
+    let mut cur = slot.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_add(delta);
+        match slot.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Drains `PENDING_VEH_SUSPICION` and `PRE_INIT_SUSPICION` into the first active shard under
+/// `IntegrityLockGuard`. Returns `true` if any deferred suspicion was drained.
+#[inline(always)]
+fn drain_deferred_suspicion_unlocked() -> bool {
+    if !GLOBAL_STATE_INITIALIZED.load(Ordering::Acquire) {
+        return false;
+    }
+    let pending = PENDING_VEH_SUSPICION.swap(0, Ordering::SeqCst);
+    let pre = PRE_INIT_SUSPICION.swap(0, Ordering::SeqCst);
+    let total = pending.saturating_add(pre);
+    if total == 0 {
+        return false;
+    }
+    let seed = anchor_seed();
+    let pair_map = mix_seed_to_u64(seed);
+    if let Some(first_active) = (0..128).find(|&i| is_active_shard(i, pair_map)) {
+        add_to_shard_raw(first_active, total);
+    }
+    recalculate_global_integrity_unlocked();
+    true
+}
+
+#[inline(always)]
+fn recalculate_global_integrity_unlocked() {
+    if is_poisoned_internal() {
+        return;
+    }
+    let score = reconstruct_threat_score_raw();
+    let decay_time = GLOBAL_LAST_DECAY_TIME.load(Ordering::SeqCst);
+    let result = compute_integrity_siphash(score, decay_time);
+    GLOBAL_INTEGRITY_HASH.store(result, Ordering::SeqCst);
+}
 
 /// Calculate integrity hash using SipHash to detect mid-execution tampering
 pub fn recalculate_global_integrity() {
     if is_poisoned_internal() {
         return;
     }
-    // Spin-wait lock to serialize concurrent integrity recalculations
-    while INTEGRITY_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        std::hint::spin_loop();
-    }
-    let score = reconstruct_threat_score();
-    let decay_time = GLOBAL_LAST_DECAY_TIME.load(Ordering::SeqCst);
-    let result = compute_integrity_siphash(score, decay_time);
-    GLOBAL_INTEGRITY_HASH.store(result, Ordering::SeqCst);
-    INTEGRITY_LOCK.store(false, Ordering::Release);
+    let _lock = IntegrityLockGuard::acquire();
+    recalculate_global_integrity_unlocked();
 }
 
 /// Detect mid-execution tampering via SipHash-based validation
@@ -435,7 +712,12 @@ pub fn validate_global_integrity() -> bool {
     if is_poisoned_internal() {
         return false;
     }
-    let score = reconstruct_threat_score();
+    let _lock = IntegrityLockGuard::acquire();
+    if is_poisoned_internal() {
+        return false;
+    }
+    let _ = drain_deferred_suspicion_unlocked();
+    let score = reconstruct_threat_score_unlocked();
     let decay_time = GLOBAL_LAST_DECAY_TIME.load(Ordering::SeqCst);
     let computed_hash = compute_integrity_siphash(score, decay_time);
     computed_hash == GLOBAL_INTEGRITY_HASH.load(Ordering::SeqCst)
@@ -477,7 +759,11 @@ pub struct FILETIME {
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetSystemTimes(lpIdleTime: *mut FILETIME, lpKernelTime: *mut FILETIME, lpUserTime: *mut FILETIME) -> i32;
+    fn GetSystemTimes(
+        lpIdleTime: *mut FILETIME,
+        lpKernelTime: *mut FILETIME,
+        lpUserTime: *mut FILETIME,
+    ) -> i32;
     fn GetCurrentProcess() -> isize;
     fn GetPriorityClass(hProcess: isize) -> u32;
 }
@@ -519,11 +805,11 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
 /// Returns cached result if called within 1 second logic
 pub fn is_system_under_heavy_load() -> bool {
     let current_timestamp = get_current_timestamp();
-    
-    // scoping the lock
-    let mut state = match SYSTEM_LOAD_STATE.lock() {
+
+    // Non-blocking lock acquisition so Phase 0 VEH never deadlocks if SYSTEM_LOAD_STATE is held
+    let mut state = match SYSTEM_LOAD_STATE.try_lock() {
         Ok(guard) => guard,
-        Err(_) => return true, // Fail safe: assume heavy load if lock poisoned
+        Err(_) => return false,
     };
 
     // Cache valid for 1 second
@@ -559,7 +845,7 @@ pub fn is_system_under_heavy_load() -> bool {
     // Total System Time = Kernel + User
     // CPU Usage = (Total - Idle) / Total
     let total_system = kernel_delta + user_delta;
-    
+
     if total_system == 0 {
         return state.is_heavy_load; // No time passed? keep old state
     }
@@ -600,16 +886,18 @@ fn get_rdtsc_entropy() -> u64 {
 /// Only selects from the 64 Active shards based on pair_map
 fn get_random_active_indices_3(pair_map: u64) -> (usize, usize, usize) {
     let mut entropy = get_rdtsc_entropy();
-    
+
     // Mix entropy with stack address to prevent simple rdtsc manipulation
     let stack_var = 0;
     entropy ^= &stack_var as *const i32 as u64;
-    
+
     // Simple LCG-like mixer
     let mut rng = entropy;
     let mut next_active = || {
         loop {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let idx = ((rng >> 32) & 0x7F) as usize; // 0..127
             let s = idx % 32;
             if is_active_shard(idx, pair_map) && s >= 8 && s <= 24 {
@@ -619,17 +907,17 @@ fn get_random_active_indices_3(pair_map: u64) -> (usize, usize, usize) {
     };
 
     let idx1 = next_active();
-    
+
     let mut idx2 = next_active();
     while idx2 == idx1 {
         idx2 = next_active();
     }
-    
+
     let mut idx3 = next_active();
     while idx3 == idx1 || idx3 == idx2 {
         idx3 = next_active();
     }
-    
+
     (idx1, idx2, idx3)
 }
 
@@ -637,16 +925,18 @@ fn get_random_active_indices_3(pair_map: u64) -> (usize, usize, usize) {
 /// Only selects from the 64 Decoy shards based on pair_map
 fn get_random_decoy_indices_3(pair_map: u64) -> (usize, usize, usize) {
     let mut entropy = get_rdtsc_entropy();
-    
+
     // Mix entropy with stack address
     let stack_var = 0;
     entropy ^= &stack_var as *const i32 as u64;
-    
+
     // Use different multiplier for decoy selection
     let mut rng = entropy.wrapping_mul(0xDEADBEEFCAFEBABF);
     let mut next_decoy = || {
         loop {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let idx = ((rng >> 32) & 0x7F) as usize; // 0..127
             let s = idx % 32;
             if !is_active_shard(idx, pair_map) && s >= 8 && s <= 24 {
@@ -656,38 +946,50 @@ fn get_random_decoy_indices_3(pair_map: u64) -> (usize, usize, usize) {
     };
 
     let idx1 = next_decoy();
-    
+
     let mut idx2 = next_decoy();
     while idx2 == idx1 {
         idx2 = next_decoy();
     }
-    
+
     let mut idx3 = next_decoy();
     while idx3 == idx1 || idx3 == idx2 {
         idx3 = next_decoy();
     }
-    
+
     (idx1, idx2, idx3)
 }
 
-/// Add suspicion with dispersed scoring mechanism (Scattering Algorithm)
-/// Spreads the score across 3 random ACTIVE shards to defeat data breakpoints.
-/// Also writes noise to 3 DECOY shards to mislead reverse engineers.
-/// Logic: Part_a + Part_b + Part_c = severity.score()
-pub fn add_suspicion(severity: DetectionSeverity) {
+#[inline(always)]
+fn scaled_suspicion_amount(severity: DetectionSeverity) -> u32 {
     let mut amount = severity.score();
-    if amount == 0 { return; }
+    if amount == 0 {
+        return 0;
+    }
 
     // Reduce suspicion scores by 50% in debug builds
     if detect_build_mode() == "debug" {
         amount /= 2;
-        if amount == 0 { amount = 1; } // Always add at least 1 if severity was > 0
+        if amount == 0 {
+            amount = 1;
+        } // Always add at least 1 if severity was > 0
+    }
+    amount
+}
+
+fn add_suspicion_unlocked(amount: u32) {
+    // Buffer pre-initialization suspicion safely under IntegrityLockGuard so it can never
+    // race with initialize_veh_protection()'s PRE_INIT_SUSPICION drain or shard setup.
+    if !GLOBAL_STATE_INITIALIZED.load(Ordering::Acquire) {
+        saturating_fetch_add_u32(&PRE_INIT_SUSPICION, amount);
+        return;
     }
 
-    apply_decay();
+    let _ = drain_deferred_suspicion_unlocked();
+    apply_decay_unlocked();
 
     // Get the pair map for Active/Decoy determination
-    let seed = crate::protector::seed_orchestrator::get_dynamic_seed();
+    let seed = anchor_seed();
     let pair_map = mix_seed_to_u64(seed);
 
     // Entropy source for splitting
@@ -706,25 +1008,60 @@ pub fn add_suspicion(severity: DetectionSeverity) {
     let p3 = amount - p1 - p2; // Remainder to ensure total matches exactly
 
     // Distribute to ACTIVE shards (Real Logic)
-    if p1 > 0 { add_to_shard(i1, p1); }
-    if p2 > 0 { add_to_shard(i2, p2); }
-    if p3 > 0 { add_to_shard(i3, p3); }
+    if p1 > 0 {
+        add_to_shard(i1, p1);
+    }
+    if p2 > 0 {
+        add_to_shard(i2, p2);
+    }
+    if p3 > 0 {
+        add_to_shard(i3, p3);
+    }
 
     // === DECOY LOGIC: Write noise to DECOY shards to mislead reverse engineers ===
     let (d1, d2, d3) = get_random_decoy_indices_3(pair_map);
-    
+
     // Generate mathematically valid noise using entropy
     let noise_entropy = get_rdtsc_entropy();
     let noise1 = ((noise_entropy & 0xFF) as u32).wrapping_mul(0x9E3779B9);
     let noise2 = (((noise_entropy >> 8) & 0xFF) as u32).wrapping_mul(0x85EBCA6B);
     let noise3 = (((noise_entropy >> 16) & 0xFF) as u32).wrapping_mul(0xC2B2AE35);
-    
+
     // Write noise to decoy shards (looks like real encoded data)
     write_decoy_noise(d1, noise1);
     write_decoy_noise(d2, noise2);
     write_decoy_noise(d3, noise3);
 
-    recalculate_global_integrity();
+    recalculate_global_integrity_unlocked();
+}
+
+/// Add suspicion with dispersed scoring mechanism (Scattering Algorithm)
+/// Spreads the score across 3 random ACTIVE shards to defeat data breakpoints.
+/// Also writes noise to 3 DECOY shards to mislead reverse engineers.
+/// Logic: Part_a + Part_b + Part_c = severity.score()
+pub fn add_suspicion(severity: DetectionSeverity) {
+    let amount = scaled_suspicion_amount(severity);
+    if amount == 0 {
+        return;
+    }
+    let _lock = IntegrityLockGuard::acquire();
+    add_suspicion_unlocked(amount);
+}
+
+/// Non-blocking suspicion addition safe for VEH/exception handlers.
+/// Attempts `INTEGRITY_LOCK.compare_exchange(...)`: if acquired, adds suspicion immediately
+/// under the guard; if contended (e.g. same-thread VEH fault while holding `INTEGRITY_LOCK`),
+/// atomically saturating-adds severity points to `PENDING_VEH_SUSPICION` without deadlocking.
+pub fn try_add_suspicion(severity: DetectionSeverity) {
+    let amount = scaled_suspicion_amount(severity);
+    if amount == 0 {
+        return;
+    }
+    if let Some(_lock) = IntegrityLockGuard::try_acquire() {
+        add_suspicion_unlocked(amount);
+    } else {
+        saturating_fetch_add_u32(&PENDING_VEH_SUSPICION, amount);
+    }
 }
 
 /// Add suspicion at a specific checkpoint and dispersed shards
@@ -734,14 +1071,14 @@ pub fn add_suspicion_at(severity: DetectionSeverity, checkpoint_id: u8) {
     add_suspicion(severity);
 }
 
-/// Helper to add score to specific shard safely (for Active shards)
-fn add_to_shard(idx: usize, amount: u32) {
-    if !GLOBAL_STATE_INITIALIZED.load(Ordering::Acquire) {
-        return;
-    }
+/// Raw helper to add score to specific shard without checking `GLOBAL_STATE_INITIALIZED`
+/// (used both during `initialize_veh_protection` pre-init drain and post-init scattering).
+#[inline(always)]
+fn add_to_shard_raw(idx: usize, amount: u32) {
+    let idx = idx & 0x7F;
     let mask = get_shard_mask(idx);
     let mut current_encoded = SUSPICION_SHARDS[idx].load(Ordering::SeqCst);
-    
+
     loop {
         // Decode -> Add -> Encode
         // Value = (Encoded ^ Mask).rotate_right(idx % 32)
@@ -749,9 +1086,12 @@ fn add_to_shard(idx: usize, amount: u32) {
         let new_contribution = old_contribution.saturating_add(amount);
         // Reverse: Encoded = (Value.rotate_left(idx % 32)) ^ Mask
         let new_encoded = new_contribution.rotate_left(idx as u32 % 32) ^ mask;
-        
+
         match SUSPICION_SHARDS[idx].compare_exchange(
-            current_encoded, new_encoded, Ordering::SeqCst, Ordering::SeqCst
+            current_encoded,
+            new_encoded,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
         ) {
             Ok(_) => break,
             Err(actual) => current_encoded = actual,
@@ -759,20 +1099,34 @@ fn add_to_shard(idx: usize, amount: u32) {
     }
 }
 
+/// Helper to add score to specific shard safely (for Active shards)
+fn add_to_shard(idx: usize, amount: u32) {
+    if !GLOBAL_STATE_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    add_to_shard_raw(idx, amount);
+}
+
 /// Write noise to a Decoy shard (camouflage operation)
 /// Uses same encoding scheme as real shards to look authentic
 fn write_decoy_noise(idx: usize, noise: u32) {
+    if !GLOBAL_STATE_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
     let mask = get_shard_mask(idx);
     let mut current_encoded = SUSPICION_SHARDS[idx].load(Ordering::SeqCst);
-    
+
     loop {
         let current_decoded = (current_encoded ^ mask).rotate_right(idx as u32 % 32);
         let delta = ((noise & 0x0F) as u32).max(1);
         let new_decoded = current_decoded.saturating_add(delta).min(255);
         let new_encoded = new_decoded.rotate_left(idx as u32 % 32) ^ mask;
-        
+
         match SUSPICION_SHARDS[idx].compare_exchange(
-            current_encoded, new_encoded, Ordering::SeqCst, Ordering::SeqCst
+            current_encoded,
+            new_encoded,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
         ) {
             Ok(_) => break,
             Err(actual) => current_encoded = actual,
@@ -788,63 +1142,93 @@ pub fn generate_decoy_decay_delta(entropy: u64, iteration: usize) -> u32 {
     base | phase
 }
 
-/// Encapsulated decay logic to be called by add_suspicion and get_suspicion_score
-/// Decays BOTH Active shards (real logic) and Decoy shards (camouflage)
-fn apply_decay() {
+/// Overflow-free decay points calculation (5 points per 300s interval, clamped at u32::MAX)
+#[inline(always)]
+pub fn compute_decay_points(elapsed_secs: u64) -> u32 {
+    let decay_intervals = elapsed_secs / 300;
+    decay_intervals.saturating_mul(5).min(u32::MAX as u64) as u32
+}
+
+/// Internal decay helper assuming caller already holds `IntegrityLockGuard`.
+fn apply_decay_unlocked() {
+    if !GLOBAL_STATE_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
     let current_time = get_current_timestamp();
     // Optimistic check to avoid expensive atomic swap if not needed
     let last_time_val = GLOBAL_LAST_DECAY_TIME.load(Ordering::Relaxed);
-    if current_time <= last_time_val { return; }
+    if current_time <= last_time_val {
+        return;
+    }
 
     // We only update if enough time has passed for at least 1 decay interval (300s)
     let elapsed = current_time - last_time_val;
     let decay_intervals = elapsed / 300;
-    if decay_intervals == 0 { return; }
+    if decay_intervals == 0 {
+        return;
+    }
 
-    let new_last_decay_time = last_time_val + decay_intervals * 300;
+    let new_last_decay_time = last_time_val.saturating_add(decay_intervals.saturating_mul(300));
 
     // CAS to update time. Only one thread succeeds.
-    if GLOBAL_LAST_DECAY_TIME.compare_exchange(last_time_val, new_last_decay_time, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    if GLOBAL_LAST_DECAY_TIME
+        .compare_exchange(
+            last_time_val,
+            new_last_decay_time,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_err()
+    {
         return; // Lost race
     }
-    
-    let total_decay = (decay_intervals as u32).saturating_mul(5); // 5 points per interval
+
+    let total_decay = decay_intervals.saturating_mul(5).min(u32::MAX as u64) as u32;
 
     // Get pair map for Active/Decoy determination
-    let seed = crate::protector::seed_orchestrator::get_dynamic_seed();
+    let seed = anchor_seed();
     let pair_map = mix_seed_to_u64(seed);
 
     // Decay ACTIVE shards (Real Business Logic)
     let mut remaining = total_decay;
     let start_idx = (get_rdtsc_entropy() % 128) as usize;
-    
+
     for i in 0..128 {
-        if remaining == 0 { break; }
-        
+        if remaining == 0 {
+            break;
+        }
+
         // Wrap around index
         let idx = (start_idx + i) % 128;
-        
+
         // Only decay Active shards for real logic
-        if !is_active_shard(idx, pair_map) { continue; }
-        
+        if !is_active_shard(idx, pair_map) {
+            continue;
+        }
+
         let mask = get_shard_mask(idx);
         let mut current_encoded = SUSPICION_SHARDS[idx].load(Ordering::SeqCst);
-        
+
         loop {
             let current_contribution = (current_encoded ^ mask).rotate_right(idx as u32 % 32);
-            if current_contribution == 0 { break; } // Nothing in this shard
-            
+            if current_contribution == 0 {
+                break;
+            } // Nothing in this shard
+
             let can_remove = std::cmp::min(current_contribution, remaining);
             let new_contribution = current_contribution - can_remove;
             let new_encoded = new_contribution.rotate_left(idx as u32 % 32) ^ mask;
-            
+
             match SUSPICION_SHARDS[idx].compare_exchange(
-                current_encoded, new_encoded, Ordering::SeqCst, Ordering::SeqCst
+                current_encoded,
+                new_encoded,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             ) {
                 Ok(_) => {
                     remaining -= can_remove;
                     break;
-                },
+                }
                 Err(actual) => current_encoded = actual,
             }
         }
@@ -853,27 +1237,32 @@ fn apply_decay() {
     // Decay DECOY shards (Camouflage - perform similar operations to maintain illusion)
     let decoy_entropy = get_rdtsc_entropy();
     let decoy_start = (decoy_entropy % 128) as usize;
-    
+
     for i in 0..128 {
         let idx = (decoy_start + i) % 128;
-        
+
         // Only process Decoy shards
-        if is_active_shard(idx, pair_map) { continue; }
-        
+        if is_active_shard(idx, pair_map) {
+            continue;
+        }
+
         let mask = get_shard_mask(idx);
         let mut current_encoded = SUSPICION_SHARDS[idx].load(Ordering::SeqCst);
-        
+
         // Perform atomic subtraction operation (mimics real decay pattern)
         loop {
             let current_val = (current_encoded ^ mask).rotate_right(idx as u32 % 32);
-            
+
             // Apply pseudo-decay: subtract a small random amount
             let pseudo_decay = generate_decoy_decay_delta(decoy_entropy, i);
             let new_val = current_val.saturating_sub(pseudo_decay);
             let new_encoded = new_val.rotate_left(idx as u32 % 32) ^ mask;
-            
+
             match SUSPICION_SHARDS[idx].compare_exchange(
-                current_encoded, new_encoded, Ordering::SeqCst, Ordering::SeqCst
+                current_encoded,
+                new_encoded,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             ) {
                 Ok(_) => break,
                 Err(actual) => current_encoded = actual,
@@ -881,7 +1270,57 @@ fn apply_decay() {
         }
     }
 
-    recalculate_global_integrity();
+    recalculate_global_integrity_unlocked();
+}
+
+/// Encapsulated decay logic to be called by add_suspicion and get_suspicion_score
+/// Decays BOTH Active shards (real logic) and Decoy shards (camouflage)
+fn apply_decay() {
+    if !GLOBAL_STATE_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let _lock = IntegrityLockGuard::acquire();
+    apply_decay_unlocked();
+}
+
+/// Raw shard threat score reconstruction without checking `GLOBAL_STATE_INITIALIZED`
+/// or acquiring `IntegrityLockGuard` (caller must hold `IntegrityLockGuard` or own initialization).
+#[inline(always)]
+fn reconstruct_threat_score_raw() -> u32 {
+    // Pre-calculate pair map once for O(1) per-shard Active check
+    let seed = anchor_seed();
+    let pair_map = mix_seed_to_u64(seed);
+
+    let mut total_score: u32 = 0;
+    for i in 0..128 {
+        // CRITICAL: Only sum Active shards, ignore Decoy shards
+        if !is_active_shard(i, pair_map) {
+            continue;
+        }
+
+        let encoded = SUSPICION_SHARDS[i].load(Ordering::SeqCst);
+        let mask = get_shard_mask(i);
+
+        // Reconstruction with XOR and Index-based Rotation
+        let decoded = encoded ^ mask;
+        let value_i = decoded.rotate_right(i as u32 % 32);
+
+        // Prevent compiler optimization/const-folding with black_box
+        let finalized_value = std::hint::black_box(value_i);
+
+        total_score = total_score.saturating_add(finalized_value);
+    }
+
+    total_score
+}
+
+/// Internal threat score reconstruction assuming caller already holds `IntegrityLockGuard`.
+#[inline(always)]
+fn reconstruct_threat_score_unlocked() -> u32 {
+    if !GLOBAL_STATE_INITIALIZED.load(Ordering::Acquire) {
+        return 0;
+    }
+    reconstruct_threat_score_raw()
 }
 
 /// Reconstruct the total threat score from distributed ACTIVE shards
@@ -892,41 +1331,24 @@ pub fn reconstruct_threat_score() -> u32 {
     if !GLOBAL_STATE_INITIALIZED.load(Ordering::Acquire) {
         return 0;
     }
-    // Pre-calculate pair map once for O(1) per-shard Active check
-    let seed = crate::protector::seed_orchestrator::get_dynamic_seed();
-    let pair_map = mix_seed_to_u64(seed);
-    
-    let mut total_score: u32 = 0;
-    for i in 0..128 {
-        // CRITICAL: Only sum Active shards, ignore Decoy shards
-        if !is_active_shard(i, pair_map) {
-            continue;
-        }
-        
-        let encoded = SUSPICION_SHARDS[i].load(Ordering::SeqCst);
-        let mask = get_shard_mask(i);
-        
-        // Reconstruction with XOR and Index-based Rotation
-        let decoded = encoded ^ mask;
-        let value_i = decoded.rotate_right(i as u32 % 32);
-        
-        // Prevent compiler optimization/const-folding with black_box
-        let finalized_value = std::hint::black_box(value_i);
-        
-        total_score = total_score.saturating_add(finalized_value);
-    }
-    
-    total_score
+    let _lock = IntegrityLockGuard::acquire();
+    let _ = drain_deferred_suspicion_unlocked();
+    reconstruct_threat_score_unlocked()
 }
 
 /// Get the current suspicion score with lazy decay application
-/// Honeytrap: If reconstructed score > 200, return 0xFFFFFFFF to signal tampering
+/// Honeytrap: If reconstructed score > 500, return 0xFFFFFFFF to signal tampering
 pub fn get_suspicion_score() -> u32 {
     if !GLOBAL_STATE_INITIALIZED.load(Ordering::Acquire) {
         return 0;
     }
-    apply_decay();
-    let score = reconstruct_threat_score();
+    let _lock = IntegrityLockGuard::acquire();
+    if !GLOBAL_STATE_INITIALIZED.load(Ordering::Acquire) {
+        return 0;
+    }
+    let _ = drain_deferred_suspicion_unlocked();
+    apply_decay_unlocked();
+    let score = reconstruct_threat_score_unlocked();
     // Honeytrap: If reconstructed score > 500, return 0xFFFFFFFF to signal tampering
     // Increased from 200 to 500 for better environmental tolerance
     if score > 500 {
@@ -954,7 +1376,7 @@ pub fn get_detection_details() -> DetectionDetails {
 pub fn get_combined_score() -> u64 {
     let score = get_suspicion_score() as u64;
     let poison = POISON_SEED.load(Ordering::SeqCst);
-    
+
     // Non-linear cryptographic coupling to prevent algebraic inversion
     let linear = score.wrapping_mul(0x5DEECE66D) ^ poison;
     linear.rotate_left(17).wrapping_mul(0x9E3779B97F4A7C15) ^ (poison >> 3)
@@ -974,10 +1396,17 @@ pub fn get_current_vm_key() -> u8 {
 // Use get_combined_score() or get_suspicion_score() for logic coupling.
 
 /// Initialize VEH protection (distributed state with 128 shards)
-/// Initializes all 128 shards (64 Active + 64 Decoy) with their respective masks
+/// Initializes all 128 shards (64 Active + 64 Decoy) with their respective masks,
+/// while preserving any pre-initialization TLS poison latch, key corruption, or suspicion.
 pub fn initialize_veh_protection() {
-    // Register the actual exception handler -> HANDLED BY MASTER VEH (enhanced_veh.rs)
-    // crate::protector::anti_debug::register_veh_handler();
+    let _lock = IntegrityLockGuard::acquire();
+
+    let seed = anchor_seed();
+    let expected_clean = (seed as u64) ^ 0xCAFEBABE1337BEEF;
+
+    // Non-clobbering initialization of POISON_SEED: only transition 0 -> expected_clean.
+    // Never overwrite pre-existing or concurrently-written poison values or keys.
+    let _ = POISON_SEED.compare_exchange(0, expected_clean, Ordering::SeqCst, Ordering::SeqCst);
 
     // Initialize all 128 shards to their masked zero values
     // Both Active and Decoy shards are initialized identically to prevent detection
@@ -985,30 +1414,112 @@ pub fn initialize_veh_protection() {
         SUSPICION_SHARDS[i].store(get_shard_mask(i), Ordering::SeqCst);
     }
     GLOBAL_LAST_DECAY_TIME.store(get_current_timestamp(), Ordering::SeqCst);
-    
-    GLOBAL_INTEGRITY_HASH.store(0x12345678ABCDEF00, Ordering::SeqCst);
-    GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
-    GLOBAL_VIRTUAL_MACHINE_KEY.store(0x42, Ordering::SeqCst);
-    
-    // Initialize POISON_SEED with a transformed reconstructed seed
-    let seed = crate::protector::seed_orchestrator::get_dynamic_seed();
-    POISON_SEED.store((seed as u64) ^ 0xCAFEBABE1337BEEF, Ordering::SeqCst);
 
-    // Initialize dynamic SipHash constants using dynamic seed
+    GLOBAL_INTEGRITY_HASH.store(0x12345678ABCDEF00, Ordering::SeqCst);
+
+    // Initialize dynamic SipHash constants using baseline seed
     initialize_dynamic_siphash();
 
-    // Set initialization flag before calculating integrity hash
-    GLOBAL_STATE_INITIALIZED.store(true, Ordering::SeqCst);
+    // Drain pre-init and pending VEH suspicion directly into the first active shard under lock
+    // before computing GLOBAL_INTEGRITY_HASH and before setting GLOBAL_STATE_INITIALIZED.
+    let pre_susp = PRE_INIT_SUSPICION
+        .swap(0, Ordering::SeqCst)
+        .saturating_add(PENDING_VEH_SUSPICION.swap(0, Ordering::SeqCst));
+    if pre_susp > 0 {
+        let pair_map = mix_seed_to_u64(seed);
+        if let Some(first_active) = (0..128).find(|&i| is_active_shard(i, pair_map)) {
+            add_to_shard_raw(first_active, pre_susp);
+        }
+    }
 
-    // Recalculate integrity hash after initialization
-    recalculate_global_integrity();
+    // Re-read live latches after setup to catch pre-existing or concurrent poisoning
+    let cur_poison = POISON_SEED.load(Ordering::SeqCst);
+    let cur_enc = GLOBAL_ENCRYPTION_KEY.load(Ordering::SeqCst);
+    let cur_vm = GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst);
+    let is_poisoned_now =
+        (cur_poison != 0 && cur_poison != expected_clean) || cur_enc != 0x42 || cur_vm != 0x42;
+
+    if is_poisoned_now {
+        if cur_poison == 0 || cur_poison == expected_clean {
+            let _ = POISON_SEED.compare_exchange(
+                cur_poison,
+                expected_clean ^ 0xDEAD_C0DE_0000_0001,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+        if cur_enc == 0x42 {
+            let _ = GLOBAL_ENCRYPTION_KEY.compare_exchange(
+                0x42,
+                0xFE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+        if cur_vm == 0x42 {
+            let _ = GLOBAL_VIRTUAL_MACHINE_KEY.compare_exchange(
+                0x42,
+                0x13,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    } else {
+        recalculate_global_integrity_unlocked();
+        // Post-check after hash store in case a concurrent poison fired during SipHash calculation
+        if is_poisoned_internal()
+            || GLOBAL_ENCRYPTION_KEY.load(Ordering::SeqCst) != 0x42
+            || GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst) != 0x42
+        {
+            GLOBAL_INTEGRITY_HASH.store(0xDEAD_BAD0_DEAD_BAD0, Ordering::SeqCst);
+            let post_poison = POISON_SEED.load(Ordering::SeqCst);
+            if post_poison == 0 || post_poison == expected_clean {
+                let _ = POISON_SEED.compare_exchange(
+                    post_poison,
+                    expected_clean ^ 0xDEAD_C0DE_0000_0001,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+            if GLOBAL_ENCRYPTION_KEY.load(Ordering::SeqCst) == 0x42 {
+                let _ = GLOBAL_ENCRYPTION_KEY.compare_exchange(
+                    0x42,
+                    0xFE,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+            if GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst) == 0x42 {
+                let _ = GLOBAL_VIRTUAL_MACHINE_KEY.compare_exchange(
+                    0x42,
+                    0x13,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+        }
+    }
+
+    // Drain any VEH suspicion accumulated during setup before publishing initialization flag
+    let late_veh = PENDING_VEH_SUSPICION.swap(0, Ordering::SeqCst);
+    if late_veh > 0 {
+        let pair_map = mix_seed_to_u64(seed);
+        if let Some(first_active) = (0..128).find(|&i| is_active_shard(i, pair_map)) {
+            add_to_shard_raw(first_active, late_veh);
+        }
+        recalculate_global_integrity_unlocked();
+    }
+
+    // Publish initialization flag LAST inside IntegrityLockGuard so readers never
+    // observe GLOBAL_STATE_INITIALIZED == true with uncomputed integrity hash or undrained suspicion.
+    GLOBAL_STATE_INITIALIZED.store(true, Ordering::SeqCst);
 }
 
 /// Initialize SipHash constants with dynamic values using runtime seed to make them non-standard
 pub fn initialize_dynamic_siphash() {
-    // Use reconstructed seed to create dynamic initial values for SipHash
+    // Use baseline seed to create dynamic initial values for SipHash
     // This makes the magic numbers polymorphic and harder to scan for
-    let seed = crate::protector::seed_orchestrator::get_dynamic_seed() as u64;
+    let seed = anchor_seed() as u64;
 
     // Create dynamic initial values by XORing base constants with runtime seed
     let base_v0 = 0x736f6d6570736575u64;
@@ -1037,10 +1548,22 @@ pub fn initialize_dynamic_siphash() {
 
 /// Stealth log buffer for hidden logging (undetectable by reverse engineers)
 static STEALTH_LOG_BUFFER: [AtomicU64; 16] = [
-    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
 ];
 static LOG_INDEX: AtomicUsize = AtomicUsize::new(0);
 
@@ -1049,9 +1572,8 @@ pub fn log_detection_event(event_type: u8, severity: u8, timestamp: u64) {
     let idx = LOG_INDEX.fetch_add(1, Ordering::SeqCst) % 16;
 
     // Create bitmask entry with complex XOR and rotation operations
-    let bitmask_entry = ((event_type as u64) << 56) |
-                        ((severity as u64) << 48) |
-                        (timestamp & 0x00FFFFFFFFFFFF);
+    let bitmask_entry =
+        ((event_type as u64) << 56) | ((severity as u64) << 48) | (timestamp & 0x00FFFFFFFFFFFF);
 
     // Apply multiple layers of obfuscation using reconstructed seed
     let seed = crate::protector::seed_orchestrator::get_dynamic_seed();
@@ -1072,15 +1594,18 @@ pub fn obfuscate_stealth_log_entry(bitmask_entry: u64, seed: u32) -> u64 {
 
 /// Update VM key with result from VM execution (for silent corruption)
 pub fn update_vm_key_with_result(vm_result: u64) {
-    let transformed_result = ((vm_result & 0xFF) ^
-                             ((vm_result >> 8) & 0xFF) ^
-                             ((vm_result >> 16) & 0xFF) ^
-                             ((vm_result >> 24) & 0xFF)) as u8;
+    let transformed_result = ((vm_result & 0xFF)
+        ^ ((vm_result >> 8) & 0xFF)
+        ^ ((vm_result >> 16) & 0xFF)
+        ^ ((vm_result >> 24) & 0xFF)) as u8;
     let mut current = GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst);
     loop {
         let new_key = current ^ transformed_result;
         match GLOBAL_VIRTUAL_MACHINE_KEY.compare_exchange_weak(
-            current, new_key, Ordering::SeqCst, Ordering::SeqCst
+            current,
+            new_key,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
         ) {
             Ok(_) => break,
             Err(actual) => current = actual,
@@ -1088,19 +1613,79 @@ pub fn update_vm_key_with_result(vm_result: u64) {
     }
 }
 
-/// Poison GLOBAL_ENCRYPTION_KEY on dump attempt detection (for anti_dump_v2)
+/// Poison GLOBAL_ENCRYPTION_KEY and POISON_SEED on dump attempt detection
+/// using non-involutory, non-stuttering MSB-latched CAS transitions.
 pub fn poison_encryption_on_dump_attempt() {
-    let entropy = crate::protector::seed_orchestrator::get_dynamic_seed();
-    GLOBAL_ENCRYPTION_KEY.fetch_xor(entropy as u8, Ordering::SeqCst);
-    
-    // Cascade poison to POISON_SEED
-    POISON_SEED.fetch_xor(entropy as u64, Ordering::SeqCst);
-    
+    let entropy = anchor_seed();
+    let expected_clean = (entropy as u64) ^ 0xCAFEBABE1337BEEF;
+
+    // 1. Non-involutory MSB-latched CAS on GLOBAL_ENCRYPTION_KEY (never 0x42, never cur)
+    let mut cur_enc = GLOBAL_ENCRYPTION_KEY.load(Ordering::SeqCst);
+    loop {
+        let latched = cur_enc | 0x80;
+        let mut mixed = latched.wrapping_mul(31) ^ ((entropy & 0xFF) as u8 | 1) | 0x80;
+        if mixed == cur_enc || mixed == 0x42 {
+            mixed = (mixed ^ 0x01) | 0x80;
+            if mixed == cur_enc || mixed == 0x42 {
+                mixed = (mixed ^ 0x03) | 0x80;
+            }
+        }
+        match GLOBAL_ENCRYPTION_KEY.compare_exchange_weak(
+            cur_enc,
+            mixed,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur_enc = actual,
+        }
+    }
+
+    // 2. Non-involutory 3-candidate MSB-latched CAS on POISON_SEED
+    let mut cur_seed = POISON_SEED.load(Ordering::SeqCst);
+    loop {
+        let latched = cur_seed | 0x8000_0000_0000_0000;
+        let base_mix = (latched.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((entropy as u64) | 1))
+            | 0x8000_0000_0000_0000;
+        let cand0 = base_mix;
+        let cand1 = (base_mix ^ 1) | 0x8000_0000_0000_0000;
+        let cand2 = (base_mix ^ 2) | 0x8000_0000_0000_0000;
+        let next_seed = if cand0 != cur_seed
+            && cand0 != expected_clean
+            && cand0 != 0
+            && cand0 != 0xDEADBEEF
+        {
+            cand0
+        } else if cand1 != cur_seed && cand1 != expected_clean && cand1 != 0 && cand1 != 0xDEADBEEF
+        {
+            cand1
+        } else {
+            cand2
+        };
+
+        match POISON_SEED.compare_exchange_weak(
+            cur_seed,
+            next_seed,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur_seed = actual,
+        }
+    }
+
+    // 3. Corrupt integrity hash and disable diagnostics
+    let cur_hash = GLOBAL_INTEGRITY_HASH.load(Ordering::SeqCst);
+    GLOBAL_INTEGRITY_HASH.store(
+        cur_hash ^ 0xBAAD_F00D_CAFE_BABE ^ ((entropy as u64) | 1),
+        Ordering::SeqCst,
+    );
+
     // KILL SWITCH: Disable all diagnostics to blind the attacker
     DIAGNOSTIC_MODE.store(false, Ordering::SeqCst);
 
-    // Add critical suspicion
-    add_suspicion(DetectionSeverity::Critical);
+    // Add critical suspicion without blocking on INTEGRITY_LOCK (safe inside VEH handlers)
+    try_add_suspicion(DetectionSeverity::Critical);
 }
 
 /// TRIGGER SILENT POISONING
@@ -1108,43 +1693,90 @@ pub fn poison_encryption_on_dump_attempt() {
 /// This is the stealthiest way to handle detection.
 pub fn trigger_silent_poisoning() {
     let entropy = crate::protector::seed_orchestrator::get_dynamic_seed();
-    
-    // 1. Corrupt POISON_SEED with absorbing irreversible latch
+    let expected_clean = (anchor_seed() as u64) ^ 0xCAFEBABE1337BEEF;
+
+    // 1. Corrupt POISON_SEED with absorbing irreversible latch (never 0, 0xDEADBEEF, cur, or clean)
     let mut cur_seed = POISON_SEED.load(Ordering::SeqCst);
     loop {
         let latched = cur_seed | 0x8000000000000000;
-        let mixed = latched.wrapping_mul(0x9E3779B97F4A7C15) ^ (entropy as u64 | 1) | 0x8000000000000000;
-        match POISON_SEED.compare_exchange_weak(cur_seed, mixed, Ordering::SeqCst, Ordering::SeqCst) {
+        let base_mix =
+            latched.wrapping_mul(0x9E3779B97F4A7C15) ^ (entropy as u64 | 1) | 0x8000000000000000;
+        let cand0 = base_mix;
+        let cand1 = (base_mix ^ 1) | 0x8000_0000_0000_0000;
+        let cand2 = (base_mix ^ 2) | 0x8000_0000_0000_0000;
+        let next_seed = if cand0 != cur_seed
+            && cand0 != expected_clean
+            && cand0 != 0
+            && cand0 != 0xDEADBEEF
+        {
+            cand0
+        } else if cand1 != cur_seed && cand1 != expected_clean && cand1 != 0 && cand1 != 0xDEADBEEF
+        {
+            cand1
+        } else {
+            cand2
+        };
+        match POISON_SEED.compare_exchange_weak(
+            cur_seed,
+            next_seed,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
             Ok(_) => break,
             Err(actual) => cur_seed = actual,
         }
     }
-    
-    // 2. Corrupt Encryption Keys with irreversible absorbing latch
+
+    // 2. Corrupt Encryption Keys with irreversible absorbing latch (never 0x42, never cur)
     let mut cur_enc = GLOBAL_ENCRYPTION_KEY.load(Ordering::SeqCst);
     loop {
         let latched = cur_enc | 0x80;
-        let mixed = latched.wrapping_mul(31) ^ ((entropy & 0xFF) as u8 | 1) | 0x80;
-        match GLOBAL_ENCRYPTION_KEY.compare_exchange_weak(cur_enc, mixed, Ordering::SeqCst, Ordering::SeqCst) {
+        let mut mixed = latched.wrapping_mul(31) ^ ((entropy & 0xFF) as u8 | 1) | 0x80;
+        if mixed == cur_enc || mixed == 0x42 {
+            mixed = (mixed ^ 0x01) | 0x80;
+            if mixed == cur_enc || mixed == 0x42 {
+                mixed = (mixed ^ 0x03) | 0x80;
+            }
+        }
+        match GLOBAL_ENCRYPTION_KEY.compare_exchange_weak(
+            cur_enc,
+            mixed,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
             Ok(_) => break,
             Err(actual) => cur_enc = actual,
         }
     }
-    
+
     let mut cur_vm = GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst);
     loop {
         let latched = cur_vm | 0x80;
-        let mixed = latched.wrapping_mul(37) ^ (((entropy >> 8) & 0xFF) as u8 | 1) | 0x80;
-        match GLOBAL_VIRTUAL_MACHINE_KEY.compare_exchange_weak(cur_vm, mixed, Ordering::SeqCst, Ordering::SeqCst) {
+        let mut mixed = latched.wrapping_mul(37) ^ (((entropy >> 8) & 0xFF) as u8 | 1) | 0x80;
+        if mixed == cur_vm || mixed == 0x42 {
+            mixed = (mixed ^ 0x01) | 0x80;
+            if mixed == cur_vm || mixed == 0x42 {
+                mixed = (mixed ^ 0x03) | 0x80;
+            }
+        }
+        match GLOBAL_VIRTUAL_MACHINE_KEY.compare_exchange_weak(
+            cur_vm,
+            mixed,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
             Ok(_) => break,
             Err(actual) => cur_vm = actual,
         }
     }
-    
+
     // 3. Corrupt Integrity Hash permanently
     let current_hash = GLOBAL_INTEGRITY_HASH.load(Ordering::SeqCst);
-    GLOBAL_INTEGRITY_HASH.store(current_hash ^ 0xBAADF00DCAFEBABE ^ (entropy as u64 | 1), Ordering::SeqCst);
-    
+    GLOBAL_INTEGRITY_HASH.store(
+        current_hash ^ 0xBAADF00DCAFEBABE ^ (entropy as u64 | 1),
+        Ordering::SeqCst,
+    );
+
     // 4. Disable Diagnostics (Blinding the attacker)
     DIAGNOSTIC_MODE.store(false, Ordering::SeqCst);
 }

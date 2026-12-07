@@ -17,14 +17,9 @@ use std::sync::Mutex;
 use std::thread;
 
 use verification_suite::protector::{
-    anti_debug,
-    anti_dump,
-    enhanced_veh,
+    anti_debug, anti_dump, enhanced_veh,
     global_state::{CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD, POISON_SEED},
-    pe_integrity,
-    vm_execute,
-    VmOp,
-    ANTI_TRACE_CYCLE_THRESHOLD,
+    pe_integrity, vm_execute, VmOp, ANTI_TRACE_CYCLE_THRESHOLD,
 };
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -34,7 +29,8 @@ fn encode_bytecode_stream(plain_bytes: &[u8], encryption_key: u8) -> Vec<u8> {
     let mut encoded = Vec::with_capacity(plain_bytes.len());
     let mut state_key: u8 = 0;
     let integrity_val = pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed) as u8;
-    let global_entropy = verification_suite::protector::global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Relaxed);
+    let global_entropy = verification_suite::protector::global_state::GLOBAL_VIRTUAL_MACHINE_KEY
+        .load(Ordering::Relaxed);
 
     for (vip, &plain) in plain_bytes.iter().enumerate() {
         let pos_salt = (vip as u8).wrapping_mul(0x7);
@@ -103,38 +99,43 @@ impl Drop for PebRestoreGuard {
 fn prop_adversarial_peb_inspection_truth_table() {
     let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
-    check!()
-        .with_arbitrary::<PebInput>()
-        .for_each(|input| {
-            let _guard = unsafe { PebRestoreGuard::new() };
+    check!().with_arbitrary::<PebInput>().for_each(|input| {
+        let _guard = unsafe { PebRestoreGuard::new() };
 
-            let _is_debug_active = input.being_debugged != 0 || (input.nt_global_flag & 0x70) != 0;
+        let _is_debug_active = input.being_debugged != 0 || (input.nt_global_flag & 0x70) != 0;
 
-            // Test DetectionVector behavior
-            let mut dv = anti_debug::DetectionVector::new_with_seed(0x42);
-            let token_initial = dv.token;
-            dv.verify_and_rotate();
-            let token_rotated = dv.token;
-            assert_ne!(token_initial, token_rotated, "Token must always rotate");
+        // Test DetectionVector behavior
+        let mut dv = anti_debug::DetectionVector::new_with_seed(0x42);
+        let token_initial = dv.token;
+        dv.verify_and_rotate();
+        let token_rotated = dv.token;
+        assert_ne!(token_initial, token_rotated, "Token must always rotate");
 
-            // Test TinyVM with properly encoded PEB inspection bytecode
-            let mut plain_bc = Vec::new();
-            plain_bc.push(VmOp::op_read_gs_offset());
-            plain_bc.push(0x60);
-            plain_bc.push(VmOp::op_dup());
-            plain_bc.push(VmOp::op_load_imm());
-            plain_bc.extend_from_slice(&0x02u64.to_le_bytes());
-            plain_bc.push(VmOp::op_add());
-            plain_bc.push(VmOp::op_read_mem_u8());
-            plain_bc.push(VmOp::op_exit());
+        // Test TinyVM with properly encoded PEB inspection bytecode
+        let mut plain_bc = Vec::new();
+        plain_bc.push(VmOp::op_read_gs_offset());
+        plain_bc.push(0x60);
+        plain_bc.push(VmOp::op_dup());
+        plain_bc.push(VmOp::op_load_imm());
+        plain_bc.extend_from_slice(&0x02u64.to_le_bytes());
+        plain_bc.push(VmOp::op_add());
+        plain_bc.push(VmOp::op_read_mem_u8());
+        plain_bc.push(VmOp::op_exit());
 
-            let enc_key = if input.enc_key == 0 { 0x55 } else { input.enc_key };
-            let encoded = encode_bytecode_stream(&plain_bc, enc_key);
-            let vm_res = vm_execute(&encoded, enc_key, 0);
+        let enc_key = if input.enc_key == 0 {
+            0x55
+        } else {
+            input.enc_key
+        };
+        let encoded = encode_bytecode_stream(&plain_bc, enc_key);
+        let vm_res = vm_execute(&encoded, enc_key, 0);
 
-            // Genuine PEB was read by properly encoded TinyVM
-            assert!(vm_res == 0 || vm_res == 1, "BeingDebugged read must return 0 or 1");
-        });
+        // Genuine PEB was read by properly encoded TinyVM
+        assert!(
+            vm_res == 0 || vm_res == 1,
+            "BeingDebugged read must return 0 or 1"
+        );
+    });
 }
 
 // ============================================================================
@@ -154,27 +155,28 @@ pub struct KuserInput {
 /// 3. Monotonicity holds on raw KUSER reads.
 #[test]
 fn prop_adversarial_kuser_watchdog_interval_safety() {
-    check!()
-        .with_arbitrary::<KuserInput>()
-        .for_each(|input| {
-            let threshold = 50_000_000u64; // 5.0 seconds in 100ns units
+    check!().with_arbitrary::<KuserInput>().for_each(|input| {
+        let threshold = 50_000_000u64; // 5.0 seconds in 100ns units
 
-            // Safe delta clamped to 0..5,000 ms (0..50,000,000 units)
-            let safe_ms = (input.safe_delta_ms % 5_000) as u64;
-            let safe_delta = safe_ms * 10_000;
-            assert!(safe_delta <= threshold, "Safe delta must be <= threshold");
+        // Safe delta clamped to 0..5,000 ms (0..50,000,000 units)
+        let safe_ms = (input.safe_delta_ms % 5_000) as u64;
+        let safe_delta = safe_ms * 10_000;
+        assert!(safe_delta <= threshold, "Safe delta must be <= threshold");
 
-            // Breach delta clamped to 5,001..20,000 ms (50,010,000..200,000,000 units)
-            let breach_ms = 5_001 + (input.breach_delta_ms % 15_000) as u64;
-            let breach_delta = breach_ms * 10_000;
-            assert!(breach_delta > threshold, "Breach delta must strictly exceed threshold");
+        // Breach delta clamped to 5,001..20,000 ms (50,010,000..200,000,000 units)
+        let breach_ms = 5_001 + (input.breach_delta_ms % 15_000) as u64;
+        let breach_delta = breach_ms * 10_000;
+        assert!(
+            breach_delta > threshold,
+            "Breach delta must strictly exceed threshold"
+        );
 
-            // Verify live aligned KUSER reads do not fault
-            let low = unsafe { (0x7FFE0014 as *const u32).read_volatile() as u64 };
-            let high = unsafe { (0x7FFE0018 as *const u32).read_volatile() as u64 };
-            let ts = (high << 32) | low;
-            assert!(ts > 0, "KUSER timestamp must be non-zero");
-        });
+        // Verify live aligned KUSER reads do not fault
+        let low = unsafe { (0x7FFE0014 as *const u32).read_volatile() as u64 };
+        let high = unsafe { (0x7FFE0018 as *const u32).read_volatile() as u64 };
+        let ts = (high << 32) | low;
+        assert!(ts > 0, "KUSER timestamp must be non-zero");
+    });
 }
 
 // ============================================================================
@@ -205,7 +207,11 @@ fn prop_adversarial_guard_page_sweep_coverage() {
             let fault_addr = base + offset;
 
             let in_page = fault_addr >= base && fault_addr < (base + PAGE_SIZE);
-            assert!(in_page, "Offset {} must fall strictly within [base, base + 0x1000)", offset);
+            assert!(
+                in_page,
+                "Offset {} must fall strictly within [base, base + 0x1000)",
+                offset
+            );
 
             // Test non-guard exception immunity
             let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };

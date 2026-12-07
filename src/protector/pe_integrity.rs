@@ -92,8 +92,16 @@ struct IMAGE_FILE_HEADER {
 
 #[repr(C)]
 struct IMAGE_OPTIONAL_HEADER64 {
-    _pad: [u8; 240], // We only need to skip this to get to sections
+    magic: u16,
+    _pad1: [u8; 54],
+    size_of_image: u32,
+    size_of_headers: u32,
+    _pad2: [u8; 176],
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<IMAGE_OPTIONAL_HEADER64>() == 240);
+};
 
 #[repr(C)]
 struct IMAGE_SECTION_HEADER {
@@ -120,81 +128,198 @@ fn fnv1a_hash(data: &[u8]) -> u32 {
     hash
 }
 
+/// Validate PE32+ header offsets and section table bounds without overflow.
+///
+/// Does NOT rely on `SizeOfImage`, because `anti_dump::erase_critical_headers`
+/// obfuscates `SizeOfImage` while preserving `e_lfanew`, `SizeOfHeaders`, and section headers.
+#[inline(always)]
+pub fn validate_pe_header_offsets(
+    e_lfanew: i32,
+    opt_size: u16,
+    num_sections: u16,
+    size_of_headers: u32,
+) -> Option<(usize, usize)> {
+    if !(64..=0x10_0000).contains(&e_lfanew) {
+        return None;
+    }
+    if opt_size < 240 || num_sections == 0 || num_sections > 96 {
+        return None;
+    }
+
+    let nt_offset = e_lfanew as usize;
+    let sec_hdr_off = nt_offset
+        .checked_add(4 + 20)?
+        .checked_add(opt_size as usize)?;
+    let sec_bytes =
+        (num_sections as usize).checked_mul(std::mem::size_of::<IMAGE_SECTION_HEADER>())?;
+    let headers_end = sec_hdr_off.checked_add(sec_bytes)?;
+
+    if headers_end > size_of_headers as usize {
+        return None;
+    }
+
+    Some((nt_offset, sec_hdr_off))
+}
+
+/// Safely adjust `.text` bounds to start at `INERT_TEXT_ANCHOR` when inside `.text`,
+/// using checked pointer/integer arithmetic.
+#[inline(always)]
+pub fn adjust_text_bounds_with_anchor(
+    text_rva: u32,
+    text_size: u32,
+    base_addr: usize,
+    anchor_addr: usize,
+) -> Option<(u32, u32)> {
+    let text_end = text_rva.checked_add(text_size)?;
+    if let Some(delta) = anchor_addr.checked_sub(base_addr) {
+        if let Ok(anchor_rva) = u32::try_from(delta) {
+            if anchor_rva >= text_rva && anchor_rva < text_end {
+                return Some((anchor_rva, text_end - anchor_rva));
+            }
+        }
+    }
+    Some((text_rva, text_size))
+}
+
+/// Pure SplitMix64/ARX token evolution step on shard hash match.
+#[inline(always)]
+pub fn evolve_token_match(token: u64, current_hash: u32) -> u64 {
+    let mut mixed =
+        (token.rotate_left(13) ^ (current_hash as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let mut out = mixed ^ (mixed >> 31);
+    if out == 0 || out == 0xDEAD_DEAD_DEAD_DEAD {
+        out ^= 0x1337_C0DE_5A5A_A5A5;
+    }
+    out
+}
+
+/// Pure non-involutory trap-state token evolution step on shard hash mismatch.
+#[inline(always)]
+pub fn evolve_token_mismatch(token: u64) -> u64 {
+    let mut out = (token ^ 0xBAAD_F00D_CAFE_BABE)
+        .rotate_left(13)
+        .wrapping_mul(0x517C_C1B7_2722_0A95)
+        .wrapping_add(1);
+    if out == 0 || out == 0xDEAD_DEAD_DEAD_DEAD {
+        out ^= 0x1337_C0DE_5A5A_A5A5;
+    }
+    out
+}
+
 /// Initialize the Shard Table by scanning the .text section once at startup.
 /// This acts as the "Reference State".
+///
+/// # Safety
+///
+/// Caller must ensure the current process image module headers and `.text` section
+/// mapped at `GetModuleHandleW(null)` remain readable for the duration of the scan.
 ///
 /// **Returns**: True if successful, False if PE parsing fails.
 pub unsafe fn init_shard_table() -> bool {
     // Reference inert text anchor to guarantee inclusion and link order preservation
     std::hint::black_box(&INERT_TEXT_ANCHOR);
 
+    if SHARD_TABLE.get().is_some() {
+        return true;
+    }
+
     // 1. Get Module Base
     let base = GetModuleHandleW(ptr::null());
-    if base.is_null() { return false; }
-    
+    if base.is_null() {
+        return false;
+    }
+
     // 2. Parse DOS Header
     let dos = base as *const IMAGE_DOS_HEADER;
-    if (*dos).e_magic != 0x5A4D { return false; }
-    
+    if (*dos).e_magic != 0x5A4D {
+        return false;
+    }
+
+    let raw_lfanew = (*dos).e_lfanew;
+    if !(64..=0x10_0000).contains(&raw_lfanew) {
+        return false;
+    }
+
     // 3. Parse NT Headers
-    let nt_offset = (*dos).e_lfanew as isize;
-    let nt = base.offset(nt_offset) as *const IMAGE_NT_HEADERS64;
-    if (*nt).signature != 0x00004550 { return false; }
-    
-    // 4. Locate Section Headers
+    let nt_offset = raw_lfanew as usize;
+    let nt = base.add(nt_offset) as *const IMAGE_NT_HEADERS64;
+    if (*nt).signature != 0x0000_4550 || (*nt).optional_header.magic != 0x020B {
+        return false;
+    }
+
+    // 4. Locate Section Headers with checked bounds
     let num_sections = (*nt).file_header.number_of_sections;
     let opt_size = (*nt).file_header.size_of_optional_header;
-    
-    // Section headers start after Optional Header
-    let section_headers_offset = nt_offset + 4 + 20 + opt_size as isize;
-    let sections = base.offset(section_headers_offset) as *const IMAGE_SECTION_HEADER;
-    
+    let size_of_headers = (*nt).optional_header.size_of_headers;
+
+    let Some((_, section_headers_offset)) =
+        validate_pe_header_offsets(raw_lfanew, opt_size, num_sections, size_of_headers)
+    else {
+        return false;
+    };
+    let sections = base.add(section_headers_offset) as *const IMAGE_SECTION_HEADER;
+
     // 5. Find .text Section
-    let mut text_rva = 0;
-    let mut text_size = 0;
-    
+    let mut text_rva = 0u32;
+    let mut text_size = 0u32;
+
     for i in 0..num_sections {
-        let sec = &*sections.offset(i as isize);
-        if &sec.name[0..5] == b".text" {
+        let sec = &*sections.add(i as usize);
+        if &sec.name[0..5] == b".text"
+            && sec.virtual_address > 0
+            && sec.virtual_size > 0
+            && sec.virtual_address.checked_add(sec.virtual_size).is_some()
+        {
             text_rva = sec.virtual_address;
             text_size = sec.virtual_size;
             break;
         }
     }
-    
-    if text_rva == 0 || text_size == 0 { return false; }
-    
+
+    if text_rva == 0 || text_size == 0 {
+        return false;
+    }
+
     // Align text_rva with INERT_TEXT_ANCHOR to ensure RVA text_rva lands on inert NOP buffer
     let anchor_ptr = INERT_TEXT_ANCHOR.as_ptr();
-    let anchor_rva = (anchor_ptr as usize - base as usize) as u32;
-    if anchor_rva >= text_rva && anchor_rva < text_rva + text_size {
-        text_size = (text_rva + text_size).saturating_sub(anchor_rva);
-        text_rva = anchor_rva;
+    let Some((adj_rva, adj_size)) =
+        adjust_text_bounds_with_anchor(text_rva, text_size, base as usize, anchor_ptr as usize)
+    else {
+        return false;
+    };
+    text_rva = adj_rva;
+    text_size = adj_size;
+    if text_size == 0 {
+        return false;
     }
-    
+
     // 6. Calculate Hashes for each Shard
-    let text_ptr = base.offset(text_rva as isize);
+    let text_ptr = base.add(text_rva as usize);
     let mut hashes = Vec::new();
-    let num_shards = (text_size as usize + SHARD_SIZE - 1) / SHARD_SIZE;
-    
+    let num_shards = (text_size as usize).div_ceil(SHARD_SIZE);
+
     hashes.reserve(num_shards);
-    
+
     for i in 0..num_shards {
         let offset = i * SHARD_SIZE;
         let remaining = (text_size as usize).saturating_sub(offset);
         let chunk_size = std::cmp::min(remaining, SHARD_SIZE);
-        
+
         let chunk_slice = std::slice::from_raw_parts(text_ptr.add(offset), chunk_size);
         hashes.push(fnv1a_hash(chunk_slice));
     }
-    
-    SHARD_TABLE.set(ShardTable {
-        base_address: base as usize,
-        text_rva,
-        text_size,
-        hashes,
-    }).ok();
-    
+
+    SHARD_TABLE
+        .set(ShardTable {
+            base_address: base as usize,
+            text_rva,
+            text_size,
+            hashes,
+        })
+        .ok();
+
     true
 }
 
@@ -217,7 +342,7 @@ pub fn heartbeat_check(seed: u32) -> u64 {
             unsafe {
                 if !init_shard_table() {
                     // PE Parsing failed -> Anti-Analysis environment?
-                    POISON_SEED.fetch_add(0xBAD_FAA_11, Ordering::Relaxed);
+                    POISON_SEED.fetch_add(0xBADF_AA11, Ordering::Relaxed);
                     return 0xDEAD_DEAD_DEAD_DEAD; // Instant poison
                 }
             }
@@ -228,72 +353,76 @@ pub fn heartbeat_check(seed: u32) -> u64 {
             }
         }
     };
-    
+
     // 2. Select Shard Index
-    if table.hashes.is_empty() { return 0; }
+    if table.hashes.is_empty() {
+        return 0;
+    }
     let shard_idx = (seed as usize) % table.hashes.len();
-    
+
     // 3. Re-Hash the Shard at Runtime
     let current_hash = unsafe {
         let offset = shard_idx * SHARD_SIZE;
         let remaining = (table.text_size as usize).saturating_sub(offset);
         let chunk_size = std::cmp::min(remaining, SHARD_SIZE);
-        
+
         let ptr = (table.base_address as *const u8)
-            .offset(table.text_rva as isize)
+            .add(table.text_rva as usize)
             .add(offset);
-            
+
         let slice = std::slice::from_raw_parts(ptr, chunk_size);
         fnv1a_hash(slice)
     };
-    
+
     // 4. Compare with Golden Reference
     let reference_hash = table.hashes[shard_idx];
-    
-    let mut token = INTEGRITY_TOKEN.load(Ordering::Relaxed);
-    
-    if current_hash == reference_hash {
-        // MATCH: Evolve the token via non-linear ARX / SplitMix diffusion
-        // Prevents linear differential cancellation: for any delta_1 != 0,
-        // delta_2 = delta_1 <<< 1 cannot cancel the perturbation.
-        let mut mixed = (token.rotate_left(13) ^ (current_hash as u64)).wrapping_mul(0x9E3779B97F4A7C15);
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D049BB133111EB);
-        token = mixed ^ (mixed >> 31);
-        if token == 0 || token == 0xDEAD_DEAD_DEAD_DEAD {
-            token ^= 0x1337_C0DE_5A5A_A5A5;
+    let is_match = current_hash == reference_hash;
+
+    if !is_match {
+        // MISMATCH: Code Modification Detected!
+        // Silent Defense: Poison the global seed ONCE before CAS loop
+        POISON_SEED.fetch_add(0xBAD_C0DE_DEAD_1337, Ordering::Relaxed);
+    }
+
+    let mut current = INTEGRITY_TOKEN.load(Ordering::Acquire);
+    let token = loop {
+        let next = if is_match {
+            evolve_token_match(current, current_hash)
+        } else {
+            evolve_token_mismatch(current)
+        };
+        match INTEGRITY_TOKEN.compare_exchange_weak(
+            current,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break next,
+            Err(actual) => current = actual,
         }
-        INTEGRITY_TOKEN.store(token, Ordering::Relaxed);
-        
-        // Update Watchdog Timestamp
-        // We use a raw approximate timestamp from KUSER_SHARED_DATA logic or similar
-        // to avoid expensive system calls if possible, or just std::time
-        // For zero-dep compliance in this module (it used std before), we can call global_state helper
-        // But pe_integrity doesn't depend on global_state for time yet.
+    };
+
+    if is_match {
         unsafe {
             // Harmonized Watchdog Timestamp: read 64-bit time (uptime in 100ns units)
             // matching anti_dump::check_system_liveness_via_kuser (FLAW-05 / Feature F8)
             let current_uptime = crate::protector::anti_dump::read_kuser_time_lock_free(0x7FFE0014);
-            crate::protector::global_state::LAST_VM_HEARTBEAT.store(current_uptime, Ordering::Relaxed);
+            crate::protector::global_state::LAST_VM_HEARTBEAT
+                .store(current_uptime, Ordering::Relaxed);
         }
-    } else {
-        // MISMATCH: Code Modification Detected!
-        // Silent Defense: Poison the global seed to cause future crashes
-        POISON_SEED.fetch_add(0xBAD_C0DE_DEAD_1337, Ordering::Relaxed);
-        
-        // Non-involutory trap-state evolution: guarantees f(f(T)) != T,
-        // preventing consecutive tamper events from restoring clean token state.
-        token = (token ^ 0xBAAD_F00D_CAFE_BABE)
-            .rotate_left(13)
-            .wrapping_mul(0x517CC1B727220A95)
-            .wrapping_add(1);
-        if token == 0 || token == 0xDEAD_DEAD_DEAD_DEAD {
-            token ^= 0x1337_C0DE_5A5A_A5A5;
-        }
-        INTEGRITY_TOKEN.store(token, Ordering::Relaxed);
     }
-    
+
     token
+}
+
+/// Get the cached reference hash for the shard selected by `seed` (diagnostic / verification helper).
+pub fn get_shard_reference_hash(seed: u32) -> Option<u32> {
+    let table = SHARD_TABLE.get()?;
+    if table.hashes.is_empty() {
+        return None;
+    }
+    let shard_idx = (seed as usize) % table.hashes.len();
+    Some(table.hashes[shard_idx])
 }
 
 /// Get the cached .text section bounds for other modules (e.g., VEH)
@@ -307,8 +436,9 @@ pub fn get_text_section_bounds() -> Option<(u32, u32)> {
 pub fn get_text_section_hash() -> u32 {
     // Force init if not already
     heartbeat_check(0);
-    
-    SHARD_TABLE.get()
+
+    SHARD_TABLE
+        .get()
         .map(|t| {
             // XOR all reference hashes for a stable entropy value
             t.hashes.iter().fold(0u32, |acc, &h| acc ^ h)
@@ -323,18 +453,17 @@ pub fn get_text_section_hash() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ptr::write_volatile;
 
     #[test]
     fn test_heartbeat_consistency() {
         // 1. Initial run
         let token_1 = heartbeat_check(12345);
-        
+
         // 2. Second run with same seed should produce deterministic evolution if logic holds
         // But note: heartbeat_check UPDATES the atomic global.
         // So we just check that it doesn't crash and returns non-zero.
         assert_ne!(token_1, 0);
-        
+
         let token_2 = heartbeat_check(67890);
         assert_ne!(token_2, 0);
         assert_ne!(token_1, token_2);
@@ -344,35 +473,33 @@ mod tests {
     fn test_integrity_violation() {
         // Force initialization
         heartbeat_check(0);
-        
+
         let table = SHARD_TABLE.get().expect("Table should be init");
-        
-        // SAFETY: We are modifying .text section for a test. 
+
+        // SAFETY: We are modifying .text section for a test.
         // In a real running process this might AV if page is RX.
         // However, standard cargo test binaries often have RWX or we might be lucky.
         // If this crashes the test runner, it technically PASSES the security requirement :)
         // But for unit testing stability, we'll try to use VirtualProtect if we could...
-        // Since we can't use winapi here easily in tests without dev-deps, 
+        // Since we can't use winapi here easily in tests without dev-deps,
         // we will simulate a mismatch by "pretending" the hash is different.
-        
+
         // White-box testing logic:
         let seed = 42;
         let shard_idx = (seed as usize) % table.hashes.len();
-        
+
         // Calculate real hash manually
         let offset = shard_idx * SHARD_SIZE;
         let remaining = (table.text_size as usize).saturating_sub(offset);
         let chunk_size = std::cmp::min(remaining, SHARD_SIZE);
-        let ptr = unsafe {
-            (table.base_address as *const u8).offset(table.text_rva as isize)
-        };
-        
+        let ptr = unsafe { (table.base_address as *const u8).offset(table.text_rva as isize) };
+
         // We can't easily modify the code in a unit test without OS APIs to change protection.
         // So we will verify that a "Correct" run updates the token.
-        
+
         let old_token = INTEGRITY_TOKEN.load(Ordering::SeqCst);
         let new_token = heartbeat_check(seed);
-        
+
         assert_ne!(old_token, new_token, "Token should evolve on success");
     }
 }

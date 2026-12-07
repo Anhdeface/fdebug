@@ -41,8 +41,8 @@ use verification_suite::protector::{
 };
 
 use windows::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
-    PAGE_NOACCESS, PAGE_READWRITE, PAGE_GUARD,
+    VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD,
+    PAGE_NOACCESS, PAGE_READWRITE,
 };
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -147,7 +147,8 @@ fn test_m4_2_concurrent_decoy_table_races() {
     }
 
     for h in handles {
-        h.join().expect("Thread panicked during decoy table concurrency stress");
+        h.join()
+            .expect("Thread panicked during decoy table concurrency stress");
     }
 
     clear_decoy_regions();
@@ -188,7 +189,8 @@ fn test_m4_2_concurrent_suspicion_state_contention() {
     }
 
     for h in handles {
-        h.join().expect("Suspicion thread panicked during contention");
+        h.join()
+            .expect("Suspicion thread panicked during contention");
     }
 
     let final_score = reconstruct_threat_score();
@@ -229,11 +231,7 @@ fn test_m4_2_concurrent_veh_reentrancy_multithread() {
                     Ok(g) => g,
                     Err(d) => panic!("Thread failed first entry, observed depth {}", d),
                 };
-                assert_eq!(
-                    get_veh_reentrancy_depth(),
-                    1,
-                    "In-guard: depth must be 1"
-                );
+                assert_eq!(get_veh_reentrancy_depth(), 1, "In-guard: depth must be 1");
                 assert!(is_veh_reentrant(), "In-guard: must be re-entrant");
 
                 // Nested attempt must fail
@@ -271,11 +269,11 @@ fn test_m4_2_decoy_table_strict_capacity_saturation() {
 
     // Zero base or zero size must be rejected immediately
     assert!(!register_decoy_region(0, 0x1000), "Base 0 must be rejected");
+    assert!(!register_decoy_region(0x1000, 0), "Size 0 must be rejected");
     assert!(
-        !register_decoy_region(0x1000, 0),
-        "Size 0 must be rejected"
+        !register_decoy_region(0, 0),
+        "Base 0, Size 0 must be rejected"
     );
-    assert!(!register_decoy_region(0, 0), "Base 0, Size 0 must be rejected");
 
     // Register up to capacity (MAX_DECOY_REGIONS = 8)
     for i in 0..MAX_DECOY_REGIONS {
@@ -307,11 +305,8 @@ fn test_m4_2_decoy_table_strict_capacity_saturation() {
     );
 
     // Verify updated size via hit containment
-    let (_rec, _ctx, mut ep_hit) = make_guard_page_exception(
-        STATUS_GUARD_PAGE_VIOLATION,
-        2,
-        existing_base + 0x4FFF,
-    );
+    let (_rec, _ctx, mut ep_hit) =
+        make_guard_page_exception(STATUS_GUARD_PAGE_VIOLATION, 2, existing_base + 0x4FFF);
     assert!(
         unsafe { handle_guard_page_violation(&mut ep_hit) },
         "Updated size 0x5000 must encompass offset 0x4FFF"
@@ -335,11 +330,8 @@ fn test_m4_2_decoy_table_saturating_interval_extreme_high_memory() {
     register_decoy_region(high_base, size);
 
     // Point containment inside [high_base, usize::MAX)
-    let (_rec1, _ctx1, mut ep1) = make_guard_page_exception(
-        STATUS_GUARD_PAGE_VIOLATION,
-        2,
-        high_base + 0x500,
-    );
+    let (_rec1, _ctx1, mut ep1) =
+        make_guard_page_exception(STATUS_GUARD_PAGE_VIOLATION, 2, high_base + 0x500);
     assert!(
         unsafe { handle_guard_page_violation(&mut ep1) },
         "Fault address within high-memory saturated interval must hit"
@@ -354,19 +346,15 @@ fn test_m4_2_decoy_table_saturating_interval_extreme_high_memory() {
     );
 
     // Outside: point before high_base
-    let (_rec3, _ctx3, mut ep3) = make_guard_page_exception(
-        STATUS_GUARD_PAGE_VIOLATION,
-        2,
-        high_base - 1,
-    );
+    let (_rec3, _ctx3, mut ep3) =
+        make_guard_page_exception(STATUS_GUARD_PAGE_VIOLATION, 2, high_base - 1);
     assert!(
         !unsafe { handle_guard_page_violation(&mut ep3) },
         "Fault address strictly below high_base must miss"
     );
 
     // Outside: low memory addresses must never match high-memory interval
-    let (_rec4, _ctx4, mut ep4) =
-        make_guard_page_exception(STATUS_GUARD_PAGE_VIOLATION, 2, 0x100);
+    let (_rec4, _ctx4, mut ep4) = make_guard_page_exception(STATUS_GUARD_PAGE_VIOLATION, 2, 0x100);
     assert!(
         !unsafe { handle_guard_page_violation(&mut ep4) },
         "Low memory address must not match wrapped high-memory interval"
@@ -391,8 +379,7 @@ fn test_m4_2_decoy_table_exact_boundary_confinement() {
     assert!(!unsafe { handle_guard_page_violation(&mut ep_before) });
 
     // 2. Exact base: HIT
-    let (_rec, _ctx, mut ep_base) =
-        make_guard_page_exception(STATUS_GUARD_PAGE_VIOLATION, 2, base);
+    let (_rec, _ctx, mut ep_base) = make_guard_page_exception(STATUS_GUARD_PAGE_VIOLATION, 2, base);
     assert!(unsafe { handle_guard_page_violation(&mut ep_base) });
 
     // 3. Middle: HIT
@@ -423,21 +410,11 @@ fn test_m4_2_decoy_table_quarantine_transition() {
     clear_decoy_regions();
 
     unsafe {
-        let ptr = VirtualAlloc(
-            None,
-            0x1000,
-            MEM_COMMIT | MEM_RESERVE,
-            PAGE_READWRITE,
-        );
+        let ptr = VirtualAlloc(None, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         assert!(!ptr.is_null(), "VirtualAlloc failed");
 
         let mut old_protect = windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS(0);
-        let prot_ok = VirtualProtect(
-            ptr,
-            0x1000,
-            PAGE_READWRITE | PAGE_GUARD,
-            &mut old_protect,
-        );
+        let prot_ok = VirtualProtect(ptr, 0x1000, PAGE_READWRITE | PAGE_GUARD, &mut old_protect);
         assert!(prot_ok.is_ok(), "VirtualProtect to PAGE_GUARD failed");
 
         let base = ptr as usize;
@@ -451,12 +428,7 @@ fn test_m4_2_decoy_table_quarantine_transition() {
 
         // Verify that the memory protection was transitioned to PAGE_NOACCESS
         let mut test_protect = windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS(0);
-        let q_ok = VirtualProtect(
-            ptr,
-            0x1000,
-            PAGE_NOACCESS,
-            &mut test_protect,
-        );
+        let q_ok = VirtualProtect(ptr, 0x1000, PAGE_NOACCESS, &mut test_protect);
         assert!(q_ok.is_ok(), "Query VirtualProtect failed");
         assert_eq!(
             test_protect, PAGE_NOACCESS,
@@ -574,7 +546,8 @@ fn test_m4_2_watchdog_live_kuser_read() {
     assert!(
         t2 >= t1,
         "KUSER_SHARED_DATA InterruptTime must increase monotonically (t1={}, t2={})",
-        t1, t2
+        t1,
+        t2
     );
 
     let delta = t2.wrapping_sub(t1);
@@ -652,11 +625,13 @@ fn test_m4_2_indirect_syscall_parameter_scrubbing_and_shadow_space() {
     stack_frame[rsp_caller + 5] = 0;
 
     assert_eq!(
-        stack_frame[rsp_caller + 4], 0,
+        stack_frame[rsp_caller + 4],
+        0,
         "Shadow slot [rsp+0x20] must be scrubbed to 0"
     );
     assert_eq!(
-        stack_frame[rsp_caller + 5], 0,
+        stack_frame[rsp_caller + 5],
+        0,
         "Shadow slot [rsp+0x28] must be scrubbed to 0"
     );
 }
@@ -669,8 +644,18 @@ fn test_m4_2_indirect_syscall_parameter_scrubbing_and_shadow_space() {
 #[test]
 fn test_m4_2_ssn_canonical_extraction() {
     let test_cases: &[(u32, &[u8])] = &[
-        (0x50, &[0x4C, 0x8B, 0xD1, 0xB8, 0x50, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]),
-        (0x2C, &[0x4C, 0x8B, 0xD1, 0xB8, 0x2C, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]),
+        (
+            0x50,
+            &[
+                0x4C, 0x8B, 0xD1, 0xB8, 0x50, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3,
+            ],
+        ),
+        (
+            0x2C,
+            &[
+                0x4C, 0x8B, 0xD1, 0xB8, 0x2C, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3,
+            ],
+        ),
         (1, &[0x4C, 0x8B, 0xD1, 0xB8, 0x01, 0x00, 0x00, 0x00]),
         (0x0FFF, &[0x4C, 0x8B, 0xD1, 0xB8, 0xFF, 0x0F, 0x00, 0x00]),
     ];
@@ -691,20 +676,38 @@ fn test_m4_2_ssn_canonical_extraction() {
 fn test_m4_2_ssn_hook_rejection_matrix() {
     let hook_patterns: &[(&str, &[u8])] = &[
         // 5-byte relative JMP (0xE9)
-        ("5-byte JMP relative", &[0xE9, 0x50, 0x12, 0x00, 0x00, 0x90, 0x90, 0x90]),
+        (
+            "5-byte JMP relative",
+            &[0xE9, 0x50, 0x12, 0x00, 0x00, 0x90, 0x90, 0x90],
+        ),
         // 12-byte 64-bit indirect JMP (movabs rax, addr; jmp rax)
-        ("12-byte JMP [48 B8 ... FF E0]", &[
-            0x48, 0xB8, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xE0,
-        ]),
+        (
+            "12-byte JMP [48 B8 ... FF E0]",
+            &[
+                0x48, 0xB8, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xE0,
+            ],
+        ),
         // 14-byte 64-bit indirect JMP (jmp [rip+0])
-        ("14-byte JMP [FF 25 00 00 00 00 ...]", &[
-            0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xFA, 0x7F, 0x00, 0x00,
-        ]),
+        (
+            "14-byte JMP [FF 25 00 00 00 00 ...]",
+            &[
+                0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0xFA, 0x7F, 0x00, 0x00,
+            ],
+        ),
         // Short relative JMP
-        ("Short JMP [EB 20]", &[0xEB, 0x20, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
+        (
+            "Short JMP [EB 20]",
+            &[0xEB, 0x20, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90],
+        ),
         // Software breakpoints and trap opcodes
-        ("INT3 trap", &[0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]),
-        ("UD2 illegal instruction", &[0x0F, 0x0B, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
+        (
+            "INT3 trap",
+            &[0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC],
+        ),
+        (
+            "UD2 illegal instruction",
+            &[0x0F, 0x0B, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90],
+        ),
     ];
 
     for (name, hook_stub) in hook_patterns {
@@ -753,22 +756,20 @@ fn test_m4_2_ssn_out_of_range_rejection() {
 /// Adversarial Challenge 5.5: Bolero Property-Based SSN Fuzzing
 #[test]
 fn prop_m4_2_ssn_arbitrary_fuzzing_bolero() {
-    check!()
-        .with_arbitrary::<Vec<u8>>()
-        .for_each(|stream| {
-            let result = parse_ssn_from_stub(stream);
-            if let Some(ssn) = result {
-                assert!(
-                    ssn > 0 && ssn < 0x1000,
-                    "Extracted SSN 0x{:X} must strictly be in (0, 0x1000)",
-                    ssn
-                );
-                assert!(
-                    stream.len() >= 8,
-                    "Extracted SSN must only occur on buffers with length >= 8"
-                );
-            }
-        });
+    check!().with_arbitrary::<Vec<u8>>().for_each(|stream| {
+        let result = parse_ssn_from_stub(stream);
+        if let Some(ssn) = result {
+            assert!(
+                ssn > 0 && ssn < 0x1000,
+                "Extracted SSN 0x{:X} must strictly be in (0, 0x1000)",
+                ssn
+            );
+            assert!(
+                stream.len() >= 8,
+                "Extracted SSN must only occur on buffers with length >= 8"
+            );
+        }
+    });
 }
 
 // ============================================================================
@@ -802,7 +803,10 @@ fn test_m4_2_veh_reentrancy_guard_nesting_and_raii() {
 
     // Can enter again cleanly
     let g_retry = VehReentrancyGuard::enter();
-    assert!(g_retry.is_ok(), "Subsequent enter() must succeed after drop");
+    assert!(
+        g_retry.is_ok(),
+        "Subsequent enter() must succeed after drop"
+    );
     drop(g_retry);
     assert_eq!(get_veh_reentrancy_depth(), 0);
 }
@@ -875,7 +879,10 @@ fn test_m4_2_evaluate_veh_phase1_guard_page_preservation() {
         text_size,
         STATUS_BREAKPOINT,
     );
-    assert_eq!(res_inside, -1, "Internal exception must be intercepted (-1)");
+    assert_eq!(
+        res_inside, -1,
+        "Internal exception must be intercepted (-1)"
+    );
 }
 
 /// Adversarial Challenge 6.4: Pathological Inputs to Phase 1 Filter
@@ -942,9 +949,8 @@ fn test_m4_2_stack_unwind_pathological_contexts() {
     let mut mapped_stack = [0u64; 16];
     ctx.Rip = 0x14000_1000;
     ctx.Rsp = mapped_stack.as_mut_ptr() as u64;
-    let res = unsafe {
-        validate_stack_frames_with_bounds(&ctx, 0x140000000, stack_base, stack_limit)
-    };
+    let res =
+        unsafe { validate_stack_frames_with_bounds(&ctx, 0x140000000, stack_base, stack_limit) };
     // Since mapped_stack[0] == 0 (null return address), unwinding correctly rejects and returns false!
     assert!(!res, "Leaf frame with ret_addr == 0 must return false");
 }
@@ -1014,8 +1020,7 @@ fn test_m4_2_poison_thread_context_abi_synthesis() {
     // Check return address points to safe_exit_stub
     let written_ret = unsafe { *(ctx.Rsp as *const u64) };
     assert_eq!(
-        written_ret,
-        safe_exit_stub as *const () as usize as u64,
+        written_ret, safe_exit_stub as *const () as usize as u64,
         "Synthesized return address must point to safe_exit_stub"
     );
 

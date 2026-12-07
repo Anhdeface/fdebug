@@ -42,22 +42,25 @@ fn generate_random_seed_u32() -> u32 {
 
     // Add some environmental entropy
     if let Ok(pwd) = env::current_dir() {
-        let h = pwd.to_string_lossy().bytes().fold(0u32, |acc, b| {
-            acc.rotate_left(7).wrapping_add(b as u32)
-        });
+        let h = pwd
+            .to_string_lossy()
+            .bytes()
+            .fold(0u32, |acc, b| acc.rotate_left(7).wrapping_add(b as u32));
         seed ^= h;
     }
 
     // Add cargo profile and manifest data to the mix
     if let Ok(profile) = env::var("PROFILE") {
-        seed ^= profile.bytes().fold(0u32, |acc, b| acc.wrapping_add(b as u32));
+        seed ^= profile
+            .bytes()
+            .fold(0u32, |acc, b| acc.wrapping_add(b as u32));
     }
 
     // Mix in manifest directory to ensure different clones have different seeds
     if let Ok(manifest) = env::var("CARGO_MANIFEST_DIR") {
-        let h = manifest.bytes().fold(0u32, |acc, b| {
-            acc.rotate_right(5) ^ (b as u32)
-        });
+        let h = manifest
+            .bytes()
+            .fold(0u32, |acc, b| acc.rotate_right(5) ^ (b as u32));
         seed ^= h;
     }
 

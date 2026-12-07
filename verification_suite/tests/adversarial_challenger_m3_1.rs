@@ -165,10 +165,23 @@ struct EXCEPTION_POINTERS {
 extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> *mut u8;
     fn GetProcAddress(hModule: *mut u8, lpProcName: *const u8) -> *mut u8;
-    fn VirtualAlloc(lpAddress: *mut std::ffi::c_void, dwSize: usize, flAllocationType: u32, flProtect: u32) -> *mut std::ffi::c_void;
+    fn VirtualAlloc(
+        lpAddress: *mut std::ffi::c_void,
+        dwSize: usize,
+        flAllocationType: u32,
+        flProtect: u32,
+    ) -> *mut std::ffi::c_void;
     fn VirtualFree(lpAddress: *mut std::ffi::c_void, dwSize: usize, dwFreeType: u32) -> i32;
-    fn VirtualProtect(lpAddress: *mut std::ffi::c_void, dwSize: usize, flNewProtect: u32, lpflOldProtect: *mut u32) -> i32;
-    fn AddVectoredExceptionHandler(First: u32, Handler: Option<unsafe extern "system" fn(*mut EXCEPTION_POINTERS) -> i32>) -> *mut std::ffi::c_void;
+    fn VirtualProtect(
+        lpAddress: *mut std::ffi::c_void,
+        dwSize: usize,
+        flNewProtect: u32,
+        lpflOldProtect: *mut u32,
+    ) -> i32;
+    fn AddVectoredExceptionHandler(
+        First: u32,
+        Handler: Option<unsafe extern "system" fn(*mut EXCEPTION_POINTERS) -> i32>,
+    ) -> *mut std::ffi::c_void;
     fn RemoveVectoredExceptionHandler(Handle: *mut std::ffi::c_void) -> u32;
     fn GetCurrentProcess() -> isize;
 }
@@ -327,11 +340,13 @@ fn test_adversarial_f9_rsp0_varied_alignment_states() {
         // When caller enters adhering to ABI (offset == 0):
         if offset == 0 {
             assert_eq!(
-                rsp_pre_call_hardened % 16, 0,
+                rsp_pre_call_hardened % 16,
+                0,
                 "Pre-call RSP must be strictly 16-byte aligned (0 mod 16)"
             );
             assert_eq!(
-                rsp_entry_hardened % 16, 8,
+                rsp_entry_hardened % 16,
+                8,
                 "Callee entry RSP must be strictly 8 mod 16 (after 8-byte return address pushed)"
             );
 
@@ -354,17 +369,20 @@ fn test_adversarial_f9_rsp0_varied_alignment_states() {
         if offset == 0 {
             // Baseline strictly breaks 16-byte alignment:
             assert_eq!(
-                rsp_pre_call_baseline % 16, 8,
+                rsp_pre_call_baseline % 16,
+                8,
                 "Baseline 0x38 produces misaligned pre-call RSP (8 mod 16)"
             );
             assert_eq!(
-                rsp_entry_baseline % 16, 0,
+                rsp_entry_baseline % 16,
+                0,
                 "Baseline 0x38 produces illegal callee entry RSP (0 mod 16 instead of 8 mod 16)"
             );
             // Callee body with standard 40-byte prologue (0x28):
             let rsp_callee_body_baseline = rsp_entry_baseline.wrapping_sub(0x28);
             assert_eq!(
-                rsp_callee_body_baseline % 16, 8,
+                rsp_callee_body_baseline % 16,
+                8,
                 "Baseline 0x38 forces callee body into misaligned 8 mod 16 state"
             );
         }
@@ -436,7 +454,10 @@ fn test_adversarial_f9_vector_execution_clean_under_hardened_frame() {
         )
     };
 
-    assert_eq!(status, 0, "Hardened frame call to vector gadget returned non-zero status");
+    assert_eq!(
+        status, 0,
+        "Hardened frame call to vector gadget returned non-zero status"
+    );
     assert_eq!(
         old_protect, 0x12345678,
         "Simulated vector callee failed to dereference and write parameter 5!"
@@ -456,7 +477,10 @@ fn test_adversarial_f9_baseline_0x38_hardware_fault_contrast_proof() {
 
     // Install Vectored Exception Handler to intercept the hardware alignment fault
     let handler = unsafe { AddVectoredExceptionHandler(1, Some(alignment_fault_catcher)) };
-    assert!(!handler.is_null(), "Failed to install Vectored Exception Handler");
+    assert!(
+        !handler.is_null(),
+        "Failed to install Vectored Exception Handler"
+    );
 
     let mut dummy_val = 0u32;
     let mut base_ptr = 0x2000usize as *mut std::ffi::c_void;
@@ -566,7 +590,11 @@ fn test_adversarial_f9_param5_placement_varied_pointers() {
             0x50,
         );
     }
-    assert_eq!(GLOBAL_VAR.load(Ordering::SeqCst), 0x12345678, "Param 5 global pointer failed");
+    assert_eq!(
+        GLOBAL_VAR.load(Ordering::SeqCst),
+        0x12345678,
+        "Param 5 global pointer failed"
+    );
 
     // Case 4: Null pointer (should not crash gadget)
     let status = unsafe {
@@ -779,7 +807,17 @@ fn test_adversarial_f9_non_volatile_register_preservation() {
 
 /// Resolve NTDLL NtProtectVirtualMemory syscall SSN and gadget
 unsafe fn resolve_real_ntdll_syscall_gadget() -> Option<(u32, *const ())> {
-    let ntdll = GetModuleHandleW([b'n' as u16, b't' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0].as_ptr());
+    let ntdll = GetModuleHandleW(
+        [
+            b'n' as u16,
+            b't' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ]
+        .as_ptr(),
+    );
     if ntdll.is_null() {
         return None;
     }
@@ -852,8 +890,16 @@ fn test_adversarial_f9_real_kernel_indirect_syscall_execution() {
         )
     };
 
-    assert_eq!(status, STATUS_SUCCESS, "Real kernel indirect syscall failed with NTSTATUS {:#X}", status);
-    assert_eq!(old_protect, PAGE_READWRITE, "Expected old protection PAGE_READWRITE (0x4), got {:#X}", old_protect);
+    assert_eq!(
+        status, STATUS_SUCCESS,
+        "Real kernel indirect syscall failed with NTSTATUS {:#X}",
+        status
+    );
+    assert_eq!(
+        old_protect, PAGE_READWRITE,
+        "Expected old protection PAGE_READWRITE (0x4), got {:#X}",
+        old_protect
+    );
 
     // 3. Invoke real NtProtectVirtualMemory to revert: PAGE_READONLY -> PAGE_READWRITE
     let mut revert_base = page;
@@ -872,12 +918,23 @@ fn test_adversarial_f9_real_kernel_indirect_syscall_execution() {
         )
     };
 
-    assert_eq!(status_revert, STATUS_SUCCESS, "Revert kernel indirect syscall failed with NTSTATUS {:#X}", status_revert);
-    assert_eq!(revert_old_protect, PAGE_READONLY, "Expected old protection PAGE_READONLY (0x2), got {:#X}", revert_old_protect);
+    assert_eq!(
+        status_revert, STATUS_SUCCESS,
+        "Revert kernel indirect syscall failed with NTSTATUS {:#X}",
+        status_revert
+    );
+    assert_eq!(
+        revert_old_protect, PAGE_READONLY,
+        "Expected old protection PAGE_READONLY (0x2), got {:#X}",
+        revert_old_protect
+    );
 
     // Verify memory integrity preserved
     let read_back = unsafe { *(page as *const u64) };
-    assert_eq!(read_back, 0xCAFE_BABE_DEAD_BEEF, "Page data corrupted after indirect syscall!");
+    assert_eq!(
+        read_back, 0xCAFE_BABE_DEAD_BEEF,
+        "Page data corrupted after indirect syscall!"
+    );
 
     // Clean up
     unsafe {
@@ -921,8 +978,16 @@ fn test_adversarial_f9_concurrent_multi_threaded_stress() {
                         )
                     };
 
-                    assert_eq!(status, 0, "Thread {} iter {} returned status {}", thread_id, i, status);
-                    assert_eq!(dummy_val, 0x12345678, "Thread {} iter {} failed parameter 5 check", thread_id, i);
+                    assert_eq!(
+                        status, 0,
+                        "Thread {} iter {} returned status {}",
+                        thread_id, i, status
+                    );
+                    assert_eq!(
+                        dummy_val, 0x12345678,
+                        "Thread {} iter {} failed parameter 5 check",
+                        thread_id, i
+                    );
                 }
             })
         })
@@ -1003,7 +1068,8 @@ fn prop_adversarial_f9_bolero_callee_frame_invariance() {
 
             let callee_body = entry.wrapping_sub(callee_alloc);
             assert_eq!(
-                callee_body % 16, 0,
+                callee_body % 16,
+                0,
                 "Callee body RSP must be strictly 16-byte aligned for any 16k + 8 frame!"
             );
         });
@@ -1021,8 +1087,14 @@ fn prop_adversarial_f9_bolero_shadow_scrubbing_invariance() {
 
             // Write arbitrary pointer to slots 0x20 and 0x28
             unsafe {
-                std::ptr::write_unaligned(stack.as_mut_ptr().add(0x20) as *mut u64, input.pointer_val);
-                std::ptr::write_unaligned(stack.as_mut_ptr().add(0x28) as *mut u64, input.pointer_val);
+                std::ptr::write_unaligned(
+                    stack.as_mut_ptr().add(0x20) as *mut u64,
+                    input.pointer_val,
+                );
+                std::ptr::write_unaligned(
+                    stack.as_mut_ptr().add(0x28) as *mut u64,
+                    input.pointer_val,
+                );
             }
 
             // Apply scrubbing
@@ -1031,8 +1103,10 @@ fn prop_adversarial_f9_bolero_shadow_scrubbing_invariance() {
                 std::ptr::write_unaligned(stack.as_mut_ptr().add(0x28) as *mut u64, 0u64);
             }
 
-            let slot20 = unsafe { std::ptr::read_unaligned(stack.as_ptr().add(0x20) as *const u64) };
-            let slot28 = unsafe { std::ptr::read_unaligned(stack.as_ptr().add(0x28) as *const u64) };
+            let slot20 =
+                unsafe { std::ptr::read_unaligned(stack.as_ptr().add(0x20) as *const u64) };
+            let slot28 =
+                unsafe { std::ptr::read_unaligned(stack.as_ptr().add(0x28) as *const u64) };
 
             assert_eq!(slot20, 0, "Slot 0x20 not scrubbed");
             assert_eq!(slot28, 0, "Slot 0x28 not scrubbed");

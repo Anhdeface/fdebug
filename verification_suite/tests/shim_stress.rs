@@ -84,7 +84,8 @@ fn test_stress_fnv1a_reference_oracle() {
 
 #[test]
 fn test_stress_pe_integrity_heartbeat_10k_iterations() {
-    let initial_poison = verification_suite::protector::global_state::POISON_SEED.load(Ordering::Relaxed);
+    let initial_poison =
+        verification_suite::protector::global_state::POISON_SEED.load(Ordering::Relaxed);
 
     for i in 0..10_000u32 {
         let seed = i.wrapping_mul(0x9E3779B9);
@@ -99,7 +100,8 @@ fn test_stress_pe_integrity_heartbeat_10k_iterations() {
         );
     }
 
-    let final_poison = verification_suite::protector::global_state::POISON_SEED.load(Ordering::Relaxed);
+    let final_poison =
+        verification_suite::protector::global_state::POISON_SEED.load(Ordering::Relaxed);
     assert_eq!(
         initial_poison, final_poison,
         "Normal heartbeat execution should not trigger POISON_SEED"
@@ -166,12 +168,17 @@ fn test_stress_pe_integrity_boundary_seeds() {
 #[test]
 fn test_stress_pe_integrity_heartbeat_timestamp_updating() {
     let _ = heartbeat_check(42);
-    let hb1 = verification_suite::protector::global_state::LAST_VM_HEARTBEAT.load(Ordering::Relaxed);
-    assert_ne!(hb1, 0, "LAST_VM_HEARTBEAT must be updated after heartbeat check");
+    let hb1 =
+        verification_suite::protector::global_state::LAST_VM_HEARTBEAT.load(Ordering::Relaxed);
+    assert_ne!(
+        hb1, 0,
+        "LAST_VM_HEARTBEAT must be updated after heartbeat check"
+    );
 
     // Sleep a tiny slice to ensure tick advancement
     thread::sleep(std::time::Duration::from_millis(15));
     let _ = heartbeat_check(43);
-    let hb2 = verification_suite::protector::global_state::LAST_VM_HEARTBEAT.load(Ordering::Relaxed);
+    let hb2 =
+        verification_suite::protector::global_state::LAST_VM_HEARTBEAT.load(Ordering::Relaxed);
     assert_ne!(hb2, 0);
 }

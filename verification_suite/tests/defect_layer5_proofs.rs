@@ -63,12 +63,10 @@ use std::sync::{Arc, Barrier, Mutex};
 use verification_suite::bolero_harnesses::test_global_state::{
     is_active_shard_ref, mix_seed_to_u64_ref,
 };
-use verification_suite::protector::{
-    global_state, seed_orchestrator, DetectionSeverity,
-};
+use verification_suite::protector::{global_state, seed_orchestrator, DetectionSeverity};
 
-use verus_builtin_macros::verus;
 use verus_builtin::*;
+use verus_builtin_macros::verus;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 

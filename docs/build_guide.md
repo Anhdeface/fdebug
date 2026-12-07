@@ -1,6 +1,6 @@
 # Build Guide
 
-This guide details the build process, compilation prerequisites, build-time entropy engine, profile behaviors, and troubleshooting steps for `fuckDebug` (version 0.2.4).
+This guide details the build process, compilation prerequisites, build-time entropy engine, profile behaviors, and troubleshooting steps for `fuckDebug` (version 0.3.0).
 
 Related documentation:
 - [Architecture Specification](architecture.md)
@@ -44,7 +44,7 @@ The crate defines its package metadata in `Cargo.toml`:
 ```toml
 [package]
 name = "fuckDebug"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2021"
 build = "build.rs"
 
@@ -222,10 +222,15 @@ const BUILD_TIME_SEED: u32 = include!(concat!(env!("OUT_DIR"), "/dynamic_seed.rs
 This constant serves as variable `b` in the Asymmetric 3-Pipeline ARX Shard Recomposition:
 
 ```
-s1 = b.wrapping_add(0x61C88647)
-s2 = (h ^ 0x85EBCA6B).wrapping_mul(0x9E3779B9)
-s3 = (p.rotate_left(13)).wrapping_add(0xC2B2AE35)
-recomposed = (s1 ^ s2).wrapping_add(s3)
+s1_a = (b.rotate_left(1)).wrapping_add(0x61C88647)
+s1   = (s1_a ^ ((s1_a >> 15) << 1)).wrapping_mul(0xC2B2AE35)
+s2_a = (h ^ 0x85EBCA6B).wrapping_mul(0x9E3779B9)
+s2   = (s2_a ^ ((s2_a >> 16) << 1)).wrapping_mul(0xC2B2AE35)
+p0   = p ^ (p >> 1)
+s3_a = (p0.rotate_left(14)).wrapping_add(0xC2B2AE35)
+s3   = (s3_a ^ ((s3_a >> 15) << 1)).wrapping_mul(0x61C88647)
+combined   = (s1 ^ s2).wrapping_add(s3)
+recomposed = combined ^ (combined >> 16)
 ```
 
 Where:

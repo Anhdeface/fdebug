@@ -27,14 +27,10 @@ use bolero::check;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
-use verification_suite::protector::{
-    global_state,
-    pe_integrity,
-    Corruptible,
-};
+use verification_suite::protector::{global_state, pe_integrity, Corruptible};
 
-use verus_builtin_macros::verus;
 use verus_builtin::*;
+use verus_builtin_macros::verus;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -155,8 +151,8 @@ fn prop_hypothesis_corruptible_clean_preservation() {
 
     // 1. Reconstruct clean token under score == 0 and unpoisoned environment
     let clean_seed = 0x1337_BEEFu32;
-    let clean_token = (clean_seed as u64 ^ 0x61C8864680B583EB)
-        ^ (clean_seed as u64 ^ 0xCAFEBABE1337BEEF);
+    let clean_token =
+        (clean_seed as u64 ^ 0x61C8864680B583EB) ^ (clean_seed as u64 ^ 0xCAFEBABE1337BEEF);
 
     // Verify canonical clean token identity and popcount defect condition
     assert_eq!(
@@ -357,7 +353,10 @@ fn prop_hypothesis_double_mismatch_non_involution() {
             &mut old_protect,
         )
     };
-    assert_ne!(protect_res, 0, "VirtualProtect to PAGE_EXECUTE_READWRITE failed");
+    assert_ne!(
+        protect_res, 0,
+        "VirtualProtect to PAGE_EXECUTE_READWRITE failed"
+    );
 
     let original_byte = unsafe { *target_ptr };
     // Modify byte to guarantee current_hash != reference_hash (mismatch)

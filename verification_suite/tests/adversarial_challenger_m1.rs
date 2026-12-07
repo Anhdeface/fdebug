@@ -22,8 +22,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use verification_suite::protector::{
-    encode_bytecode, vm_execute, TinyVm, VmOp,
-    global_state, pe_integrity,
+    encode_bytecode, global_state, pe_integrity, vm_execute, TinyVm, VmOp,
 };
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -95,7 +94,10 @@ fn test_adversarial_task1_fixed_points_and_cycle_decomposition() {
         }
     }
 
-    println!("[Task 1] Discovered Fixed Points of f(x): {:?}", fixed_points);
+    println!(
+        "[Task 1] Discovered Fixed Points of f(x): {:?}",
+        fixed_points
+    );
     // Mathematically: (x << 1) & 0xFF == 0x3C (60)
     // Solutions are 60 / 2 = 30 (0x1E) and 30 + 128 = 158 (0x9E)
     assert_eq!(
@@ -130,7 +132,10 @@ fn test_adversarial_task1_fixed_points_and_cycle_decomposition() {
 
     // Verify presence of 1-cycles (fixed points)
     let one_cycles = cycle_lengths.iter().filter(|&&len| len == 1).count();
-    assert_eq!(one_cycles, 2, "Permutation must contain exactly 2 fixed points (1-cycles)");
+    assert_eq!(
+        one_cycles, 2,
+        "Permutation must contain exactly 2 fixed points (1-cycles)"
+    );
 }
 
 // ============================================================================
@@ -159,7 +164,8 @@ fn test_adversarial_task2_single_bit_perturbations_full_coverage() {
         let val = diffuse_token_ref(perturbed);
         assert_ne!(
             val, baseline,
-            "Single-bit perturbation at bit {} failed to diffuse!", bit
+            "Single-bit perturbation at bit {} failed to diffuse!",
+            bit
         );
     }
 }
@@ -178,7 +184,8 @@ fn test_adversarial_task2_multibit_cancellations_and_kernel() {
         let val = diffuse_token_ref(perturbed);
         assert_eq!(
             val, baseline,
-            "2-bit perturbation mask 0x{:016X} was unexpectedly detected!", mask
+            "2-bit perturbation mask 0x{:016X} was unexpectedly detected!",
+            mask
         );
     }
 
@@ -204,7 +211,10 @@ fn test_adversarial_task2_multibit_cancellations_and_kernel() {
     // Both 0 and u64::MAX produce 0xAC
     assert_eq!(val_zero, 0xAC, "diffuse_token(0) mismatch");
     assert_eq!(val_max, 0xAC, "diffuse_token(u64::MAX) mismatch");
-    assert_eq!(val_zero, val_max, "diffuse_token(0) and diffuse_token(u64::MAX) must collide at 0xAC");
+    assert_eq!(
+        val_zero, val_max,
+        "diffuse_token(0) and diffuse_token(u64::MAX) must collide at 0xAC"
+    );
 }
 
 // ============================================================================
@@ -234,11 +244,7 @@ fn test_adversarial_task3_binary_ops_on_stack_boundaries() {
     // Boundary 1: sp = 0 (empty stack)
     // Executing any binary op must NOT increment sp or synthesize values
     for &op in &binary_ops {
-        let plain = vec![
-            op,
-            VmOp::op_push(), 0x77,
-            VmOp::op_exit(),
-        ];
+        let plain = vec![op, VmOp::op_push(), 0x77, VmOp::op_exit()];
         let encoded = encode_bytecode(&plain, enc_key);
         let res = vm_execute(&encoded, enc_key, 0);
         assert_eq!(res, 0x77, "Binary op 0x{:02X} on sp=0 corrupted stack!", op);
@@ -248,20 +254,27 @@ fn test_adversarial_task3_binary_ops_on_stack_boundaries() {
     // Binary op must be a no-op (requires sp >= 2), preserving the single element
     for &op in &binary_ops {
         let plain = vec![
-            VmOp::op_push(), 0x99, // stack has [0x99]
-            op,                     // should be no-op because sp=1 < 2
-            VmOp::op_exit(),        // should pop and return 0x99
+            VmOp::op_push(),
+            0x99,            // stack has [0x99]
+            op,              // should be no-op because sp=1 < 2
+            VmOp::op_exit(), // should pop and return 0x99
         ];
         let encoded = encode_bytecode(&plain, enc_key);
         let res = vm_execute(&encoded, enc_key, 0);
-        assert_eq!(res, 0x99, "Binary op 0x{:02X} on sp=1 failed to preserve single item!", op);
+        assert_eq!(
+            res, 0x99,
+            "Binary op 0x{:02X} on sp=1 failed to preserve single item!",
+            op
+        );
     }
 
     // Boundary 3: sp = 2 (two elements on stack)
     // op_add should consume 2, push 1, leaving sp = 1
     let plain_sp2 = vec![
-        VmOp::op_push(), 10,
-        VmOp::op_push(), 20,
+        VmOp::op_push(),
+        10,
+        VmOp::op_push(),
+        20,
         VmOp::op_add(),
         VmOp::op_exit(),
     ];
@@ -309,7 +322,10 @@ fn test_adversarial_task1_full_state_transition_autonomous_cycles() {
 
     let mut lengths: Vec<usize> = cycles.iter().map(|c| c.len()).collect();
     lengths.sort_unstable();
-    println!("[Task 1] Autonomous Map (raw=0, entropy=0) Cycle Count: {}", cycles.len());
+    println!(
+        "[Task 1] Autonomous Map (raw=0, entropy=0) Cycle Count: {}",
+        cycles.len()
+    );
     println!("[Task 1] Autonomous Map Cycle Lengths: {:?}", lengths);
 }
 
@@ -360,7 +376,10 @@ fn test_adversarial_task3_control_flow_jump_and_loop_semantics() {
     ];
     let encoded_jz_false = encode_bytecode(&plain_jz_false, enc_key);
     let res_jz_false = vm_execute(&encoded_jz_false, enc_key, 0);
-    println!("[Task 3] Conditional jump (not taken) executed. Result = 0x{:X}", res_jz_false);
+    println!(
+        "[Task 3] Conditional jump (not taken) executed. Result = 0x{:X}",
+        res_jz_false
+    );
 }
 
 #[test]
@@ -370,16 +389,13 @@ fn test_adversarial_task3_unary_op_underflow_behavior() {
 
     // op_not does NOT have an `if vm.sp >= 1` guard.
     // When called on empty stack, vm.pop() returns 0, and vm.push(!0) synthesizes 0xFFFFFFFFFFFFFFFF!
-    let plain = vec![
-        VmOp::op_not(),
-        VmOp::op_exit(),
-    ];
+    let plain = vec![VmOp::op_not(), VmOp::op_exit()];
     let encoded = encode_bytecode(&plain, enc_key);
     let res = vm_execute(&encoded, enc_key, 0);
     println!("[Task 3] op_not on sp=0 exit_value: 0x{:016X}", res);
     assert_eq!(
-        res, u64::MAX,
+        res,
+        u64::MAX,
         "Empirical proof: op_not on empty stack synthesizes u64::MAX"
     );
 }
-

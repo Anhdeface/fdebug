@@ -35,12 +35,12 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use verification_suite::protector::{
-    anti_trace_mutate_key, diffuse_token, encode_bytecode, is_anti_trace_heartbeat_active,
-    vm_execute, TinyVm, VmOp, global_state, pe_integrity,
+    anti_trace_mutate_key, diffuse_token, encode_bytecode, global_state,
+    is_anti_trace_heartbeat_active, pe_integrity, vm_execute, TinyVm, VmOp,
 };
 
-use verus_builtin_macros::verus;
 use verus_builtin::*;
+use verus_builtin_macros::verus;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 

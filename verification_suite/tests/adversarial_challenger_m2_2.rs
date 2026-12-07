@@ -46,9 +46,7 @@ use verification_suite::protector::{
         clear_decoy_regions, handle_guard_page_violation, read_kuser_time_lock_free,
         register_decoy_region, DECOY_REGIONS, MAX_DECOY_REGIONS,
     },
-    global_state::{
-        CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD, POISON_SEED,
-    },
+    global_state::{CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD, POISON_SEED},
 };
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -162,7 +160,9 @@ fn test_adversarial_decoy_intense_multi_threaded_concurrency() {
 
     // Monitor for deadlock (maximum allowable duration: 5 seconds)
     for handle in handles {
-        handle.join().expect("Worker thread panicked under concurrency!");
+        handle
+            .join()
+            .expect("Worker thread panicked under concurrency!");
     }
 
     let elapsed = start_time.elapsed();
@@ -310,17 +310,26 @@ fn test_adversarial_decoy_bounded_saturation_capacity_8() {
             active_slots += 1;
         }
     }
-    assert_eq!(active_slots, 8, "Raw atomic table must contain exactly 8 active slots");
+    assert_eq!(
+        active_slots, 8,
+        "Raw atomic table must contain exactly 8 active slots"
+    );
 
     // Attempt to register a 25th region
     let overflow_res = register_decoy_region(0x9999_0000, 0x1000);
-    assert!(!overflow_res, "Registration beyond capacity 8 must return false");
+    assert!(
+        !overflow_res,
+        "Registration beyond capacity 8 must return false"
+    );
 
     // Invariant: Updating an existing base succeeds even at full capacity
     let first_base = DECOY_REGIONS[0].0.load(Ordering::Acquire);
     assert_ne!(first_base, 0);
     let update_res = register_decoy_region(first_base, 0x5000);
-    assert!(update_res, "Updating an existing base must succeed even when table is full");
+    assert!(
+        update_res,
+        "Updating an existing base must succeed even when table is full"
+    );
     assert_eq!(DECOY_REGIONS[0].1.load(Ordering::Acquire), 0x5000);
 
     clear_decoy_regions();
@@ -746,7 +755,8 @@ fn prop_adversarial_decoy_table_state_invariance() {
                         let res = register_decoy_region(base, size);
                         if base == 0 || size == 0 {
                             assert!(!res);
-                        } else if let Some(pos) = shadow_table.iter().position(|&(b, _)| b == base) {
+                        } else if let Some(pos) = shadow_table.iter().position(|&(b, _)| b == base)
+                        {
                             shadow_table[pos] = (base, size);
                             assert!(res);
                         } else if shadow_table.len() < MAX_DECOY_REGIONS {
@@ -803,11 +813,7 @@ fn prop_adversarial_kuser_clock_invariance() {
             let t_before_u64 = ((h0 as u64) << 32) | (0xFFFF_FFFFu64 - l_offset);
             let l0 = t_before_u64 as u32;
 
-            let kuser_cells = [
-                AtomicU32::new(l0),
-                AtomicU32::new(h0),
-                AtomicU32::new(h0),
-            ];
+            let kuser_cells = [AtomicU32::new(l0), AtomicU32::new(h0), AtomicU32::new(h0)];
             let base_addr = kuser_cells.as_ptr() as usize;
 
             // Untorn read prior to rollover:
@@ -854,4 +860,3 @@ fn prop_adversarial_kuser_clock_invariance() {
             );
         });
 }
-

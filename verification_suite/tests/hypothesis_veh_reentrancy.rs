@@ -31,16 +31,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use verification_suite::protector::{
-    anti_debug,
-    enhanced_veh,
+    anti_debug, enhanced_veh,
     global_state::{
-        self, add_suspicion, get_suspicion_score, CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD,
-        GLOBAL_VIRTUAL_MACHINE_KEY, POISON_SEED, DetectionSeverity,
+        self, add_suspicion, get_suspicion_score, DetectionSeverity, CONTEXT, EXCEPTION_POINTERS,
+        EXCEPTION_RECORD, GLOBAL_VIRTUAL_MACHINE_KEY, POISON_SEED,
     },
 };
 
-use verus_builtin_macros::verus;
 use verus_builtin::*;
+use verus_builtin_macros::verus;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -303,6 +302,7 @@ fn prop_hypothesis_single_step_precedence_and_tf_trapping() {
             let is_tf = (input.eflags & 0x100) != 0;
             let is_heartbeat = expected_hb != 0
                 && input.dr7 != 0
+                && (input.dr7 & 0x2000) == 0
                 && input.dr0 == expected_hb
                 && input.dr1 == 0
                 && input.dr2 == 0

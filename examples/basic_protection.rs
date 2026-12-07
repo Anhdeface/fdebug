@@ -9,9 +9,12 @@ fn main() {
 
     // 2. Kiểm tra trạng thái bảo vệ cơ bản (không khuyến khích dùng trực tiếp is_debugged)
     let details = protector.get_detection_details();
-    
+
     if details.score > 0 {
-        println!("Cảnh báo: Phát hiện dấu hiệu nghi vấn (Score: {})", details.score);
+        println!(
+            "Cảnh báo: Phát hiện dấu hiệu nghi vấn (Score: {})",
+            details.score
+        );
     }
 
     // 3. Thực hiện Business Logic bình thường

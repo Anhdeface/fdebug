@@ -30,10 +30,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use verification_suite::protector::seed_orchestrator::{
-    get_dynamic_seed, get_dynamic_seed_u8, get_hardened_seed_u8, reconstruct,
-    SeedOrchestrator, DOMAIN_INTEGRITY, DOMAIN_POISON, DOMAIN_THREAT,
-    EXPECTED_POISON_MASK, GOLDEN_INTEGRITY_TOKEN, GOLDEN_RATIO_32,
-    MURMUR3_C1, MURMUR3_C1_INV, MURMUR3_C2, MURMUR3_C2_INV,
+    get_dynamic_seed, get_dynamic_seed_u8, get_hardened_seed_u8, reconstruct, SeedOrchestrator,
+    DOMAIN_INTEGRITY, DOMAIN_POISON, DOMAIN_THREAT, EXPECTED_POISON_MASK, GOLDEN_INTEGRITY_TOKEN,
+    GOLDEN_RATIO_32, MURMUR3_C1, MURMUR3_C1_INV, MURMUR3_C2, MURMUR3_C2_INV,
 };
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -49,7 +48,10 @@ impl TestLcg {
     }
 
     fn next_u32(&mut self) -> u32 {
-        self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.state = self
+            .state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.state >> 32) as u32
     }
 
@@ -116,7 +118,11 @@ fn test_adversarial_sac_diffusion_bounds_and_zero_divergence_oracle() {
         if input == 0 {
             assert_ne!(base_out, 0, "Hardened KDF produced f(0) == 0");
         } else {
-            assert_ne!(base_out, input, "Hardened KDF produced identity fixed-point for {:#X}", input);
+            assert_ne!(
+                base_out, input,
+                "Hardened KDF produced identity fixed-point for {:#X}",
+                input
+            );
         }
 
         let mut total_bit_flips: u32 = 0;
@@ -136,7 +142,8 @@ fn test_adversarial_sac_diffusion_bounds_and_zero_divergence_oracle() {
             assert!(
                 distance >= 1,
                 "Hamming distance was 0 on bit flip {} for input {:#010X}",
-                bit, input
+                bit,
+                input
             );
 
             total_bit_flips += distance;
@@ -154,7 +161,8 @@ fn test_adversarial_sac_diffusion_bounds_and_zero_divergence_oracle() {
         assert!(
             mean_diffusion >= 12.0 && mean_diffusion <= 20.0,
             "SAC violation for input {:#010X}: mean diffusion {} out of bounds [12.0, 20.0]",
-            input, mean_diffusion
+            input,
+            mean_diffusion
         );
 
         total_inputs_tested += 1;
@@ -267,7 +275,8 @@ fn test_adversarial_concurrent_reseeding_thread_contention_and_restoration() {
     }
 
     for h in handles {
-        h.join().expect("Worker thread panicked under concurrency stress");
+        h.join()
+            .expect("Worker thread panicked under concurrency stress");
     }
 
     assert!(
@@ -291,7 +300,10 @@ fn test_adversarial_concurrent_reseeding_thread_contention_and_restoration() {
 
     let restored_u8 = get_hardened_seed_u8();
     let expected_u8 = SeedOrchestrator::project_u8_hardened(restored_seed);
-    assert_eq!(restored_u8, expected_u8, "Hardened u8 projection diverged after restoration");
+    assert_eq!(
+        restored_u8, expected_u8,
+        "Hardened u8 projection diverged after restoration"
+    );
 }
 
 #[test]
@@ -308,7 +320,11 @@ fn test_adversarial_atomic_cache_invalidation_latency_and_freshness() {
     let elapsed = start.elapsed();
     let per_op_ns = elapsed.as_nanos() as f64 / 100_000.0;
     println!("Cached reconstruct latency: {:.2} ns/op", per_op_ns);
-    assert!(per_op_ns < 100.0, "Cached evaluation was too slow: {:.2} ns", per_op_ns);
+    assert!(
+        per_op_ns < 100.0,
+        "Cached evaluation was too slow: {:.2} ns",
+        per_op_ns
+    );
 
     // Verify invalidation freshness
     for iter in 0..1000 {
@@ -355,21 +371,25 @@ fn test_adversarial_shard_differential_non_cancellation_exhaustive_deltas() {
             let tampered_hp = SeedOrchestrator::hardened_recompose(b, h ^ delta, p ^ delta);
             assert_ne!(
                 tampered_hp, clean,
-                "Dual shard (H, P) delta {:#X} cancelled out in ARX recomposition", delta
+                "Dual shard (H, P) delta {:#X} cancelled out in ARX recomposition",
+                delta
             );
 
             // Simultaneous build and PE delta
             let tampered_bp = SeedOrchestrator::hardened_recompose(b ^ delta, h, p ^ delta);
             assert_ne!(
                 tampered_bp, clean,
-                "Dual shard (B, P) delta {:#X} cancelled out in ARX recomposition", delta
+                "Dual shard (B, P) delta {:#X} cancelled out in ARX recomposition",
+                delta
             );
 
             // Tri-shard simultaneous delta
-            let tampered_bhp = SeedOrchestrator::hardened_recompose(b ^ delta, h ^ delta, p ^ delta);
+            let tampered_bhp =
+                SeedOrchestrator::hardened_recompose(b ^ delta, h ^ delta, p ^ delta);
             assert_ne!(
                 tampered_bhp, clean,
-                "Tri shard (B, H, P) delta {:#X} cancelled out in ARX recomposition", delta
+                "Tri shard (B, H, P) delta {:#X} cancelled out in ARX recomposition",
+                delta
             );
         }
 
@@ -408,7 +428,8 @@ fn test_adversarial_hp_differential_non_cancellation_large_scale() {
             let tampered_hp = SeedOrchestrator::hardened_recompose(b, h ^ delta, p ^ delta);
             assert_ne!(
                 clean, tampered_hp,
-                "Hardware/PE differential cancellation occurred for delta {:#X}", delta
+                "Hardware/PE differential cancellation occurred for delta {:#X}",
+                delta
             );
         }
     }
@@ -427,31 +448,25 @@ fn test_adversarial_hp_differential_non_cancellation_large_scale() {
 fn test_adversarial_bh_shard_differential_cancellation_counterexample() {
     let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
-    let delta = 0x80000000u32;
-    let mut collision_count = 0usize;
+    let msb = 0x8000_0000u32;
+    let rot_msb = 0x0004_0000u32;
 
-    // Test across diverse shard bases
-    let test_shards = [
-        (0x00000000u32, 0x00000000u32, 0x00000000u32),
-        (0x1337BEEFu32, 0xCAFEBABEu32, 0xDEADFACEu32),
-        (0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32),
-        (0xAAAAAAAAu32, 0x55555555u32, 0x33333333u32),
-        (GOLDEN_RATIO_32, MURMUR3_C1, MURMUR3_C2),
-    ];
-
-    for &(b, h, p) in &test_shards {
-        let clean = SeedOrchestrator::hardened_recompose(b, h, p);
-        let tampered_bh = SeedOrchestrator::hardened_recompose(b ^ delta, h ^ delta, p);
-
-        // Verify that B and H delta 0x80000000 cancels out identically
-        assert_eq!(
-            clean, tampered_bh,
-            "Expected cancellation did not occur for delta 0x80000000"
-        );
-        collision_count += 1;
-    }
-
-    assert_eq!(collision_count, test_shards.len());
+    check!()
+        .with_arbitrary::<(u32, u32, u32)>()
+        .with_iterations(256)
+        .for_each(|&(b, h, p)| {
+            let clean = SeedOrchestrator::hardened_recompose(b, h, p);
+            let tampered_bh = SeedOrchestrator::hardened_recompose(b ^ msb, h ^ msb, p);
+            assert_ne!(
+                clean, tampered_bh,
+                "GAP-12 regression: (b, h) MSB delta 0x80000000 cancelled!"
+            );
+            let tampered_hp = SeedOrchestrator::hardened_recompose(b, h ^ msb, p ^ rot_msb);
+            assert_ne!(
+                clean, tampered_hp,
+                "GAP-12 regression: rotated-MSB (h, p) delta cancelled!"
+            );
+        });
 }
 
 #[test]
@@ -577,7 +592,11 @@ fn test_adversarial_dynamic_seed_evaluation_divergence_oracle() {
             "Dynamic seed failed to diverge under threat score {}",
             threat
         );
-        assert_ne!(evaluated, 0, "Dynamic seed collapsed to zero under threat score {}", threat);
+        assert_ne!(
+            evaluated, 0,
+            "Dynamic seed collapsed to zero under threat score {}",
+            threat
+        );
     }
 }
 
@@ -630,7 +649,9 @@ fn test_adversarial_u8_projection_statistical_independence_and_coverage() {
     let collision_rate = collision_count as f64 / trials as f64;
     println!(
         "Hardened u8 projection collision rate under pairwise byte perturbation: {:.2}% ({}/{})",
-        collision_rate * 100.0, collision_count, trials
+        collision_rate * 100.0,
+        collision_count,
+        trials
     );
     assert!(
         collision_rate < 0.015,
@@ -638,4 +659,3 @@ fn test_adversarial_u8_projection_statistical_independence_and_coverage() {
         collision_rate * 100.0
     );
 }
-

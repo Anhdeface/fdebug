@@ -2,27 +2,21 @@
 //! Comprehensive adversarial stress testing of Bolero property testing models,
 //! reference oracles, and target modules across all 10 modules.
 
+use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::process::Command;
 
 use verification_suite::protector::{
-    vm_execute, TinyVm, VmOp,
-    seed_orchestrator::{get_dynamic_seed, get_dynamic_seed_u8},
     global_state::{
         get_shard_mask, initialize_veh_protection, recalculate_global_integrity,
         validate_global_integrity, GLOBAL_INTEGRITY_HASH,
     },
+    seed_orchestrator::{get_dynamic_seed, get_dynamic_seed_u8},
+    vm_execute, TinyVm, VmOp,
 };
 use verification_suite::shims::hardware_entropy_shim::{fnv1a_hash_ref, get_hardware_entropy};
 use verification_suite::shims::pe_integrity_shim::heartbeat_check;
 
-use verification_suite::bolero_harnesses::test_seed_orchestrator::{
-    ref_avalanche_mix, ref_inv_avalanche_mix,
-};
-use verification_suite::bolero_harnesses::test_global_state::{
-    is_active_shard_ref, mix_seed_to_u64_ref,
-};
 use verification_suite::bolero_harnesses::test_anti_debug::{
     ref_calculate_jitter_mad, ref_mad_threshold, ref_peb_safe, ref_rotate_token,
 };
@@ -32,9 +26,15 @@ use verification_suite::bolero_harnesses::test_decoy_system::{
 use verification_suite::bolero_harnesses::test_enhanced_veh::{
     execute_drx_tinyvm_oracle, ref_drx_integrity_spec,
 };
+use verification_suite::bolero_harnesses::test_global_state::{
+    is_active_shard_ref, mix_seed_to_u64_ref,
+};
 use verification_suite::bolero_harnesses::test_protector::{
-    ref_golden_ratio_derive, ref_golden_ratio_invert, sim_corrected_decrypt,
-    sim_protector_decrypt, sim_protector_encrypt,
+    ref_golden_ratio_derive, ref_golden_ratio_invert, sim_corrected_decrypt, sim_protector_decrypt,
+    sim_protector_encrypt,
+};
+use verification_suite::bolero_harnesses::test_seed_orchestrator::{
+    ref_avalanche_mix, ref_inv_avalanche_mix,
 };
 
 /// Entry point for child subprocess testing Protector::new (DEF-01)
@@ -86,7 +86,10 @@ fn test_challenge_tinyvm_stack_deep_saturation() {
 fn test_challenge_tinyvm_empty_and_truncated_bytecode() {
     // 1. Empty bytecode
     let res = vm_execute(&[], 0x42, 0x9999);
-    assert_eq!(res, 0, "Empty bytecode execution must return 0 without panicking");
+    assert_eq!(
+        res, 0,
+        "Empty bytecode execution must return 0 without panicking"
+    );
 
     // 2. Truncated bytecode: op_load_imm expects 8 operand bytes, provide only 2
     let enc_key = 0xAA;
@@ -164,11 +167,19 @@ fn test_challenge_murmur3_pathological_inputs() {
     for &x in &pathological_inputs {
         let fwd = ref_avalanche_mix(x);
         let rev = ref_inv_avalanche_mix(fwd);
-        assert_eq!(rev, x, "Murmur3 round-trip failed for pathological input {:#X}", x);
+        assert_eq!(
+            rev, x,
+            "Murmur3 round-trip failed for pathological input {:#X}",
+            x
+        );
 
         let rev_first = ref_inv_avalanche_mix(x);
         let fwd_after = ref_avalanche_mix(rev_first);
-        assert_eq!(fwd_after, x, "Murmur3 dual round-trip failed for pathological input {:#X}", x);
+        assert_eq!(
+            fwd_after, x,
+            "Murmur3 dual round-trip failed for pathological input {:#X}",
+            x
+        );
     }
 }
 
@@ -183,7 +194,10 @@ fn test_challenge_murmur3_avalanche_exhaustive_single_bit_flips() {
             let y_flipped = ref_avalanche_mix(flipped);
             let diff = y_base ^ y_flipped;
 
-            assert_ne!(diff, 0, "Murmur3 zero difference on 1-bit flip at bit {bit} for seed {seed:#X}");
+            assert_ne!(
+                diff, 0,
+                "Murmur3 zero difference on 1-bit flip at bit {bit} for seed {seed:#X}"
+            );
             assert!(
                 diff.count_ones() >= 1,
                 "Murmur3 flipped 0 bits on 1-bit flip at bit {bit}"
@@ -197,7 +211,10 @@ fn test_challenge_seed_orchestrator_concurrency_stress() {
     let reference_seed = get_dynamic_seed();
     let reference_u8 = get_dynamic_seed_u8();
 
-    assert_ne!(reference_seed, 0, "Reconstructed dynamic seed must be non-zero");
+    assert_ne!(
+        reference_seed, 0,
+        "Reconstructed dynamic seed must be non-zero"
+    );
 
     let handles: Vec<_> = (0..32)
         .map(|_| {
@@ -213,7 +230,8 @@ fn test_challenge_seed_orchestrator_concurrency_stress() {
         .collect();
 
     for h in handles {
-        h.join().expect("Worker thread panicked in concurrency stress test");
+        h.join()
+            .expect("Worker thread panicked in concurrency stress test");
     }
 }
 
@@ -261,7 +279,10 @@ fn test_challenge_hardware_entropy_live_calls() {
 
     for _ in 0..1000 {
         let current = get_hardware_entropy();
-        assert_eq!(current, initial, "Hardware entropy must be deterministic on host CPU");
+        assert_eq!(
+            current, initial,
+            "Hardware entropy must be deterministic on host CPU"
+        );
     }
 }
 
@@ -272,8 +293,17 @@ fn test_challenge_hardware_entropy_live_calls() {
 #[test]
 fn test_challenge_128_shard_partition_exhaustive_properties() {
     let test_seeds = [
-        0u32, 1, 2, u32::MAX, u32::MAX - 1, 0x8000_0000, 0x7FFF_FFFF,
-        0x5555_5555, 0xAAAA_AAAA, 0xDEAD_BEEF, 0xCAFE_BABE,
+        0u32,
+        1,
+        2,
+        u32::MAX,
+        u32::MAX - 1,
+        0x8000_0000,
+        0x7FFF_FFFF,
+        0x5555_5555,
+        0xAAAA_AAAA,
+        0xDEAD_BEEF,
+        0xCAFE_BABE,
     ];
 
     for &seed in &test_seeds {
@@ -287,9 +317,22 @@ fn test_challenge_128_shard_partition_exhaustive_properties() {
             let a0 = is_active_shard_ref(s0, pair_map);
             let a1 = is_active_shard_ref(s1, pair_map);
 
-            assert!(a0 ^ a1, "Pair {} violated mutual exclusion for seed {:#X}", pair, seed);
-            if a0 { active += 1; } else { decoy += 1; }
-            if a1 { active += 1; } else { decoy += 1; }
+            assert!(
+                a0 ^ a1,
+                "Pair {} violated mutual exclusion for seed {:#X}",
+                pair,
+                seed
+            );
+            if a0 {
+                active += 1;
+            } else {
+                decoy += 1;
+            }
+            if a1 {
+                active += 1;
+            } else {
+                decoy += 1;
+            }
         }
 
         assert_eq!(active, 64, "Active shards count != 64 for seed {:#X}", seed);
@@ -316,7 +359,8 @@ fn test_challenge_zero_memory_honeytrap_all_pathological_seeds() {
         assert!(
             zeroed_score > 500,
             "Zeroed memory score {} <= 500 for seed {:#X}",
-            zeroed_score, seed
+            zeroed_score,
+            seed
         );
     }
 }
@@ -348,7 +392,10 @@ fn test_challenge_time_decay_saturation_extremes() {
 fn test_challenge_siphash_integrity_tamper_all_64_bits() {
     initialize_veh_protection();
     recalculate_global_integrity();
-    assert!(validate_global_integrity(), "Freshly recalculated global integrity must be valid");
+    assert!(
+        validate_global_integrity(),
+        "Freshly recalculated global integrity must be valid"
+    );
 
     // Test all 64 single-bit flips on GLOBAL_INTEGRITY_HASH
     for bit in 0..64 {
@@ -362,7 +409,11 @@ fn test_challenge_siphash_integrity_tamper_all_64_bits() {
         );
         // Restore
         GLOBAL_INTEGRITY_HASH.fetch_xor(flip_mask, Ordering::SeqCst);
-        assert!(validate_global_integrity(), "Failed to restore validity after reverting bit {}", bit);
+        assert!(
+            validate_global_integrity(),
+            "Failed to restore validity after reverting bit {}",
+            bit
+        );
     }
 }
 
@@ -403,7 +454,11 @@ fn test_challenge_token_evolution_invertibility_extremes() {
         for &hash in &hashes {
             let evolved = token.rotate_left(1) ^ (hash as u64);
             let recovered = (evolved ^ (hash as u64)).rotate_right(1);
-            assert_eq!(recovered, token, "Token inversion failed for token {:#X}, hash {:#X}", token, hash);
+            assert_eq!(
+                recovered, token,
+                "Token inversion failed for token {:#X}, hash {:#X}",
+                token, hash
+            );
         }
     }
 }
@@ -462,7 +517,10 @@ fn test_challenge_peb_inspection_all_truth_table_entries() {
                 } else {
                     assert_eq!(actual, unsafe_tok);
                 }
-                assert_ne!(safe_tok, unsafe_tok, "Safe and unsafe rotated tokens collided");
+                assert_ne!(
+                    safe_tok, unsafe_tok,
+                    "Safe and unsafe rotated tokens collided"
+                );
             }
         }
     }
@@ -530,8 +588,10 @@ fn test_challenge_guard_page_boundary_inclusion() {
 pub fn encode_tinyvm_bytecode(plain_bytes: &[u8], encryption_key: u8) -> Vec<u8> {
     let mut encoded = Vec::with_capacity(plain_bytes.len());
     let mut state_key: u8 = 0;
-    let integrity_val = verification_suite::protector::pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed) as u8;
-    let global_entropy = verification_suite::protector::global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Relaxed);
+    let integrity_val =
+        verification_suite::protector::pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed) as u8;
+    let global_entropy = verification_suite::protector::global_state::GLOBAL_VIRTUAL_MACHINE_KEY
+        .load(Ordering::Relaxed);
 
     for (vip, &plain) in plain_bytes.iter().enumerate() {
         let pos_salt = (vip as u8).wrapping_mul(0x7);
@@ -571,8 +631,8 @@ pub fn execute_drx_tinyvm_corrected(dr7: u64, dr0: u64, vm_key: u64) -> bool {
     plain_bc.push(VmOp::op_cmp_eq()); // Pushes (Dr0 == Expected)
 
     // 3. OR results and exit
-    plain_bc.push(VmOp::op_or());     // Pops two and pushes OR result
-    plain_bc.push(VmOp::op_exit());   // Pops top and returns it
+    plain_bc.push(VmOp::op_or()); // Pops two and pushes OR result
+    plain_bc.push(VmOp::op_exit()); // Pops top and returns it
 
     let encoded_bc = encode_tinyvm_bytecode(&plain_bc, k);
     let result = vm_execute(&encoded_bc, k, 0);
@@ -592,10 +652,22 @@ fn test_challenge_drx_tinyvm_defect_def04_and_vacuous_pass() {
     let r3 = execute_drx_tinyvm_oracle(0x100, expected, vm_key);
     let r4 = execute_drx_tinyvm_oracle(0x100, 0x9999, vm_key);
 
-    assert!(r1, "execute_drx_tinyvm_oracle must return true for clean dr7=0");
-    assert!(r2, "execute_drx_tinyvm_oracle must return true for clean dr7=0");
-    assert!(r3, "execute_drx_tinyvm_oracle must return true when dr0 == expected");
-    assert!(!r4, "execute_drx_tinyvm_oracle must return false when dr7!=0 and dr0!=expected");
+    assert!(
+        r1,
+        "execute_drx_tinyvm_oracle must return true for clean dr7=0"
+    );
+    assert!(
+        r2,
+        "execute_drx_tinyvm_oracle must return true for clean dr7=0"
+    );
+    assert!(
+        r3,
+        "execute_drx_tinyvm_oracle must return true when dr0 == expected"
+    );
+    assert!(
+        !r4,
+        "execute_drx_tinyvm_oracle must return false when dr7!=0 and dr0!=expected"
+    );
 
     assert_eq!(r1, ref_drx_integrity_spec(0, 0, vm_key));
     assert_eq!(r2, ref_drx_integrity_spec(0, 0x1234, vm_key));
@@ -618,7 +690,11 @@ fn test_challenge_poisoned_rax_coprime_multiplication() {
     let keys = [1u64, 2, u64::MAX, u64::MAX - 1, 0x8000_0000_0000_0000];
     for &k in &keys {
         let poisoned_rax = k.wrapping_mul(0xDEADBEEF);
-        assert_ne!(poisoned_rax, 0, "Coprime multiplication produced 0 for non-zero key {:#X}", k);
+        assert_ne!(
+            poisoned_rax, 0,
+            "Coprime multiplication produced 0 for non-zero key {:#X}",
+            k
+        );
     }
 }
 
@@ -629,7 +705,9 @@ fn test_challenge_poisoned_rax_coprime_multiplication() {
 #[test]
 fn test_challenge_prologue_scanner_soundness_and_defects() {
     // 1. Soundness: standard prologues
-    let standard = [0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0, 0, 0, 0, 0, 0, 0, 0];
+    let standard = [
+        0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
     assert!(!ref_is_function_patched(&standard));
 
     // 2. Completeness: RET at 0
@@ -650,7 +728,10 @@ fn test_challenge_prologue_scanner_soundness_and_defects() {
     p_nop_ret[0] = 0x90;
     p_nop_ret[1] = 0xC3;
     let detected = ref_is_function_patched(&p_nop_ret);
-    assert!(detected, "NOP + RET patch [0x90, 0xC3] must be accurately detected");
+    assert!(
+        detected,
+        "NOP + RET patch [0x90, 0xC3] must be accurately detected"
+    );
 }
 
 #[test]
@@ -706,7 +787,10 @@ fn test_challenge_vault_commutativity_defect_mathematical_proof() {
 
     // 1. Corrected decryption restores plaintext perfectly
     let correct = sim_corrected_decrypt(&ciphertext, vault_key, anti_debug_key);
-    assert_eq!(correct, plaintext, "Corrected decryption must restore original plaintext");
+    assert_eq!(
+        correct, plaintext,
+        "Corrected decryption must restore original plaintext"
+    );
 
     // 2. DEF-03 Remediated: Codebase decryption now restores plaintext perfectly
     let decrypted = sim_protector_decrypt(&ciphertext, vault_key, anti_debug_key);
@@ -728,7 +812,14 @@ fn test_challenge_protector_new_subprocess_exit_code() {
 
     assert!(output.is_ok(), "Failed to execute child process");
     if let Ok(out) = output {
-        assert!(out.status.success(), "Repaired Protector::new must execute cleanly in child process");
-        assert_eq!(out.status.code(), Some(0), "Expected clean exit code 0 from child process");
+        assert!(
+            out.status.success(),
+            "Repaired Protector::new must execute cleanly in child process"
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "Expected clean exit code 0 from child process"
+        );
     }
 }

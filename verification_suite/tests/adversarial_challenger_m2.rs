@@ -32,10 +32,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use verification_suite::protector::{
-    global_state,
-    pe_integrity,
-    CANONICAL_CLEAN_TOKEN,
-    Corruptible,
+    global_state, pe_integrity, Corruptible, CANONICAL_CLEAN_TOKEN,
 };
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -58,7 +55,8 @@ impl Drop for PoisonRestoreGuard {
 
 /// Reference implementation of match branch evolution
 fn evolve_match_ref(token: u64, current_hash: u32) -> u64 {
-    let mut mixed = (token.rotate_left(13) ^ (current_hash as u64)).wrapping_mul(0x9E3779B97F4A7C15);
+    let mut mixed =
+        (token.rotate_left(13) ^ (current_hash as u64)).wrapping_mul(0x9E3779B97F4A7C15);
     mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
     mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D049BB133111EB);
     let mut tok = mixed ^ (mixed >> 31);
@@ -126,7 +124,9 @@ fn test_adversarial_task1_strict_avalanche_criterion_and_sac() {
     let test_samples = 2000;
     let mut rng_state = 0x12345678_9ABCDEF0u64;
     let mut next_rng = || {
-        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         rng_state
     };
 
@@ -165,8 +165,10 @@ fn test_adversarial_task1_strict_avalanche_criterion_and_sac() {
 
     let total_trials = test_samples * 64;
     let mean_flips = total_flips as f64 / total_trials as f64;
-    println!("[Task 1] SAC Token Avalanche Mean Flipped Bits: {:.2} / 64 (Min: {}, Max: {})",
-        mean_flips, min_flips_seen, max_flips_seen);
+    println!(
+        "[Task 1] SAC Token Avalanche Mean Flipped Bits: {:.2} / 64 (Min: {}, Max: {})",
+        mean_flips, min_flips_seen, max_flips_seen
+    );
 
     // Assert strong diffusion: mean flipped bits must be close to 32.0 (between 30.0 and 34.0)
     assert!(
@@ -187,7 +189,8 @@ fn test_adversarial_task1_strict_avalanche_criterion_and_sac() {
         assert!(
             prob >= 0.42 && prob <= 0.58,
             "SAC defect on output bit {}: flip probability was {:.4} (expected ~0.50)",
-            out_bit, prob
+            out_bit,
+            prob
         );
     }
 
@@ -213,8 +216,10 @@ fn test_adversarial_task1_strict_avalanche_criterion_and_sac() {
     }
 
     let mean_hash_flips = total_hash_flips as f64 / (test_samples * 32) as f64;
-    println!("[Task 1] SAC Hash Avalanche Mean Flipped Bits: {:.2} / 64 (Min: {})",
-        mean_hash_flips, min_hash_flips);
+    println!(
+        "[Task 1] SAC Hash Avalanche Mean Flipped Bits: {:.2} / 64 (Min: {})",
+        mean_hash_flips, min_hash_flips
+    );
     assert!(
         mean_hash_flips >= 30.5 && mean_hash_flips <= 33.5,
         "Hash avalanche defect! Mean flips was {:.2}",
@@ -238,7 +243,9 @@ fn test_adversarial_task1_differential_cancellation_search() {
 
     let mut rng_state = 0xCAFEBABE_1337C0DEu64;
     let mut next_rng = || {
-        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         rng_state
     };
 
@@ -269,12 +276,14 @@ fn test_adversarial_task1_differential_cancellation_search() {
         // Challenge 2: Arithmetic differential delta_2 = -delta_1 or delta_1 + c
         let delta2_neg = delta1.wrapping_neg();
         assert_ne!(
-            e_tampered ^ delta2_neg, e_clean,
+            e_tampered ^ delta2_neg,
+            e_clean,
             "CRITICAL: Arithmetic negation cancellation discovered!"
         );
         let delta2_add1 = delta1.wrapping_add(1);
         assert_ne!(
-            e_tampered ^ delta2_add1, e_clean,
+            e_tampered ^ delta2_add1,
+            e_clean,
             "CRITICAL: Arithmetic +1 cancellation discovered!"
         );
     }
@@ -303,7 +312,10 @@ fn test_adversarial_task1_differential_cancellation_search() {
         }
 
         let max_freq = diff_freq.values().copied().max().unwrap_or(0);
-        println!("[Task 1] Fixed delta 0x{:016X} -> Max diff frequency: {} / 1000", d1, max_freq);
+        println!(
+            "[Task 1] Fixed delta 0x{:016X} -> Max diff frequency: {} / 1000",
+            d1, max_freq
+        );
         assert!(
             max_freq <= 3,
             "Differential uniformity defect! Difference occurred {} times out of 1000 (max allowed: 3)",
@@ -397,7 +409,9 @@ fn test_adversarial_task2_fixed_points_and_involutions_search() {
 
     let mut rng_state = 0x98765432_10FEDCBAu64;
     let mut next_rng = || {
-        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         rng_state
     };
 
@@ -418,8 +432,16 @@ fn test_adversarial_task2_fixed_points_and_involutions_search() {
     for &tok in &special_tokens {
         let t1 = evolve_mismatch_ref(tok);
         let t2 = evolve_mismatch_ref(t1);
-        assert_ne!(t1, tok, "Fixed point detected on special token 0x{:016X}!", tok);
-        assert_ne!(t2, tok, "2-cycle (involution) detected on special token 0x{:016X}!", tok);
+        assert_ne!(
+            t1, tok,
+            "Fixed point detected on special token 0x{:016X}!",
+            tok
+        );
+        assert_ne!(
+            t2, tok,
+            "2-cycle (involution) detected on special token 0x{:016X}!",
+            tok
+        );
     }
 
     for _ in 0..sample_count {
@@ -434,11 +456,21 @@ fn test_adversarial_task2_fixed_points_and_involutions_search() {
         }
     }
 
-    println!("[Task 2] Over {} random samples: {} fixed points, {} 2-cycles.",
-        sample_count, fixed_point_count, involution_count);
+    println!(
+        "[Task 2] Over {} random samples: {} fixed points, {} 2-cycles.",
+        sample_count, fixed_point_count, involution_count
+    );
 
-    assert_eq!(fixed_point_count, 0, "Discovered {} fixed points in G(T)!", fixed_point_count);
-    assert_eq!(involution_count, 0, "Discovered {} 2-cycles (involutions) in G(T)!", involution_count);
+    assert_eq!(
+        fixed_point_count, 0,
+        "Discovered {} fixed points in G(T)!",
+        fixed_point_count
+    );
+    assert_eq!(
+        involution_count, 0,
+        "Discovered {} 2-cycles (involutions) in G(T)!",
+        involution_count
+    );
 }
 
 /// Test 2.3: Interleaved Match and Mismatch Trajectory Chaos
@@ -449,11 +481,11 @@ fn test_adversarial_task2_interleaved_match_mismatch_schedules() {
     let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
     let schedules: Vec<Vec<bool>> = vec![
-        vec![false, true, false],                 // Tamper, Match, Tamper
-        vec![false, false, true, false],          // Tamper, Tamper, Match, Tamper
-        vec![true, false, true, false, true],     // Match, Tamper, Match, Tamper, Match
+        vec![false, true, false],             // Tamper, Match, Tamper
+        vec![false, false, true, false],      // Tamper, Tamper, Match, Tamper
+        vec![true, false, true, false, true], // Match, Tamper, Match, Tamper, Match
         vec![false, true, true, false, true, true],
-        vec![false; 10],                          // 10 Tampers
+        vec![false; 10], // 10 Tampers
         vec![false, false, false, false, true, true, true, true],
     ];
 
@@ -478,12 +510,14 @@ fn test_adversarial_task2_interleaved_match_mismatch_schedules() {
         // Must not equal canonical clean token
         assert_ne!(
             test_tok, CANONICAL_CLEAN_TOKEN,
-            "Schedule {} restored token to CANONICAL_CLEAN_TOKEN!", idx
+            "Schedule {} restored token to CANONICAL_CLEAN_TOKEN!",
+            idx
         );
         // Must not equal clean trajectory
         assert_ne!(
             test_tok, clean_tok,
-            "Schedule {} converged back to clean trajectory token!", idx
+            "Schedule {} converged back to clean trajectory token!",
+            idx
         );
     }
 }
@@ -503,21 +537,28 @@ fn test_adversarial_task2_live_pe_memory_50_consecutive_mismatches() {
     // Initialize ShardTable
     pe_integrity::heartbeat_check(0);
 
-    let (text_rva, _) = pe_integrity::get_text_section_bounds()
-        .expect("PE text section bounds must be available");
+    let (text_rva, _) =
+        pe_integrity::get_text_section_bounds().expect("PE text section bounds must be available");
     let base = unsafe { GetModuleHandleW(std::ptr::null()) };
     assert!(!base.is_null());
 
     let target_ptr = unsafe { base.offset(text_rva as isize) };
     let mut old_protect = 0u32;
     let protect_res = unsafe {
-        VirtualProtect(target_ptr as *mut std::ffi::c_void, 1, PAGE_EXECUTE_READWRITE, &mut old_protect)
+        VirtualProtect(
+            target_ptr as *mut std::ffi::c_void,
+            1,
+            PAGE_EXECUTE_READWRITE,
+            &mut old_protect,
+        )
     };
     assert_ne!(protect_res, 0);
 
     let original_byte = unsafe { *target_ptr };
     // Tamper byte
-    unsafe { *target_ptr ^= 0xAA; }
+    unsafe {
+        *target_ptr ^= 0xAA;
+    }
     let _mem_guard = MemoryTamperGuard {
         ptr: target_ptr,
         original_byte,
@@ -536,11 +577,14 @@ fn test_adversarial_task2_live_pe_memory_50_consecutive_mismatches() {
 
         assert_ne!(
             tok, CANONICAL_CLEAN_TOKEN,
-            "Step {} unexpectedly matched CANONICAL_CLEAN_TOKEN!", step
+            "Step {} unexpectedly matched CANONICAL_CLEAN_TOKEN!",
+            step
         );
         assert!(
             !seen_tokens.contains(&tok),
-            "Step {} produced duplicate token 0x{:016X}!", step, tok
+            "Step {} produced duplicate token 0x{:016X}!",
+            step,
+            tok
         );
         seen_tokens.insert(tok);
 
@@ -574,7 +618,14 @@ fn test_adversarial_task3_corruptible_clean_preservation_exhaustive() {
     assert_eq!(false.corrupt_if_needed(clean_token), false);
 
     // 2. u32 preservation: boundaries
-    let u32_boundaries = [0u32, 1u32, 0x7FFF_FFFFu32, 0x8000_0000u32, 0xFFFF_FFFFu32, 1337u32];
+    let u32_boundaries = [
+        0u32,
+        1u32,
+        0x7FFF_FFFFu32,
+        0x8000_0000u32,
+        0xFFFF_FFFFu32,
+        1337u32,
+    ];
     for &val in &u32_boundaries {
         assert_eq!(val.corrupt_if_needed(clean_token), val);
     }
@@ -584,7 +635,10 @@ fn test_adversarial_task3_corruptible_clean_preservation_exhaustive() {
     assert_eq!(vec_empty.clone().corrupt_if_needed(clean_token), vec_empty);
 
     let vec_single = vec![0x42u8];
-    assert_eq!(vec_single.clone().corrupt_if_needed(clean_token), vec_single);
+    assert_eq!(
+        vec_single.clone().corrupt_if_needed(clean_token),
+        vec_single
+    );
 
     let vec_giant = vec![0xCCu8; 65536];
     assert_eq!(vec_giant.clone().corrupt_if_needed(clean_token), vec_giant);
@@ -594,7 +648,10 @@ fn test_adversarial_task3_corruptible_clean_preservation_exhaustive() {
     assert_eq!(str_empty.clone().corrupt_if_needed(clean_token), str_empty);
 
     let str_unicode = "Tiếng Việt — Chữ Nôm — 🦀 🛡️ 🚀 — 日本語".to_string();
-    assert_eq!(str_unicode.clone().corrupt_if_needed(clean_token), str_unicode);
+    assert_eq!(
+        str_unicode.clone().corrupt_if_needed(clean_token),
+        str_unicode
+    );
 
     let str_giant = "A".repeat(100_000);
     assert_eq!(str_giant.clone().corrupt_if_needed(clean_token), str_giant);
@@ -617,9 +674,12 @@ fn test_adversarial_task3_corruptible_clean_preservation_exhaustive() {
     for &f in &f64_samples {
         let res = f.corrupt_if_needed(clean_token);
         assert_eq!(
-            res.to_bits(), f.to_bits(),
+            res.to_bits(),
+            f.to_bits(),
             "f64 value {} (bits: 0x{:016X}) was altered under clean token to 0x{:016X}!",
-            f, f.to_bits(), res.to_bits()
+            f,
+            f.to_bits(),
+            res.to_bits()
         );
     }
 
@@ -647,11 +707,17 @@ fn test_adversarial_task3_poisoned_corruptible_mathematical_edge_cases() {
 
     // 2. Vec<u8>: Non-empty must corrupt a byte; empty remains empty
     let empty_vec: Vec<u8> = Vec::new();
-    assert_eq!(empty_vec.corrupt_if_needed(poisoned_token), Vec::<u8>::new());
+    assert_eq!(
+        empty_vec.corrupt_if_needed(poisoned_token),
+        Vec::<u8>::new()
+    );
 
     let data_vec = vec![10u8, 20u8, 30u8, 40u8];
     let corrupted_vec = data_vec.clone().corrupt_if_needed(poisoned_token);
-    assert_ne!(corrupted_vec, data_vec, "Vec<u8> failed to corrupt under poisoned token!");
+    assert_ne!(
+        corrupted_vec, data_vec,
+        "Vec<u8> failed to corrupt under poisoned token!"
+    );
 
     // 3. String: ASCII string corrupts
     let empty_str = String::new();
@@ -659,7 +725,10 @@ fn test_adversarial_task3_poisoned_corruptible_mathematical_edge_cases() {
 
     let ascii_str = "CleanPassword123".to_string();
     let corrupted_str = ascii_str.clone().corrupt_if_needed(poisoned_token);
-    assert_ne!(corrupted_str, ascii_str, "ASCII String failed to corrupt under poisoned token!");
+    assert_ne!(
+        corrupted_str, ascii_str,
+        "ASCII String failed to corrupt under poisoned token!"
+    );
 
     // Edge Case Discovery 1: UTF-8 character length vs byte length boundary
     // In String::corrupt_if_needed:
@@ -700,7 +769,10 @@ fn test_adversarial_task3_poisoned_corruptible_mathematical_edge_cases() {
 
     // However, for typical poisoned tokens where lower 32 bits != 0, u32 IS corrupted:
     let res_u32_normal = original_u32.corrupt_if_needed(poisoned_token);
-    assert_ne!(res_u32_normal, original_u32, "Normal poisoned token must mutate u32!");
+    assert_ne!(
+        res_u32_normal, original_u32,
+        "Normal poisoned token must mutate u32!"
+    );
 
     // Edge Case Discovery 3: f64 zero invariance under multiplicative corruption
     // In f64::corrupt_if_needed:
@@ -710,7 +782,8 @@ fn test_adversarial_task3_poisoned_corruptible_mathematical_edge_cases() {
     let zero_f64 = 0.0f64;
     let res_zero = zero_f64.corrupt_if_needed(poisoned_token);
     assert_eq!(
-        res_zero.to_bits(), zero_f64.to_bits(),
+        res_zero.to_bits(),
+        zero_f64.to_bits(),
         "EMPIRICAL FINDING: 0.0 is invariant under multiplicative f64 corruption!"
     );
 
@@ -723,7 +796,10 @@ fn test_adversarial_task3_poisoned_corruptible_mathematical_edge_cases() {
     // Non-zero normal floats ARE corrupted:
     let normal_f64 = 3.14159f64;
     let res_f64 = normal_f64.corrupt_if_needed(poisoned_token);
-    assert_ne!(res_f64, normal_f64, "Normal f64 must mutate under poisoned token!");
+    assert_ne!(
+        res_f64, normal_f64,
+        "Normal f64 must mutate under poisoned token!"
+    );
 }
 
 // ============================================================================
@@ -743,10 +819,16 @@ fn test_adversarial_task4_trapdoor_state_escape() {
     for &input in &test_inputs {
         let match_out = evolve_match_ref(input, 0x1234_5678);
         assert_ne!(match_out, 0, "Match output remained 0!");
-        assert_ne!(match_out, 0xDEAD_DEAD_DEAD_DEAD, "Match output remained 0xDEAD_DEAD_DEAD_DEAD!");
+        assert_ne!(
+            match_out, 0xDEAD_DEAD_DEAD_DEAD,
+            "Match output remained 0xDEAD_DEAD_DEAD_DEAD!"
+        );
 
         let mismatch_out = evolve_mismatch_ref(input);
         assert_ne!(mismatch_out, 0, "Mismatch output remained 0!");
-        assert_ne!(mismatch_out, 0xDEAD_DEAD_DEAD_DEAD, "Mismatch output remained 0xDEAD_DEAD_DEAD_DEAD!");
+        assert_ne!(
+            mismatch_out, 0xDEAD_DEAD_DEAD_DEAD,
+            "Mismatch output remained 0xDEAD_DEAD_DEAD_DEAD!"
+        );
     }
 }

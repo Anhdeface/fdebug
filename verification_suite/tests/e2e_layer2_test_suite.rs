@@ -1,9 +1,4 @@
-#![allow(
-    dead_code,
-    unused_imports,
-    unused_variables,
-    non_snake_case
-)]
+#![allow(dead_code, unused_imports, unused_variables, non_snake_case)]
 
 //! # End-to-End Layer 2 Test Suite (Opaque-Box Verification Track)
 //!
@@ -35,14 +30,12 @@ use fuckDebug::protector::seed_orchestrator::{
     get_dynamic_seed, get_dynamic_seed_u8, SeedOrchestrator,
 };
 use fuckDebug::protector::{
-    global_state, pe_integrity, setup_anti_debug, CoupledLogic,
-    DetectionSeverity, Protector, SecureVault, ShieldedExecution,
+    global_state, pe_integrity, setup_anti_debug, CoupledLogic, DetectionSeverity, Protector,
+    SecureVault, ShieldedExecution,
 };
 
 #[cfg(target_os = "windows")]
-use fuckDebug::protector::tiny_vm::{
-    encode_bytecode, vm_execute, SecureBuffer, TinyVm, VmOp,
-};
+use fuckDebug::protector::tiny_vm::{encode_bytecode, vm_execute, SecureBuffer, TinyVm, VmOp};
 
 use verification_suite::shims::hardware_entropy_shim;
 
@@ -162,8 +155,16 @@ mod tier1_feature_coverage {
         // Check 5: TinyVM physical opcodes must never be zero
         #[cfg(target_os = "windows")]
         {
-            assert_ne!(VmOp::op_exit(), 0, "Check 5a: VmOp exit opcode must be non-zero");
-            assert_ne!(VmOp::op_add(), 0, "Check 5b: VmOp add opcode must be non-zero");
+            assert_ne!(
+                VmOp::op_exit(),
+                0,
+                "Check 5a: VmOp exit opcode must be non-zero"
+            );
+            assert_ne!(
+                VmOp::op_add(),
+                0,
+                "Check 5b: VmOp add opcode must be non-zero"
+            );
         }
     }
 
@@ -184,15 +185,25 @@ mod tier1_feature_coverage {
         // Check 3: Simulated shard composition with perturbation delta alters output
         let delta = 0x5A5A5A5Au32;
         let perturbed_seed = ref_avalanche_mix(seed1 ^ delta);
-        assert_ne!(perturbed_seed, seed1, "Check 3: Perturbation delta must alter derived seed");
+        assert_ne!(
+            perturbed_seed, seed1,
+            "Check 3: Perturbation delta must alter derived seed"
+        );
 
         // Check 4: Dual perturbation with different nonces produces distinct results
         let delta2 = 0xA5A5A5A5u32;
         let perturbed_seed2 = ref_avalanche_mix(seed1 ^ delta2);
-        assert_ne!(perturbed_seed, perturbed_seed2, "Check 4: Asymmetric deltas must produce distinct results");
+        assert_ne!(
+            perturbed_seed, perturbed_seed2,
+            "Check 4: Asymmetric deltas must produce distinct results"
+        );
 
         // Check 5: Recomposed output retains full 32-bit diversity
-        assert_ne!(perturbed_seed ^ perturbed_seed2, 0, "Check 5: Outputs must not cancel out");
+        assert_ne!(
+            perturbed_seed ^ perturbed_seed2,
+            0,
+            "Check 5: Outputs must not cancel out"
+        );
     }
 
     /// Feature 3: Defect Reproduction: Zero-Sum Entropy Collapse Resistance
@@ -203,7 +214,11 @@ mod tier1_feature_coverage {
 
         // Check 1: Popcount of 32-bit seed is within healthy entropy bounds [4, 28]
         let ones = seed.count_ones();
-        assert!(ones >= 4 && ones <= 28, "Check 1: Popcount ({}) must be balanced in [4, 28]", ones);
+        assert!(
+            ones >= 4 && ones <= 28,
+            "Check 1: Popcount ({}) must be balanced in [4, 28]",
+            ones
+        );
 
         // Check 2: Lower 16-bit word has non-zero entropy
         let low_word = (seed & 0xFFFF) as u16;
@@ -219,7 +234,11 @@ mod tier1_feature_coverage {
 
         // Check 5: Consecutive queries maintain identical entropy distribution
         for _ in 0..50 {
-            assert_eq!(get_dynamic_seed().count_ones(), ones, "Check 5: Entropy popcount must be stable");
+            assert_eq!(
+                get_dynamic_seed().count_ones(),
+                ones,
+                "Check 5: Entropy popcount must be stable"
+            );
         }
     }
 
@@ -231,14 +250,21 @@ mod tier1_feature_coverage {
         let seed_u8 = get_dynamic_seed_u8();
 
         // Check 1: u8 seed is within valid non-empty byte representation
-        assert_eq!(seed_u8 as u32 & !0xFF, 0, "Check 1: u8 seed fits in 8-bit byte bounds");
+        assert_eq!(
+            seed_u8 as u32 & !0xFF,
+            0,
+            "Check 1: u8 seed fits in 8-bit byte bounds"
+        );
 
         // Check 2: Matches canonical 4-byte XOR fold of u32 seed
         let expected = ((seed_u32 & 0xFF)
             ^ ((seed_u32 >> 8) & 0xFF)
             ^ ((seed_u32 >> 16) & 0xFF)
             ^ ((seed_u32 >> 24) & 0xFF)) as u8;
-        assert_eq!(seed_u8, expected, "Check 2: u8 seed must match 4-byte projection of u32");
+        assert_eq!(
+            seed_u8, expected,
+            "Check 2: u8 seed must match 4-byte projection of u32"
+        );
 
         // Check 3: Parity preservation: popcount parity matches between u32 and u8
         assert_eq!(
@@ -252,7 +278,11 @@ mod tier1_feature_coverage {
 
         // Check 5: Repeated invocations yield identical results
         for _ in 0..20 {
-            assert_eq!(get_dynamic_seed_u8(), seed_u8, "Check 5: u8 seed must be idempotent");
+            assert_eq!(
+                get_dynamic_seed_u8(),
+                seed_u8,
+                "Check 5: u8 seed must be idempotent"
+            );
         }
     }
 
@@ -263,10 +293,17 @@ mod tier1_feature_coverage {
         // Check 1: Idempotency of reconstruct()
         let s1 = SeedOrchestrator::reconstruct();
         let s2 = SeedOrchestrator::reconstruct();
-        assert_eq!(s1, s2, "Check 1: SeedOrchestrator::reconstruct() must be idempotent");
+        assert_eq!(
+            s1, s2,
+            "Check 1: SeedOrchestrator::reconstruct() must be idempotent"
+        );
 
         // Check 2: get_dynamic_seed() matches reconstruct()
-        assert_eq!(get_dynamic_seed(), s1, "Check 2: get_dynamic_seed() must match reconstruct()");
+        assert_eq!(
+            get_dynamic_seed(),
+            s1,
+            "Check 2: get_dynamic_seed() must match reconstruct()"
+        );
 
         // Check 3: Performance of cached reads (< 100ns per read on average)
         let start = Instant::now();
@@ -286,11 +323,18 @@ mod tier1_feature_coverage {
         // Check 4: Cross-thread cache consistency
         let handle = thread::spawn(|| get_dynamic_seed());
         let thread_seed = handle.join().expect("Thread must complete");
-        assert_eq!(thread_seed, s1, "Check 4: Thread read must match main thread seed");
+        assert_eq!(
+            thread_seed, s1,
+            "Check 4: Thread read must match main thread seed"
+        );
 
         // Check 5: Stability across memory allocation churn
         let _garbage = vec![0u8; 1024 * 1024];
-        assert_eq!(get_dynamic_seed(), s1, "Check 5: Seed must survive heap churn");
+        assert_eq!(
+            get_dynamic_seed(),
+            s1,
+            "Check 5: Seed must survive heap churn"
+        );
     }
 
     /// Feature 6: Non-linear Multi-Source Shard Recomposition
@@ -304,16 +348,31 @@ mod tier1_feature_coverage {
 
         // Check 2: Recomposition is non-linear (differs from pure XOR sum with identity)
         let ref_mixed = ref_avalanche_mix(seed);
-        assert_ne!(ref_mixed, seed, "Check 2: Non-linear mix must differ from raw input");
+        assert_ne!(
+            ref_mixed, seed,
+            "Check 2: Non-linear mix must differ from raw input"
+        );
 
         // Check 3: Recomposition incorporates high bits
-        assert_ne!(seed & 0xFF000000, 0, "Check 3: High byte must contain non-zero bits");
+        assert_ne!(
+            seed & 0xFF000000,
+            0,
+            "Check 3: High byte must contain non-zero bits"
+        );
 
         // Check 4: Recomposition incorporates low bits
-        assert_ne!(seed & 0x000000FF, 0, "Check 4: Low byte must contain non-zero bits");
+        assert_ne!(
+            seed & 0x000000FF,
+            0,
+            "Check 4: Low byte must contain non-zero bits"
+        );
 
         // Check 5: Recomposition is deterministic across calls
-        assert_eq!(SeedOrchestrator::reconstruct(), seed, "Check 5: Recomposition must be deterministic");
+        assert_eq!(
+            SeedOrchestrator::reconstruct(),
+            seed,
+            "Check 5: Recomposition must be deterministic"
+        );
     }
 
     /// Feature 7: Bijective Fixed-Point-Free Key Derivation
@@ -324,7 +383,10 @@ mod tier1_feature_coverage {
 
         // Check 1: Derived key is non-identity
         let derived = ref_golden_ratio_derive(seed, 0, 0);
-        assert_ne!(derived, seed as u64, "Check 1: Derived key must differ from input seed");
+        assert_ne!(
+            derived, seed as u64,
+            "Check 1: Derived key must differ from input seed"
+        );
 
         // Check 2: Invertibility recovers base seed
         let inverted = ref_golden_ratio_invert(derived, 0, 0);
@@ -336,14 +398,22 @@ mod tier1_feature_coverage {
 
         // Check 3: Distinct seeds yield distinct derived keys (Injectivity)
         let derived_alt = ref_golden_ratio_derive(seed.wrapping_add(1), 0, 0);
-        assert_ne!(derived, derived_alt, "Check 3: Distinct seeds must produce distinct keys");
+        assert_ne!(
+            derived, derived_alt,
+            "Check 3: Distinct seeds must produce distinct keys"
+        );
 
         // Check 4: Round-trip bijectivity across multiple test vectors
         for offset in 1..=10u32 {
             let s = seed.wrapping_add(offset * 0x1010101);
             let k = ref_golden_ratio_derive(s, 0, 0);
             let inv = ref_golden_ratio_invert(k, 0, 0);
-            assert_eq!(inv, (s as u64) ^ 0x61C8864680B583EB, "Check 4: Round-trip must hold for offset {}", offset);
+            assert_eq!(
+                inv,
+                (s as u64) ^ 0x61C8864680B583EB,
+                "Check 4: Round-trip must hold for offset {}",
+                offset
+            );
         }
 
         // Check 5: Derived key is non-zero
@@ -364,7 +434,11 @@ mod tier1_feature_coverage {
 
         // Check 3: Projection consistency across 30 consecutive queries
         for _ in 0..30 {
-            assert_eq!(get_dynamic_seed_u8(), u8_seed, "Check 3: Projection must be consistent");
+            assert_eq!(
+                get_dynamic_seed_u8(),
+                u8_seed,
+                "Check 3: Projection must be consistent"
+            );
         }
 
         // Check 4: Integration with TinyVM VmOp auto_op opcodes
@@ -372,12 +446,18 @@ mod tier1_feature_coverage {
         {
             let op_add = VmOp::op_add();
             let op_sub = VmOp::op_sub();
-            assert_ne!(op_add, op_sub, "Check 4a: Opcodes with different bases must differ");
+            assert_ne!(
+                op_add, op_sub,
+                "Check 4a: Opcodes with different bases must differ"
+            );
             assert_ne!(op_add, 0, "Check 4b: Opcode must be non-zero");
         }
 
         // Check 5: u8 seed popcount is non-trivial
-        assert!(u8_seed.count_ones() >= 1, "Check 5: u8 seed must have at least 1 bit set");
+        assert!(
+            u8_seed.count_ones() >= 1,
+            "Check 5: u8 seed must have at least 1 bit set"
+        );
     }
 
     /// Feature 9: Thread-Safe Dynamic Token Re-seeding
@@ -427,7 +507,10 @@ mod tier1_feature_coverage {
 
         // Check 2: get_dynamic_seed returns u32
         let s: u32 = get_dynamic_seed();
-        assert_eq!(r, s, "Check 2: get_dynamic_seed() returns u32 matching reconstruct()");
+        assert_eq!(
+            r, s,
+            "Check 2: get_dynamic_seed() returns u32 matching reconstruct()"
+        );
 
         // Check 3: get_dynamic_seed_u8 returns u8
         let u: u8 = get_dynamic_seed_u8();
@@ -436,7 +519,10 @@ mod tier1_feature_coverage {
         // Check 4: Protector creation with dynamic seed
         let protector = Protector::new(s);
         let details = protector.get_detection_details();
-        assert_eq!(details.score, 0, "Check 4: Protector clean detection score is 0");
+        assert_eq!(
+            details.score, 0,
+            "Check 4: Protector clean detection score is 0"
+        );
 
         // Check 5: Re-exports from verification_suite match fuckDebug
         let vs_seed = verification_suite::protector::get_dynamic_seed();
@@ -450,28 +536,47 @@ mod tier1_feature_coverage {
         // Check 1: Murmur3 C1 modular inverse: (0x85EBCA6B * 0xA5CB9243) mod 2^32 == 1
         let c1 = 0x85EBCA6Bu32;
         let c1_inv = 0xA5CB9243u32;
-        assert_eq!(c1.wrapping_mul(c1_inv), 1, "Check 1: C1 modular inverse must equal 1 mod 2^32");
+        assert_eq!(
+            c1.wrapping_mul(c1_inv),
+            1,
+            "Check 1: C1 modular inverse must equal 1 mod 2^32"
+        );
 
         // Check 2: Murmur3 C2 modular inverse: (0xC2B2AE35 * 0x7ED1B41D) mod 2^32 == 1
         let c2 = 0xC2B2AE35u32;
         let c2_inv = 0x7ED1B41Du32;
-        assert_eq!(c2.wrapping_mul(c2_inv), 1, "Check 2: C2 modular inverse must equal 1 mod 2^32");
+        assert_eq!(
+            c2.wrapping_mul(c2_inv),
+            1,
+            "Check 2: C2 modular inverse must equal 1 mod 2^32"
+        );
 
         // Check 3: Golden Ratio 64-bit inverse: (0x9E3779B97F4A7C15 * 0xF1DE83E19937733D) mod 2^64 == 1
         let m64 = 0x9E3779B97F4A7C15u64;
         let m64_inv = 0xF1DE83E19937733Du64;
-        assert_eq!(m64.wrapping_mul(m64_inv), 1, "Check 3: M64 modular inverse must equal 1 mod 2^64");
+        assert_eq!(
+            m64.wrapping_mul(m64_inv),
+            1,
+            "Check 3: M64 modular inverse must equal 1 mod 2^64"
+        );
 
         // Check 4: Murmur3 reference round-trip bijectivity
         let test_val = get_dynamic_seed();
         let fwd = ref_avalanche_mix(test_val);
         let bwd = ref_inv_avalanche_mix(fwd);
-        assert_eq!(bwd, test_val, "Check 4: Murmur3 bijectivity round-trip holds");
+        assert_eq!(
+            bwd, test_val,
+            "Check 4: Murmur3 bijectivity round-trip holds"
+        );
 
         // Check 5: Golden ratio reference round-trip bijectivity
         let k_fwd = ref_golden_ratio_derive(test_val, 0, 0);
         let k_bwd = ref_golden_ratio_invert(k_fwd, 0, 0);
-        assert_eq!(k_bwd, (test_val as u64) ^ 0x61C8864680B583EB, "Check 5: Golden ratio bijectivity round-trip holds");
+        assert_eq!(
+            k_bwd,
+            (test_val as u64) ^ 0x61C8864680B583EB,
+            "Check 5: Golden ratio bijectivity round-trip holds"
+        );
     }
 
     /// Feature 12: Verus Non-Cancellation & Non-Degeneracy
@@ -495,13 +600,25 @@ mod tier1_feature_coverage {
         // Check 4: Poison seed contamination produces distinct non-zero key
         let poison = 0xDEADBEEFCAFEBABEu64;
         let key_poisoned = ref_golden_ratio_derive(seed, 0, poison);
-        assert_ne!(key_clean, key_poisoned, "Check 4a: Poisoned key must differ from clean key");
-        assert_ne!(key_poisoned, 0, "Check 4b: Poisoned key must not collapse to 0");
+        assert_ne!(
+            key_clean, key_poisoned,
+            "Check 4a: Poisoned key must differ from clean key"
+        );
+        assert_ne!(
+            key_poisoned, 0,
+            "Check 4b: Poisoned key must not collapse to 0"
+        );
 
         // Check 5: Simultaneous score and poison do not cancel out
         let key_both = ref_golden_ratio_derive(seed, 50, poison);
-        assert_ne!(key_both, key_clean, "Check 5a: Combined perturbation must not cancel to clean key");
-        assert_ne!(key_both, key_poisoned, "Check 5b: Combined perturbation must not cancel to poison key");
+        assert_ne!(
+            key_both, key_clean,
+            "Check 5a: Combined perturbation must not cancel to clean key"
+        );
+        assert_ne!(
+            key_both, key_poisoned,
+            "Check 5b: Combined perturbation must not cancel to poison key"
+        );
     }
 
     /// Feature 13: Bolero SAC Bit Diffusion Harness
@@ -516,24 +633,41 @@ mod tier1_feature_coverage {
         // Check 1: Single bit flip at bit 0 produces >= 8 bit changes (25% threshold)
         let flip_0 = ref_avalanche_mix(seed ^ (1 << 0));
         let diff_0 = (base_mix ^ flip_0).count_ones() as usize;
-        assert!(diff_0 >= 8, "Check 1: Bit 0 flip must produce >= 8 bit changes (got {})", diff_0);
+        assert!(
+            diff_0 >= 8,
+            "Check 1: Bit 0 flip must produce >= 8 bit changes (got {})",
+            diff_0
+        );
 
         // Check 2: Single bit flip at bit 15 produces >= 8 bit changes
         let flip_15 = ref_avalanche_mix(seed ^ (1 << 15));
         let diff_15 = (base_mix ^ flip_15).count_ones() as usize;
-        assert!(diff_15 >= 8, "Check 2: Bit 15 flip must produce >= 8 bit changes (got {})", diff_15);
+        assert!(
+            diff_15 >= 8,
+            "Check 2: Bit 15 flip must produce >= 8 bit changes (got {})",
+            diff_15
+        );
 
         // Check 3: Single bit flip at bit 31 produces >= 8 bit changes
         let flip_31 = ref_avalanche_mix(seed ^ (1 << 31));
         let diff_31 = (base_mix ^ flip_31).count_ones() as usize;
-        assert!(diff_31 >= 8, "Check 3: Bit 31 flip must produce >= 8 bit changes (got {})", diff_31);
+        assert!(
+            diff_31 >= 8,
+            "Check 3: Bit 31 flip must produce >= 8 bit changes (got {})",
+            diff_31
+        );
 
         // Check 4: Sweep all 32 bit positions and compute average diffusion
         for bit in 0..32 {
             let flipped = ref_avalanche_mix(seed ^ (1 << bit));
             let diff = (base_mix ^ flipped).count_ones() as usize;
             total_bit_flips += diff;
-            assert!(diff >= 6, "Bit {} flip produced inadequate diffusion ({})", bit, diff);
+            assert!(
+                diff >= 6,
+                "Bit {} flip produced inadequate diffusion ({})",
+                bit,
+                diff
+            );
         }
         let mean_diffusion = total_bit_flips as f64 / 32.0;
         assert!(
@@ -543,7 +677,11 @@ mod tier1_feature_coverage {
         );
 
         // Check 5: None of the 32 flipped outputs equals the original
-        assert_ne!(base_mix ^ flip_0, 0, "Check 5: No bit flip can result in identity");
+        assert_ne!(
+            base_mix ^ flip_0,
+            0,
+            "Check 5: No bit flip can result in identity"
+        );
     }
 
     /// Feature 14: Bolero Differential Non-Cancellation
@@ -556,25 +694,44 @@ mod tier1_feature_coverage {
         let delta = 0x12345678u32;
         let out1 = ref_avalanche_mix(seed);
         let out2 = ref_avalanche_mix(seed ^ delta);
-        assert_ne!(out1 ^ out2, 0, "Check 1: Non-zero delta must produce non-zero difference");
+        assert_ne!(
+            out1 ^ out2,
+            0,
+            "Check 1: Non-zero delta must produce non-zero difference"
+        );
 
         // Check 2: Dual delta asymmetry: derive(seed ^ d1) != derive(seed ^ d2)
         let delta_alt = 0x87654321u32;
         let out3 = ref_avalanche_mix(seed ^ delta_alt);
-        assert_ne!(out2, out3, "Check 2: Distinct deltas must yield distinct outputs");
+        assert_ne!(
+            out2, out3,
+            "Check 2: Distinct deltas must yield distinct outputs"
+        );
 
         // Check 3: Output delta does not equal input delta (non-linear transformation)
-        assert_ne!(out1 ^ out2, delta, "Check 3: Output difference must not equal input difference");
+        assert_ne!(
+            out1 ^ out2,
+            delta,
+            "Check 3: Output difference must not equal input difference"
+        );
 
         // Check 4: Higher-order bit delta propagates to lower bits
         let high_delta = 0x80000000u32;
         let out_high = ref_avalanche_mix(seed ^ high_delta);
-        assert_ne!((out1 ^ out_high) & 0xFFFF, 0, "Check 4: High bit flip must diffuse into low bits");
+        assert_ne!(
+            (out1 ^ out_high) & 0xFFFF,
+            0,
+            "Check 4: High bit flip must diffuse into low bits"
+        );
 
         // Check 5: Lower-order bit delta propagates to high bits
         let low_delta = 0x00000001u32;
         let out_low = ref_avalanche_mix(seed ^ low_delta);
-        assert_ne!((out1 ^ out_low) & 0xFFFF0000, 0, "Check 5: Low bit flip must diffuse into high bits");
+        assert_ne!(
+            (out1 ^ out_low) & 0xFFFF0000,
+            0,
+            "Check 5: Low bit flip must diffuse into high bits"
+        );
     }
 
     /// Feature 15: Bolero Concurrent Re-entrancy
@@ -593,13 +750,25 @@ mod tier1_feature_coverage {
         }
 
         // Check 1: Re-entrant depth 1
-        assert_eq!(nested_reconstruct(1), get_dynamic_seed(), "Check 1: Depth 1 re-entrancy");
+        assert_eq!(
+            nested_reconstruct(1),
+            get_dynamic_seed(),
+            "Check 1: Depth 1 re-entrancy"
+        );
 
         // Check 2: Re-entrant depth 5
-        assert_eq!(nested_reconstruct(5), get_dynamic_seed(), "Check 2: Depth 5 re-entrancy");
+        assert_eq!(
+            nested_reconstruct(5),
+            get_dynamic_seed(),
+            "Check 2: Depth 5 re-entrancy"
+        );
 
         // Check 3: Re-entrant depth 10
-        assert_eq!(nested_reconstruct(10), get_dynamic_seed(), "Check 3: Depth 10 re-entrancy");
+        assert_eq!(
+            nested_reconstruct(10),
+            get_dynamic_seed(),
+            "Check 3: Depth 10 re-entrancy"
+        );
 
         // Check 4: Interleaved u32 and u8 re-entrancy
         for _ in 0..10 {
@@ -628,11 +797,21 @@ mod tier1_feature_coverage {
             black_box(get_dynamic_seed_u8());
         }
         let dur = t0.elapsed();
-        assert!(dur.as_millis() < 10, "Check 2: 1,000 evaluations must complete in < 10ms (took {:?})", dur);
+        assert!(
+            dur.as_millis() < 10,
+            "Check 2: 1,000 evaluations must complete in < 10ms (took {:?})",
+            dur
+        );
 
         // Check 3: Postcondition soundness: u8 seed matches byte fold projection
-        let expected_u8 = ((seed & 0xFF) ^ ((seed >> 8) & 0xFF) ^ ((seed >> 16) & 0xFF) ^ ((seed >> 24) & 0xFF)) as u8;
-        assert_eq!(get_dynamic_seed_u8(), expected_u8, "Check 3: Postcondition invariant holds");
+        let expected_u8 =
+            ((seed & 0xFF) ^ ((seed >> 8) & 0xFF) ^ ((seed >> 16) & 0xFF) ^ ((seed >> 24) & 0xFF))
+                as u8;
+        assert_eq!(
+            get_dynamic_seed_u8(),
+            expected_u8,
+            "Check 3: Postcondition invariant holds"
+        );
 
         // Check 4: Determinism: zero variance under repeated queries
         let sample1 = get_dynamic_seed();
@@ -651,13 +830,19 @@ mod tier1_feature_coverage {
         let p1 = Path::new(r"D:\Documents\fdebug\docs\ARCHITECTURE_LAYER5.md");
         assert!(p1.exists(), "Check 1: ARCHITECTURE_LAYER5.md must exist");
         let meta1 = fs::metadata(p1).expect("Metadata 1");
-        assert!(meta1.len() > 500, "ARCHITECTURE_LAYER5.md must be non-empty");
+        assert!(
+            meta1.len() > 500,
+            "ARCHITECTURE_LAYER5.md must be non-empty"
+        );
 
         // Check 2: docs/reference_guide_NEW.md exists and is non-empty
         let p2 = Path::new(r"D:\Documents\fdebug\docs\reference_guide_NEW.md");
         assert!(p2.exists(), "Check 2: reference_guide_NEW.md must exist");
         let meta2 = fs::metadata(p2).expect("Metadata 2");
-        assert!(meta2.len() > 500, "reference_guide_NEW.md must be non-empty");
+        assert!(
+            meta2.len() > 500,
+            "reference_guide_NEW.md must be non-empty"
+        );
 
         // Check 3: docs/BUILD_GUIDE.md exists and is non-empty
         let p3 = Path::new(r"D:\Documents\fdebug\docs\BUILD_GUIDE.md");
@@ -703,15 +888,30 @@ mod tier1_feature_coverage {
         }
 
         // Check 3: Visual Badge Formats preserved
-        assert!(content.contains("https://img.shields.io/badge/dynamic/toml"), "Check 3a: Version badge present");
-        assert!(content.contains("https://img.shields.io/crates/v/fuckDebug.svg"), "Check 3b: Crates.io badge present");
-        assert!(content.contains("https://img.shields.io/badge/License-MIT-yellow.svg"), "Check 3c: License badge present");
+        assert!(
+            content.contains("https://img.shields.io/badge/dynamic/toml"),
+            "Check 3a: Version badge present"
+        );
+        assert!(
+            content.contains("https://img.shields.io/crates/v/fuckDebug.svg"),
+            "Check 3b: Crates.io badge present"
+        );
+        assert!(
+            content.contains("https://img.shields.io/badge/License-MIT-yellow.svg"),
+            "Check 3c: License badge present"
+        );
 
         // Check 4: 5-Layer Concentric ASCII Diagram present
-        assert!(content.contains("Layer 2: Seed Orchestration & MurmurHash3 Key Derivation"), "Check 4: ASCII Diagram mentions Layer 2");
+        assert!(
+            content.contains("Layer 2: Seed Orchestration & MurmurHash3 Key Derivation"),
+            "Check 4: ASCII Diagram mentions Layer 2"
+        );
 
         // Check 5: Module structure references seed_orchestrator.rs
-        assert!(content.contains("seed_orchestrator.rs"), "Check 5: Module structure references seed_orchestrator");
+        assert!(
+            content.contains("seed_orchestrator.rs"),
+            "Check 5: Module structure references seed_orchestrator"
+        );
     }
 
     /// Feature 19: E2E Testing Suite Integrity
@@ -725,12 +925,20 @@ mod tier1_feature_coverage {
 
         // Check 2: Mutating state inside guard
         global_state::POISON_SEED.store(initial_poison ^ 0x12345678, Ordering::SeqCst);
-        assert_eq!(global_state::POISON_SEED.load(Ordering::SeqCst), initial_poison ^ 0x12345678, "Check 2: State mutation works");
+        assert_eq!(
+            global_state::POISON_SEED.load(Ordering::SeqCst),
+            initial_poison ^ 0x12345678,
+            "Check 2: State mutation works"
+        );
 
         // Check 3: Dropping guard restores state
         drop(_guard);
         let _guard2 = GlobalStateRestoreGuard::acquire();
-        assert_eq!(global_state::POISON_SEED.load(Ordering::SeqCst), initial_poison, "Check 3: State restored after guard drop");
+        assert_eq!(
+            global_state::POISON_SEED.load(Ordering::SeqCst),
+            initial_poison,
+            "Check 3: State restored after guard drop"
+        );
 
         // Check 4: Seed remains uncorrupted across guard cycles
         assert_ne!(get_dynamic_seed(), 0, "Check 4: Seed remains healthy");
@@ -750,7 +958,10 @@ mod tier1_feature_coverage {
         for i in 0..10_000 {
             let s = get_dynamic_seed();
             if s != expected_seed {
-                panic!("Check 1 failed: Seed drifted on iteration {}: got {:#X}", i, s);
+                panic!(
+                    "Check 1 failed: Seed drifted on iteration {}: got {:#X}",
+                    i, s
+                );
             }
         }
 
@@ -758,18 +969,29 @@ mod tier1_feature_coverage {
         for i in 0..10_000 {
             let u = get_dynamic_seed_u8();
             if u != expected_u8 {
-                panic!("Check 2 failed: u8 seed drifted on iteration {}: got {:#X}", i, u);
+                panic!(
+                    "Check 2 failed: u8 seed drifted on iteration {}: got {:#X}",
+                    i, u
+                );
             }
         }
 
         // Check 3: Interleaved reconstruct calls
         for _ in 0..1_000 {
-            assert_eq!(SeedOrchestrator::reconstruct(), expected_seed, "Check 3: reconstruct() stability");
+            assert_eq!(
+                SeedOrchestrator::reconstruct(),
+                expected_seed,
+                "Check 3: reconstruct() stability"
+            );
         }
 
         // Check 4: Memory barrier and fence validation
         std::sync::atomic::compiler_fence(Ordering::SeqCst);
-        assert_eq!(get_dynamic_seed(), expected_seed, "Check 4: Post-fence consistency");
+        assert_eq!(
+            get_dynamic_seed(),
+            expected_seed,
+            "Check 4: Post-fence consistency"
+        );
 
         // Check 5: Complete pass without panic
         assert!(true, "Check 5: Adversarial stress loop passed 100%");
@@ -787,7 +1009,11 @@ mod tier2_boundary_corner_cases {
     #[test]
     fn test_tier2_b01_zero_and_minimal_entropy_boundaries() {
         // Check 1: Zero seed input to Murmur3 finalizer
-        assert_eq!(ref_avalanche_mix(0), 0, "Check 1: Murmur3 fmix32(0) == 0 (fixed point)");
+        assert_eq!(
+            ref_avalanche_mix(0),
+            0,
+            "Check 1: Murmur3 fmix32(0) == 0 (fixed point)"
+        );
 
         // Check 2: Minimal input 1
         let out_1 = ref_avalanche_mix(1);
@@ -804,7 +1030,11 @@ mod tier2_boundary_corner_cases {
 
         // Check 5: Golden ratio inversion recovers seed 1
         let inv_0 = ref_golden_ratio_invert(k0, 0, 0);
-        assert_eq!(inv_0, 1u64 ^ 0x61C8864680B583EB, "Check 5: Inversion recovers base");
+        assert_eq!(
+            inv_0,
+            1u64 ^ 0x61C8864680B583EB,
+            "Check 5: Inversion recovers base"
+        );
     }
 
     /// Boundary 2: Maximal Value and High-Bit Boundaries
@@ -813,7 +1043,10 @@ mod tier2_boundary_corner_cases {
         // Check 1: u32::MAX boundary input
         let max_u32 = u32::MAX;
         let out_max = ref_avalanche_mix(max_u32);
-        assert_ne!(out_max, max_u32, "Check 1a: fmix32(u32::MAX) must not be identity");
+        assert_ne!(
+            out_max, max_u32,
+            "Check 1a: fmix32(u32::MAX) must not be identity"
+        );
         assert_ne!(out_max, 0, "Check 1b: fmix32(u32::MAX) must not be zero");
 
         // Check 2: Highest sign bit 0x80000000
@@ -828,11 +1061,18 @@ mod tier2_boundary_corner_cases {
 
         // Check 4: Wrapping multiplication does not overflow panic
         let derived_max = ref_golden_ratio_derive(max_u32, 100, u64::MAX);
-        assert_ne!(derived_max, 0, "Check 4: Max boundary derivation must not panic or collapse");
+        assert_ne!(
+            derived_max, 0,
+            "Check 4: Max boundary derivation must not panic or collapse"
+        );
 
         // Check 5: Inversion on max boundary recovers base
         let inv_max = ref_golden_ratio_invert(derived_max, 100, u64::MAX);
-        assert_eq!(inv_max, (max_u32 as u64) ^ 0x61C8864680B583EB, "Check 5: Max boundary inversion");
+        assert_eq!(
+            inv_max,
+            (max_u32 as u64) ^ 0x61C8864680B583EB,
+            "Check 5: Max boundary inversion"
+        );
     }
 
     /// Boundary 3: Alternating Bitvector Patterns
@@ -865,21 +1105,33 @@ mod tier2_boundary_corner_cases {
     /// Boundary 4: Single Bit Polar Extremes
     #[test]
     fn test_tier2_b04_single_bit_polar_extremes() {
-        let single_bits = [
-            1u32 << 0,
-            1u32 << 7,
-            1u32 << 15,
-            1u32 << 23,
-            1u32 << 31,
-        ];
+        let single_bits = [1u32 << 0, 1u32 << 7, 1u32 << 15, 1u32 << 23, 1u32 << 31];
 
         // Checks 1..5: Each single-bit input produces non-zero, non-identity output with >= 6 bits set
         for (i, &bit_mask) in single_bits.iter().enumerate() {
             let out = ref_avalanche_mix(bit_mask);
-            assert_ne!(out, bit_mask, "Check {}: Single bit {:#X} must not map to identity", i + 1, bit_mask);
-            assert_ne!(out, 0, "Check {}: Single bit {:#X} must not map to 0", i + 1, bit_mask);
+            assert_ne!(
+                out,
+                bit_mask,
+                "Check {}: Single bit {:#X} must not map to identity",
+                i + 1,
+                bit_mask
+            );
+            assert_ne!(
+                out,
+                0,
+                "Check {}: Single bit {:#X} must not map to 0",
+                i + 1,
+                bit_mask
+            );
             let pop = out.count_ones();
-            assert!(pop >= 6, "Check {}: Single bit {:#X} output popcount too low ({})", i + 1, bit_mask, pop);
+            assert!(
+                pop >= 6,
+                "Check {}: Single bit {:#X} output popcount too low ({})",
+                i + 1,
+                bit_mask,
+                pop
+            );
         }
     }
 
@@ -888,12 +1140,17 @@ mod tier2_boundary_corner_cases {
     fn test_tier2_b05_u8_projection_extremes_and_byte_boundaries() {
         // Check 1: 0x000000FF isolated low byte
         let s_ff = 0x000000FFu32;
-        let u_ff = ((s_ff & 0xFF) ^ ((s_ff >> 8) & 0xFF) ^ ((s_ff >> 16) & 0xFF) ^ ((s_ff >> 24) & 0xFF)) as u8;
+        let u_ff =
+            ((s_ff & 0xFF) ^ ((s_ff >> 8) & 0xFF) ^ ((s_ff >> 16) & 0xFF) ^ ((s_ff >> 24) & 0xFF))
+                as u8;
         assert_eq!(u_ff, 0xFF, "Check 1: Low byte isolated matches 0xFF");
 
         // Check 2: 0x0000FF00 second byte
         let s_ff00 = 0x0000FF00u32;
-        let u_ff00 = ((s_ff00 & 0xFF) ^ ((s_ff00 >> 8) & 0xFF) ^ ((s_ff00 >> 16) & 0xFF) ^ ((s_ff00 >> 24) & 0xFF)) as u8;
+        let u_ff00 = ((s_ff00 & 0xFF)
+            ^ ((s_ff00 >> 8) & 0xFF)
+            ^ ((s_ff00 >> 16) & 0xFF)
+            ^ ((s_ff00 >> 24) & 0xFF)) as u8;
         assert_eq!(u_ff00, 0xFF, "Check 2: Second byte isolated matches 0xFF");
 
         // Check 3: Symmetric byte pair cancellation demonstration
@@ -907,7 +1164,11 @@ mod tier2_boundary_corner_cases {
         assert_eq!(u_high, 0xFF, "Check 4: High byte matches 0xFF");
 
         // Check 5: Live u8 projection is non-zero
-        assert_ne!(get_dynamic_seed_u8(), 0, "Check 5: Live u8 seed must be non-zero");
+        assert_ne!(
+            get_dynamic_seed_u8(),
+            0,
+            "Check 5: Live u8 seed must be non-zero"
+        );
     }
 
     /// Boundary 6: Concurrency Stress Burst Boundaries (16 Threads)
@@ -939,8 +1200,18 @@ mod tier2_boundary_corner_cases {
         for (i, h) in handles.into_iter().enumerate() {
             let (xor_val, s, u) = h.join().expect("Burst thread must finish");
             if i < 5 {
-                assert_eq!(s, expected_seed, "Check {}: Seed stability under 16-thread burst", i + 1);
-                assert_eq!(u, expected_u8, "Check {}: u8 stability under 16-thread burst", i + 1);
+                assert_eq!(
+                    s,
+                    expected_seed,
+                    "Check {}: Seed stability under 16-thread burst",
+                    i + 1
+                );
+                assert_eq!(
+                    u,
+                    expected_u8,
+                    "Check {}: u8 stability under 16-thread burst",
+                    i + 1
+                );
             }
         }
     }
@@ -963,21 +1234,33 @@ mod tier2_boundary_corner_cases {
         #[cfg(target_os = "windows")]
         {
             let buf_256 = SecureBuffer::<256>::new();
-            assert_eq!(buf_256.len(), 256, "Check 3: 256-byte SecureBuffer allocated");
+            assert_eq!(
+                buf_256.len(),
+                256,
+                "Check 3: 256-byte SecureBuffer allocated"
+            );
         }
 
         // Check 4: 1024-byte SecureBuffer
         #[cfg(target_os = "windows")]
         {
             let buf_1024 = SecureBuffer::<1024>::new();
-            assert_eq!(buf_1024.len(), 1024, "Check 4: 1024-byte SecureBuffer allocated");
+            assert_eq!(
+                buf_1024.len(),
+                1024,
+                "Check 4: 1024-byte SecureBuffer allocated"
+            );
         }
 
         // Check 5: 4096-byte SecureBuffer (page size)
         #[cfg(target_os = "windows")]
         {
             let buf_4096 = SecureBuffer::<4096>::new();
-            assert_eq!(buf_4096.len(), 4096, "Check 5: 4096-byte page size SecureBuffer allocated");
+            assert_eq!(
+                buf_4096.len(),
+                4096,
+                "Check 5: 4096-byte page size SecureBuffer allocated"
+            );
         }
     }
 
@@ -996,19 +1279,39 @@ mod tier2_boundary_corner_cases {
         }
 
         // Check 1: Depth 10
-        assert_eq!(deep_recursion(0, 10), get_dynamic_seed(), "Check 1: Depth 10");
+        assert_eq!(
+            deep_recursion(0, 10),
+            get_dynamic_seed(),
+            "Check 1: Depth 10"
+        );
 
         // Check 2: Depth 25
-        assert_eq!(deep_recursion(0, 25), get_dynamic_seed(), "Check 2: Depth 25");
+        assert_eq!(
+            deep_recursion(0, 25),
+            get_dynamic_seed(),
+            "Check 2: Depth 25"
+        );
 
         // Check 3: Depth 50
-        assert_eq!(deep_recursion(0, 50), get_dynamic_seed(), "Check 3: Depth 50");
+        assert_eq!(
+            deep_recursion(0, 50),
+            get_dynamic_seed(),
+            "Check 3: Depth 50"
+        );
 
         // Check 4: Depth 75
-        assert_eq!(deep_recursion(0, 75), get_dynamic_seed(), "Check 4: Depth 75");
+        assert_eq!(
+            deep_recursion(0, 75),
+            get_dynamic_seed(),
+            "Check 4: Depth 75"
+        );
 
         // Check 5: Depth 100
-        assert_eq!(deep_recursion(0, 100), get_dynamic_seed(), "Check 5: Depth 100 completes without overflow");
+        assert_eq!(
+            deep_recursion(0, 100),
+            get_dynamic_seed(),
+            "Check 5: Depth 100 completes without overflow"
+        );
     }
 
     /// Boundary 9: Suspicion Score Threshold Transitions (0, 49, 50, 100, 101)
@@ -1087,13 +1390,19 @@ mod tier3_cross_feature_interactions {
 
             // Check 2: TinyVM creation initializes key
             let vm = TinyVm::new(seed as u64);
-            assert_eq!(vm.key, seed as u64, "Check 2: TinyVm initialized with dynamic seed");
+            assert_eq!(
+                vm.key, seed as u64,
+                "Check 2: TinyVm initialized with dynamic seed"
+            );
 
             // Check 3: TinyVm initial SP is 0
             assert_eq!(vm.sp, 0, "Check 3: TinyVm initial SP is 0");
 
             // Check 4: TinyVm initial accumulator is 0
-            assert_eq!(vm.accumulator, 0, "Check 4: TinyVm initial accumulator is 0");
+            assert_eq!(
+                vm.accumulator, 0,
+                "Check 4: TinyVm initial accumulator is 0"
+            );
 
             // Check 5: VM Op codes are defined and valid
             assert_ne!(VmOp::op_exit(), 0, "Check 5: Exit op code valid");
@@ -1110,7 +1419,11 @@ mod tier3_cross_feature_interactions {
 
             // Allocate SecureBuffer and populate with secret data
             let mut buf = SecureBuffer::<64>::new();
-            assert_eq!(buf.len(), 64, "Check 2: SecureBuffer allocated with 64 bytes");
+            assert_eq!(
+                buf.len(),
+                64,
+                "Check 2: SecureBuffer allocated with 64 bytes"
+            );
 
             // Write secret byte sequence
             unsafe {
@@ -1123,10 +1436,17 @@ mod tier3_cross_feature_interactions {
 
             // Check 4: Allocation of new buffer does not retain secret
             let buf2 = SecureBuffer::<64>::new();
-            assert_ne!(buf2[0], 0xAA, "Check 4: Reallocated buffer does not leak secret bytes");
+            assert_ne!(
+                buf2[0], 0xAA,
+                "Check 4: Reallocated buffer does not leak secret bytes"
+            );
 
             // Check 5: Seed remains uncorrupted after SecureBuffer deallocation
-            assert_eq!(get_dynamic_seed(), seed, "Check 5: Dynamic seed preserved after buffer drop");
+            assert_eq!(
+                get_dynamic_seed(),
+                seed,
+                "Check 5: Dynamic seed preserved after buffer drop"
+            );
         }
     }
 
@@ -1170,7 +1490,11 @@ mod tier3_cross_feature_interactions {
 
         // Check 3: Inverting base key recovers clean seed representation
         let recovered = ref_golden_ratio_invert(base_key, 0, 0);
-        assert_eq!(recovered, (seed as u64) ^ 0x61C8864680B583EB, "Check 3: Clean recovery");
+        assert_eq!(
+            recovered,
+            (seed as u64) ^ 0x61C8864680B583EB,
+            "Check 3: Clean recovery"
+        );
 
         // Check 4: Suspicion elevation dynamically alters transformation key
         let poisoned_key = ref_golden_ratio_derive(seed, 60, 0);
@@ -1178,7 +1502,11 @@ mod tier3_cross_feature_interactions {
 
         // Check 5: Inverting poisoned key with score 60 recovers base representation
         let recovered_poisoned = ref_golden_ratio_invert(poisoned_key, 60, 0);
-        assert_eq!(recovered_poisoned, (seed as u64) ^ 0x61C8864680B583EB, "Check 5: Invert poisoned key");
+        assert_eq!(
+            recovered_poisoned,
+            (seed as u64) ^ 0x61C8864680B583EB,
+            "Check 5: Invert poisoned key"
+        );
     }
 
     /// Pairwise 5: Seed Orchestrator + SecureVault Data Access
@@ -1202,7 +1530,11 @@ mod tier3_cross_feature_interactions {
 
         // Verify tampering key produces garbage
         let bad_key = key.wrapping_add(1);
-        assert_ne!(masked ^ bad_key, secret_val, "Check 4: Bad key produces garbage");
+        assert_ne!(
+            masked ^ bad_key,
+            secret_val,
+            "Check 4: Bad key produces garbage"
+        );
 
         // Check 5: Master seed unchanged
         assert_eq!(get_dynamic_seed(), seed, "Check 5: Seed unchanged");
@@ -1252,7 +1584,10 @@ mod tier3_cross_feature_interactions {
 
         // Check 2: Seed after heartbeat is identical (no drift)
         let seed_after = get_dynamic_seed();
-        assert_eq!(seed_before, seed_after, "Check 2: Seed preserved after heartbeat");
+        assert_eq!(
+            seed_before, seed_after,
+            "Check 2: Seed preserved after heartbeat"
+        );
 
         // Check 3: PE text section hash valid
         let pe_hash = pe_integrity::get_text_section_hash();
@@ -1261,7 +1596,12 @@ mod tier3_cross_feature_interactions {
         // Check 4: Multiple heartbeats maintain stability
         for count in 2..=5 {
             pe_integrity::heartbeat_check(count);
-            assert_eq!(get_dynamic_seed(), seed_before, "Check 4: Seed stable at heartbeat {}", count);
+            assert_eq!(
+                get_dynamic_seed(),
+                seed_before,
+                "Check 4: Seed stable at heartbeat {}",
+                count
+            );
         }
 
         // Check 5: u8 seed preserved
@@ -1281,7 +1621,11 @@ mod tier3_cross_feature_interactions {
             assert_ne!(hw, 0, "Check 2: Hardware entropy query non-zero");
 
             // Check 3: Seed is cached and does not drift upon subsequent hardware entropy query
-            assert_eq!(get_dynamic_seed(), seed, "Check 3: Seed unchanged after hardware query");
+            assert_eq!(
+                get_dynamic_seed(),
+                seed,
+                "Check 3: Seed unchanged after hardware query"
+            );
 
             // Check 4: Hardware entropy is deterministic across consecutive calls
             let hw2 = hardware_entropy_shim::get_hardware_entropy();
@@ -1307,11 +1651,18 @@ mod tier3_cross_feature_interactions {
         global_state::add_suspicion(DetectionSeverity::Critical);
         global_state::add_suspicion(DetectionSeverity::Critical);
         let score = global_state::get_suspicion_score();
-        assert!(score >= 50, "Check 1: Suspicion score elevated past threshold (got {})", score);
+        assert!(
+            score >= 50,
+            "Check 1: Suspicion score elevated past threshold (got {})",
+            score
+        );
 
         // Check 2: Key under elevated suspicion is poisoned
         let key_poisoned = ref_golden_ratio_derive(seed, score, 0);
-        assert_ne!(key_clean, key_poisoned, "Check 2: Key poisoned under suspicion");
+        assert_ne!(
+            key_clean, key_poisoned,
+            "Check 2: Key poisoned under suspicion"
+        );
 
         // Check 3: Master seed itself remains cached and uncorrupted
         assert_eq!(get_dynamic_seed(), seed, "Check 3: Master seed intact");
@@ -1322,7 +1673,11 @@ mod tier3_cross_feature_interactions {
         // Check 5: Dropping guard restores clean score
         drop(_guard);
         let _guard2 = GlobalStateRestoreGuard::acquire();
-        assert_eq!(global_state::get_suspicion_score(), 0, "Check 5: Clean score restored");
+        assert_eq!(
+            global_state::get_suspicion_score(),
+            0,
+            "Check 5: Clean score restored"
+        );
     }
 
     /// Pairwise 10: Seed Orchestrator + Concurrent Multi-Thread Vault
@@ -1342,7 +1697,11 @@ mod tier3_cross_feature_interactions {
                 let key = ref_golden_ratio_derive(seed, 0, 0);
                 let encrypted = secret ^ key;
                 let decrypted = encrypted ^ key;
-                assert_eq!(decrypted, secret, "Thread {} vault round-trip mismatch", thread_id);
+                assert_eq!(
+                    decrypted, secret,
+                    "Thread {} vault round-trip mismatch",
+                    thread_id
+                );
                 decrypted
             }));
         }
@@ -1350,7 +1709,13 @@ mod tier3_cross_feature_interactions {
         // Checks 1..4: All threads decrypted correctly
         for (i, h) in handles.into_iter().enumerate() {
             let val = h.join().expect("Vault thread failed");
-            assert_eq!(val, 0xFEEDFACE00000000u64 ^ (i as u64), "Check {}: Thread {} result correct", i + 1, i);
+            assert_eq!(
+                val,
+                0xFEEDFACE00000000u64 ^ (i as u64),
+                "Check {}: Thread {} result correct",
+                i + 1,
+                i
+            );
         }
 
         // Check 5: Master seed verified
@@ -1378,8 +1743,14 @@ mod tier4_real_world_application_scenarios {
         // Step 2: Initialize Protector instance
         let protector = Protector::new(seed);
         let details = protector.get_detection_details();
-        assert_eq!(details.score, 0, "Step 2: Clean startup suspicion score is 0");
-        assert!(!details.is_debugged, "Step 2b: Process is not flagged as debugged");
+        assert_eq!(
+            details.score, 0,
+            "Step 2: Clean startup suspicion score is 0"
+        );
+        assert!(
+            !details.is_debugged,
+            "Step 2b: Process is not flagged as debugged"
+        );
 
         // Step 3: Encrypt application data payload
         let plaintext = b"CONFIDENTIAL_FINANCIAL_RECORD_PAYLOAD_2026";
@@ -1388,18 +1759,27 @@ mod tier4_real_world_application_scenarios {
         for b in &mut ciphertext {
             *b ^= (key & 0xFF) as u8;
         }
-        assert_ne!(&ciphertext[..], &plaintext[..], "Step 3: Ciphertext differs from plaintext");
+        assert_ne!(
+            &ciphertext[..],
+            &plaintext[..],
+            "Step 3: Ciphertext differs from plaintext"
+        );
 
         // Step 4: Decrypt application data payload
         let mut decrypted = ciphertext.clone();
         for b in &mut decrypted {
             *b ^= (key & 0xFF) as u8;
         }
-        assert_eq!(&decrypted[..], &plaintext[..], "Step 4: Decrypted matches plaintext exactly");
+        assert_eq!(
+            &decrypted[..],
+            &plaintext[..],
+            "Step 4: Decrypted matches plaintext exactly"
+        );
 
         // Step 5: Validate license key logic
         let valid_license = "ABCD1234EFGH5678IJKL9012MNOP3456";
-        let is_valid = valid_license.len() == 32 && valid_license.chars().all(|c| c.is_ascii_alphanumeric());
+        let is_valid =
+            valid_license.len() == 32 && valid_license.chars().all(|c| c.is_ascii_alphanumeric());
         assert!(is_valid, "Step 5: Clean license validation succeeded");
     }
 
@@ -1421,7 +1801,8 @@ mod tier4_real_world_application_scenarios {
                 let mut completed_tasks = 0;
 
                 for task_id in 0..TASKS_PER_WORKER {
-                    let task_payload = format!("WORKER_{}_TASK_{}", worker_id, task_id).into_bytes();
+                    let task_payload =
+                        format!("WORKER_{}_TASK_{}", worker_id, task_id).into_bytes();
                     let key = ref_golden_ratio_derive(seed, 0, 0);
 
                     // Perform guarded calculation
@@ -1435,7 +1816,11 @@ mod tier4_real_world_application_scenarios {
                         *byte ^= (key & 0xFF) as u8;
                     }
 
-                    assert_eq!(dec, task_payload, "Worker {} task {} data corrupt", worker_id, task_id);
+                    assert_eq!(
+                        dec, task_payload,
+                        "Worker {} task {} data corrupt",
+                        worker_id, task_id
+                    );
                     completed_tasks += 1;
                 }
                 completed_tasks
@@ -1461,8 +1846,10 @@ mod tier4_real_world_application_scenarios {
             // Construct bytecode: PUSH 15, PUSH 27, ADD, EXIT (expected: 42)
             let enc_key = 0x5Au8;
             let plain_bytecode = vec![
-                VmOp::op_push(), 15,
-                VmOp::op_push(), 27,
+                VmOp::op_push(),
+                15,
+                VmOp::op_push(),
+                27,
                 VmOp::op_add(),
                 VmOp::op_exit(),
             ];
@@ -1473,13 +1860,13 @@ mod tier4_real_world_application_scenarios {
 
             // Execute in TinyVM
             let vm_result = vm_execute(&encoded, enc_key, 0);
-            assert_eq!(vm_result, 42, "Step 3: TinyVM polymorphic execution returned 42");
+            assert_eq!(
+                vm_result, 42,
+                "Step 3: TinyVM polymorphic execution returned 42"
+            );
 
             // Verify second execution with single push
-            let plain_single = vec![
-                VmOp::op_push(), 99,
-                VmOp::op_exit(),
-            ];
+            let plain_single = vec![VmOp::op_push(), 99, VmOp::op_exit()];
             let encoded_single = encode_bytecode(&plain_single, enc_key);
             let single_result = vm_execute(&encoded_single, enc_key, 0);
             assert_eq!(single_result, 99, "Step 4: TinyVM single push returned 99");
@@ -1506,7 +1893,11 @@ mod tier4_real_world_application_scenarios {
         global_state::add_suspicion(DetectionSeverity::Critical);
         global_state::add_suspicion(DetectionSeverity::Critical);
         let current_score = global_state::get_suspicion_score();
-        assert!(current_score >= 50, "Step 2: Suspicion elevated past threshold (got {})", current_score);
+        assert!(
+            current_score >= 50,
+            "Step 2: Suspicion elevated past threshold (got {})",
+            current_score
+        );
 
         // 3. Poisoned Execution produces phantom calculation without throwing panic
         let poisoned_key = ref_golden_ratio_derive(seed, current_score, 0);
@@ -1516,7 +1907,10 @@ mod tier4_real_world_application_scenarios {
             poisoned_calculation, clean_calculation,
             "Step 3: Calculation silently corrupted without hard crash"
         );
-        assert_ne!(poisoned_calculation, 0, "Step 3b: Poisoned output is plausible non-zero phantom");
+        assert_ne!(
+            poisoned_calculation, 0,
+            "Step 3b: Poisoned output is plausible non-zero phantom"
+        );
 
         // 4. Inject Poison Seed directly (simulating TLS callback detection)
         let poison_token = 0xBADF00D1337BEEFu64;
@@ -1530,8 +1924,16 @@ mod tier4_real_world_application_scenarios {
         // 5. Cleanly restore baseline state
         drop(_guard);
         let _guard2 = GlobalStateRestoreGuard::acquire();
-        assert_eq!(global_state::get_suspicion_score(), 0, "Step 5: Restored suspicion score is 0");
-        assert_eq!(global_state::POISON_SEED.load(Ordering::SeqCst), 0, "Step 5b: Restored poison seed is 0");
+        assert_eq!(
+            global_state::get_suspicion_score(),
+            0,
+            "Step 5: Restored suspicion score is 0"
+        );
+        assert_eq!(
+            global_state::POISON_SEED.load(Ordering::SeqCst),
+            0,
+            "Step 5b: Restored poison seed is 0"
+        );
     }
 
     /// Scenario 5: Secure Vault Memory Scrubbing and Lifecycle
@@ -1550,7 +1952,10 @@ mod tier4_real_world_application_scenarios {
             unsafe {
                 std::ptr::write_bytes(key_buf.as_mut_ptr(), 0x7E, 32);
             }
-            assert_eq!(key_buf[0], 0x7E, "Step 2: Master key staged in SecureBuffer");
+            assert_eq!(
+                key_buf[0], 0x7E,
+                "Step 2: Master key staged in SecureBuffer"
+            );
 
             // 3. Wrap master key in SecureVault
             let key_val = 0xA1B2C3D4E5F60718u64;
@@ -1559,7 +1964,10 @@ mod tier4_real_world_application_scenarios {
             // Access vaulted key using dynamic seed key derivation
             let derived_key = ref_golden_ratio_derive(seed, 0, 0);
             let locked_token = key_val ^ derived_key;
-            assert_ne!(locked_token, key_val, "Step 3: Vaulted data transformed with dynamic key");
+            assert_ne!(
+                locked_token, key_val,
+                "Step 3: Vaulted data transformed with dynamic key"
+            );
 
             // Unlock and verify data integrity
             let unlocked = locked_token ^ derived_key;
@@ -1568,7 +1976,10 @@ mod tier4_real_world_application_scenarios {
             // 5. Drop SecureBuffer (triggers volatile scrubbing)
             drop(key_buf);
             let check_buf = SecureBuffer::<32>::new();
-            assert_ne!(check_buf[0], 0x7E, "Step 5: Reallocated buffer does not expose scrubbed key");
+            assert_ne!(
+                check_buf[0], 0x7E,
+                "Step 5: Reallocated buffer does not expose scrubbed key"
+            );
         }
     }
 }

@@ -21,12 +21,10 @@ use arbitrary::Arbitrary;
 use bolero::check;
 use std::sync::Mutex;
 
-use verification_suite::protector::global_state::{CONTEXT, M128A, XSAVE_FORMAT};
 use verification_suite::protector::enhanced_veh::{
-    get_teb_stack_limits,
-    validate_stack_frames,
-    validate_stack_frames_with_bounds,
+    get_teb_stack_limits, validate_stack_frames, validate_stack_frames_with_bounds,
 };
+use verification_suite::protector::global_state::{CONTEXT, M128A, XSAVE_FORMAT};
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -73,19 +71,43 @@ fn test_adversarial_context_exact_abi_conformance() {
     assert_eq!((&dummy.FltSave as *const _ as usize) - base, 0x100);
 
     // Verify non-volatile XMM registers (XMM6..XMM15)
-    assert_eq!((&dummy.FltSave.XmmRegisters[0] as *const _ as usize) - base, 0x1A0);
-    assert_eq!((&dummy.FltSave.XmmRegisters[6] as *const _ as usize) - base, 0x200);
-    assert_eq!((&dummy.FltSave.XmmRegisters[15] as *const _ as usize) - base, 0x290);
+    assert_eq!(
+        (&dummy.FltSave.XmmRegisters[0] as *const _ as usize) - base,
+        0x1A0
+    );
+    assert_eq!(
+        (&dummy.FltSave.XmmRegisters[6] as *const _ as usize) - base,
+        0x200
+    );
+    assert_eq!(
+        (&dummy.FltSave.XmmRegisters[15] as *const _ as usize) - base,
+        0x290
+    );
 
     // Verify vector register and debug control offsets
-    assert_eq!((&dummy.VectorRegister[0] as *const _ as usize) - base, 0x300);
-    assert_eq!((&dummy.VectorRegister[25] as *const _ as usize) - base, 0x490);
+    assert_eq!(
+        (&dummy.VectorRegister[0] as *const _ as usize) - base,
+        0x300
+    );
+    assert_eq!(
+        (&dummy.VectorRegister[25] as *const _ as usize) - base,
+        0x490
+    );
     assert_eq!((&dummy.VectorControl as *const _ as usize) - base, 0x4A0);
     assert_eq!((&dummy.DebugControl as *const _ as usize) - base, 0x4A8);
     assert_eq!((&dummy.LastBranchToRip as *const _ as usize) - base, 0x4B0);
-    assert_eq!((&dummy.LastBranchFromRip as *const _ as usize) - base, 0x4B8);
-    assert_eq!((&dummy.LastExceptionToRip as *const _ as usize) - base, 0x4C0);
-    assert_eq!((&dummy.LastExceptionFromRip as *const _ as usize) - base, 0x4C8);
+    assert_eq!(
+        (&dummy.LastBranchFromRip as *const _ as usize) - base,
+        0x4B8
+    );
+    assert_eq!(
+        (&dummy.LastExceptionToRip as *const _ as usize) - base,
+        0x4C0
+    );
+    assert_eq!(
+        (&dummy.LastExceptionFromRip as *const _ as usize) - base,
+        0x4C8
+    );
 }
 
 /// Adversarial stress test: Simulated XMM & Vector register writes with canary guards
@@ -129,10 +151,16 @@ fn test_adversarial_simulated_xmm_writes_and_canary_integrity() {
 
     // Verify all written values match
     for i in 0..16 {
-        assert_eq!(guarded.ctx.FltSave.XmmRegisters[i].Low, 0x1111_2222_3333_4444 ^ (i as u64));
+        assert_eq!(
+            guarded.ctx.FltSave.XmmRegisters[i].Low,
+            0x1111_2222_3333_4444 ^ (i as u64)
+        );
     }
     for i in 0..26 {
-        assert_eq!(guarded.ctx.VectorRegister[i].Low, 0x9999_AAAA_BBBB_CCCC ^ (i as u64));
+        assert_eq!(
+            guarded.ctx.VectorRegister[i].Low,
+            0x9999_AAAA_BBBB_CCCC ^ (i as u64)
+        );
     }
 
     // Verify canaries were untouched (zero buffer overrun / underrun)
@@ -176,7 +204,10 @@ fn test_adversarial_live_thread_context_unwind_and_corruption() {
 
     // 1. Live uncorrupted context MUST validate successfully
     let valid = unsafe { validate_stack_frames(&guarded.ctx, 0) };
-    assert!(valid, "Legitimate live thread context must validate as true!");
+    assert!(
+        valid,
+        "Legitimate live thread context must validate as true!"
+    );
 
     // 2. Verify RtlCaptureContext and RtlVirtualUnwind did NOT corrupt canaries
     for &b in &guarded.canary_before {
@@ -189,28 +220,43 @@ fn test_adversarial_live_thread_context_unwind_and_corruption() {
     // 3. Corrupt RSP alignment
     let mut corrupted = guarded.ctx;
     corrupted.Rsp |= 1;
-    assert!(!unsafe { validate_stack_frames(&corrupted, 0) }, "Unaligned RSP must fail");
+    assert!(
+        !unsafe { validate_stack_frames(&corrupted, 0) },
+        "Unaligned RSP must fail"
+    );
 
     // 4. Corrupt RIP
     corrupted = guarded.ctx;
     corrupted.Rip = 0;
-    assert!(!unsafe { validate_stack_frames(&corrupted, 0) }, "Null RIP must fail");
+    assert!(
+        !unsafe { validate_stack_frames(&corrupted, 0) },
+        "Null RIP must fail"
+    );
 
     // 5. Corrupt RSP to null
     corrupted = guarded.ctx;
     corrupted.Rsp = 0;
-    assert!(!unsafe { validate_stack_frames(&corrupted, 0) }, "Null RSP must fail");
+    assert!(
+        !unsafe { validate_stack_frames(&corrupted, 0) },
+        "Null RSP must fail"
+    );
 
     // 6. Corrupt RSP below TEB stack limit
     let (stack_limit, stack_base) = unsafe { get_teb_stack_limits() };
     corrupted = guarded.ctx;
     corrupted.Rsp = stack_limit.saturating_sub(8);
-    assert!(!unsafe { validate_stack_frames(&corrupted, 0) }, "RSP below stack_limit must fail");
+    assert!(
+        !unsafe { validate_stack_frames(&corrupted, 0) },
+        "RSP below stack_limit must fail"
+    );
 
     // 7. Corrupt RSP above TEB stack base
     corrupted = guarded.ctx;
     corrupted.Rsp = stack_base.saturating_add(8);
-    assert!(!unsafe { validate_stack_frames(&corrupted, 0) }, "RSP above stack_base must fail");
+    assert!(
+        !unsafe { validate_stack_frames(&corrupted, 0) },
+        "RSP above stack_base must fail"
+    );
 }
 
 // ============================================================================
@@ -223,28 +269,31 @@ fn test_adversarial_corrupted_rsp_exhaustive_rejection() {
     let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
     let (stack_limit, stack_base) = unsafe { get_teb_stack_limits() };
-    assert!(stack_base > stack_limit, "TEB stack bounds must be well-formed");
+    assert!(
+        stack_base > stack_limit,
+        "TEB stack bounds must be well-formed"
+    );
 
     let adversarial_rsps: &[u64] = &[
-        0,                                   // Null pointer
-        1,                                   // 1-byte misaligned
-        2,                                   // 2-byte misaligned
-        3,                                   // 3-byte misaligned
-        7,                                   // 7-byte misaligned
-        8,                                   // Aligned but far outside stack
-        0x1000,                              // Page 1
-        stack_limit.saturating_sub(1),       // 1 byte below limit
-        stack_limit.saturating_sub(8),       // 8 bytes below limit (aligned)
-        stack_base.saturating_sub(7),        // Misaligned near base
-        stack_base.saturating_sub(1),        // 1 byte below base
-        stack_base,                          // Exactly at base (no room for 8-byte ret_addr)
-        stack_base.saturating_add(8),        // Above base
-        0x7FFF_FFFF_0000,                    // Far user-mode
-        0x8000_0000_0000_0000,               // High bit set (kernel/sign-extended)
-        0xFFFF_8000_0000_0000,               // Canonical kernel space
-        u64::MAX - 7,                        // Near max (unaligned)
-        u64::MAX - 8,                        // Near max (aligned)
-        u64::MAX,                            // Max u64
+        0,                             // Null pointer
+        1,                             // 1-byte misaligned
+        2,                             // 2-byte misaligned
+        3,                             // 3-byte misaligned
+        7,                             // 7-byte misaligned
+        8,                             // Aligned but far outside stack
+        0x1000,                        // Page 1
+        stack_limit.saturating_sub(1), // 1 byte below limit
+        stack_limit.saturating_sub(8), // 8 bytes below limit (aligned)
+        stack_base.saturating_sub(7),  // Misaligned near base
+        stack_base.saturating_sub(1),  // 1 byte below base
+        stack_base,                    // Exactly at base (no room for 8-byte ret_addr)
+        stack_base.saturating_add(8),  // Above base
+        0x7FFF_FFFF_0000,              // Far user-mode
+        0x8000_0000_0000_0000,         // High bit set (kernel/sign-extended)
+        0xFFFF_8000_0000_0000,         // Canonical kernel space
+        u64::MAX - 7,                  // Near max (unaligned)
+        u64::MAX - 8,                  // Near max (aligned)
+        u64::MAX,                      // Max u64
     ];
 
     for &corrupted_rsp in adversarial_rsps {
@@ -387,7 +436,10 @@ fn test_adversarial_spoofed_synthetic_leaf_frames() {
     // Documenting empirical behavior:
     // If ctx.Rsp is on thread stack and return addresses are non-zero,
     // leaf unwinding walks 2 slots.
-    println!("[Adversarial Observation] Synthetic leaf frame on stack result: {}", res);
+    println!(
+        "[Adversarial Observation] Synthetic leaf frame on stack result: {}",
+        res
+    );
 }
 
 /// Adversarial bounds test: Inverted stack bounds (stack_limit >= stack_base)
@@ -403,16 +455,20 @@ fn test_adversarial_inverted_stack_bounds() {
     ctx.Rsp = (&mut stack_buf[4] as *mut u64) as u64;
 
     // Inverted bounds: limit > base
-    let res_inverted = unsafe {
-        validate_stack_frames_with_bounds(&ctx, 0x140000000, 0x20000, 0x10000)
-    };
-    assert!(!res_inverted, "Null RIP with inverted bounds must still return false");
+    let res_inverted =
+        unsafe { validate_stack_frames_with_bounds(&ctx, 0x140000000, 0x20000, 0x10000) };
+    assert!(
+        !res_inverted,
+        "Null RIP with inverted bounds must still return false"
+    );
 
     // Equal bounds: limit == base
-    let res_equal = unsafe {
-        validate_stack_frames_with_bounds(&ctx, 0x140000000, 0x10000, 0x10000)
-    };
-    assert!(!res_equal, "Null RIP with equal bounds must still return false");
+    let res_equal =
+        unsafe { validate_stack_frames_with_bounds(&ctx, 0x140000000, 0x10000, 0x10000) };
+    assert!(
+        !res_equal,
+        "Null RIP with equal bounds must still return false"
+    );
 }
 
 // ============================================================================
@@ -448,7 +504,8 @@ fn prop_adversarial_unwind_chaos_inputs() {
                 }
                 1 => {
                     // Scenario 1: Valid RIP, but RSP outside TEB stack bounds
-                    ctx.Rip = test_adversarial_context_exact_abi_conformance as *const () as usize as u64;
+                    ctx.Rip =
+                        test_adversarial_context_exact_abi_conformance as *const () as usize as u64;
                     ctx.Rsp = if input.rsp % 2 == 0 {
                         0xDEAD_0000 // Low OOB
                     } else {
@@ -457,7 +514,8 @@ fn prop_adversarial_unwind_chaos_inputs() {
                 }
                 2 => {
                     // Scenario 2: RSP with invalid alignment (1..7)
-                    ctx.Rip = test_adversarial_context_exact_abi_conformance as *const () as usize as u64;
+                    ctx.Rip =
+                        test_adversarial_context_exact_abi_conformance as *const () as usize as u64;
                     let offset = (input.rsp % 60) * 8;
                     let misalign = 1 + (input.scenario % 7) as u64;
                     ctx.Rsp = (raw_stack_base + offset) | misalign;
@@ -483,7 +541,9 @@ fn prop_adversarial_unwind_chaos_inputs() {
             assert!(
                 !res,
                 "Adversarial scenario {} falsely returned true! ctx.Rip=0x{:X}, ctx.Rsp=0x{:X}",
-                input.scenario % 5, ctx.Rip, ctx.Rsp
+                input.scenario % 5,
+                ctx.Rip,
+                ctx.Rsp
             );
         });
 }

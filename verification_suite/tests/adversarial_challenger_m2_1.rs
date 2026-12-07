@@ -37,14 +37,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use verification_suite::protector::{
-    anti_dump::{self, clear_decoy_regions, handle_guard_page_violation, register_decoy_region, MAX_DECOY_REGIONS, DECOY_REGIONS},
+    anti_dump::{
+        self, clear_decoy_regions, handle_guard_page_violation, register_decoy_region,
+        DECOY_REGIONS, MAX_DECOY_REGIONS,
+    },
     global_state::{CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD},
 };
 
 use windows::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
-    PAGE_NOACCESS, PAGE_READWRITE, PAGE_GUARD, PAGE_PROTECTION_FLAGS,
+    VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
+    MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
 };
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -62,7 +64,11 @@ extern "system" {
     fn RemoveVectoredExceptionHandler(Handle: *mut std::ffi::c_void) -> u32;
 }
 
-fn create_test_exception(fault_addr: usize, code: u32, num_params: u32) -> (EXCEPTION_RECORD, CONTEXT, EXCEPTION_POINTERS) {
+fn create_test_exception(
+    fault_addr: usize,
+    code: u32,
+    num_params: u32,
+) -> (EXCEPTION_RECORD, CONTEXT, EXCEPTION_POINTERS) {
     let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
     record.ExceptionCode = code;
     record.ExceptionAddress = fault_addr as *mut std::ffi::c_void;
@@ -98,38 +104,57 @@ fn test_adversarial_f5_extreme_high_memory_intervals() {
     // ------------------------------------------------------------------------
     let base1 = usize::MAX - 0x1000;
     let size1 = 0x2000usize;
-    assert!(register_decoy_region(base1, size1), "Registration must succeed for non-zero base and size");
+    assert!(
+        register_decoy_region(base1, size1),
+        "Registration must succeed for non-zero base and size"
+    );
 
     // Test point below interval: base1 - 1
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(base1 - 1, STATUS_GUARD_PAGE_VIOLATION, 2);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(base1 - 1, STATUS_GUARD_PAGE_VIOLATION, 2);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
-        assert!(!unsafe { handle_guard_page_violation(&mut ep) }, "Address below base must not hit");
+        assert!(
+            !unsafe { handle_guard_page_violation(&mut ep) },
+            "Address below base must not hit"
+        );
     }
 
     // Test point at exact base: base1
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(base1, STATUS_GUARD_PAGE_VIOLATION, 2);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(base1, STATUS_GUARD_PAGE_VIOLATION, 2);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
-        assert!(unsafe { handle_guard_page_violation(&mut ep) }, "Address at exact base must hit");
+        assert!(
+            unsafe { handle_guard_page_violation(&mut ep) },
+            "Address at exact base must hit"
+        );
     }
 
     // Test point inside interval: base1 + 0x100
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(base1 + 0x100, STATUS_GUARD_PAGE_VIOLATION, 2);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(base1 + 0x100, STATUS_GUARD_PAGE_VIOLATION, 2);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
-        assert!(unsafe { handle_guard_page_violation(&mut ep) }, "Address inside interval must hit");
+        assert!(
+            unsafe { handle_guard_page_violation(&mut ep) },
+            "Address inside interval must hit"
+        );
     }
 
     // Test point near max: usize::MAX - 1
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(usize::MAX - 1, STATUS_GUARD_PAGE_VIOLATION, 2);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(usize::MAX - 1, STATUS_GUARD_PAGE_VIOLATION, 2);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
-        assert!(unsafe { handle_guard_page_violation(&mut ep) }, "Address at usize::MAX - 1 must hit");
+        assert!(
+            unsafe { handle_guard_page_violation(&mut ep) },
+            "Address at usize::MAX - 1 must hit"
+        );
     }
 
     // Test point at exact usize::MAX:
@@ -137,11 +162,15 @@ fn test_adversarial_f5_extreme_high_memory_intervals() {
     // Therefore addr < usize::MAX evaluates to false for addr == usize::MAX.
     // Confirm this property holds cleanly without panics.
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(usize::MAX, STATUS_GUARD_PAGE_VIOLATION, 2);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(usize::MAX, STATUS_GUARD_PAGE_VIOLATION, 2);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
         let hit = unsafe { handle_guard_page_violation(&mut ep) };
-        assert!(!hit, "In half-open interval [base, usize::MAX), usize::MAX is excluded by addr < sat_end");
+        assert!(
+            !hit,
+            "In half-open interval [base, usize::MAX), usize::MAX is excluded by addr < sat_end"
+        );
     }
 
     clear_decoy_regions();
@@ -153,20 +182,30 @@ fn test_adversarial_f5_extreme_high_memory_intervals() {
     // Confirm registration succeeds but queries safely return false with zero panic.
     // ------------------------------------------------------------------------
     let registered_max = register_decoy_region(usize::MAX, usize::MAX);
-    assert!(registered_max, "Registration accepts non-zero base and size");
+    assert!(
+        registered_max,
+        "Registration accepts non-zero base and size"
+    );
 
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(usize::MAX, STATUS_GUARD_PAGE_VIOLATION, 2);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(usize::MAX, STATUS_GUARD_PAGE_VIOLATION, 2);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
-        assert!(!unsafe { handle_guard_page_violation(&mut ep) }, "Empty half-open interval must return false cleanly without panic");
+        assert!(
+            !unsafe { handle_guard_page_violation(&mut ep) },
+            "Empty half-open interval must return false cleanly without panic"
+        );
     }
 
     {
         let (mut rec, mut ctx, mut ep) = create_test_exception(0, STATUS_GUARD_PAGE_VIOLATION, 2);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
-        assert!(!unsafe { handle_guard_page_violation(&mut ep) }, "Address 0 must not hit base usize::MAX");
+        assert!(
+            !unsafe { handle_guard_page_violation(&mut ep) },
+            "Address 0 must not hit base usize::MAX"
+        );
     }
 
     clear_decoy_regions();
@@ -174,9 +213,18 @@ fn test_adversarial_f5_extreme_high_memory_intervals() {
     // ------------------------------------------------------------------------
     // Case 3: Degenerate boundaries: size = 0, base = 0
     // ------------------------------------------------------------------------
-    assert!(!register_decoy_region(usize::MAX, 0), "size == 0 must be rejected by register_decoy_region");
-    assert!(!register_decoy_region(0, 0x1000), "base == 0 must be rejected by register_decoy_region");
-    assert!(!register_decoy_region(0, 0), "base == 0 and size == 0 must be rejected");
+    assert!(
+        !register_decoy_region(usize::MAX, 0),
+        "size == 0 must be rejected by register_decoy_region"
+    );
+    assert!(
+        !register_decoy_region(0, 0x1000),
+        "base == 0 must be rejected by register_decoy_region"
+    );
+    assert!(
+        !register_decoy_region(0, 0),
+        "base == 0 and size == 0 must be rejected"
+    );
 
     // ------------------------------------------------------------------------
     // Case 4: base = usize::MAX - 1, size = 1
@@ -185,16 +233,24 @@ fn test_adversarial_f5_extreme_high_memory_intervals() {
     // ------------------------------------------------------------------------
     assert!(register_decoy_region(usize::MAX - 1, 1));
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(usize::MAX - 1, STATUS_GUARD_PAGE_VIOLATION, 2);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(usize::MAX - 1, STATUS_GUARD_PAGE_VIOLATION, 2);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
-        assert!(unsafe { handle_guard_page_violation(&mut ep) }, "Exact single byte at usize::MAX - 1 must hit");
+        assert!(
+            unsafe { handle_guard_page_violation(&mut ep) },
+            "Exact single byte at usize::MAX - 1 must hit"
+        );
     }
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(usize::MAX - 2, STATUS_GUARD_PAGE_VIOLATION, 2);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(usize::MAX - 2, STATUS_GUARD_PAGE_VIOLATION, 2);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
-        assert!(!unsafe { handle_guard_page_violation(&mut ep) }, "Address below single-byte interval must not hit");
+        assert!(
+            !unsafe { handle_guard_page_violation(&mut ep) },
+            "Address below single-byte interval must not hit"
+        );
     }
 
     clear_decoy_regions();
@@ -206,22 +262,34 @@ fn test_adversarial_f5_extreme_high_memory_intervals() {
     // ------------------------------------------------------------------------
     assert!(register_decoy_region(0x1000, usize::MAX));
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(0x1000, STATUS_GUARD_PAGE_VIOLATION, 2);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(0x1000, STATUS_GUARD_PAGE_VIOLATION, 2);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
-        assert!(unsafe { handle_guard_page_violation(&mut ep) }, "Base of huge interval must hit");
+        assert!(
+            unsafe { handle_guard_page_violation(&mut ep) },
+            "Base of huge interval must hit"
+        );
     }
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(0xFFF, STATUS_GUARD_PAGE_VIOLATION, 2);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(0xFFF, STATUS_GUARD_PAGE_VIOLATION, 2);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
-        assert!(!unsafe { handle_guard_page_violation(&mut ep) }, "Address below base of huge interval must not hit");
+        assert!(
+            !unsafe { handle_guard_page_violation(&mut ep) },
+            "Address below base of huge interval must not hit"
+        );
     }
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(usize::MAX - 1, STATUS_GUARD_PAGE_VIOLATION, 2);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(usize::MAX - 1, STATUS_GUARD_PAGE_VIOLATION, 2);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
-        assert!(unsafe { handle_guard_page_violation(&mut ep) }, "Address usize::MAX - 1 of huge interval must hit");
+        assert!(
+            unsafe { handle_guard_page_violation(&mut ep) },
+            "Address usize::MAX - 1 of huge interval must hit"
+        );
     }
 
     clear_decoy_regions();
@@ -258,7 +326,8 @@ fn test_adversarial_f5_malformed_exception_records() {
 
     // 3. NumberParameters == 0
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(decoy_base + 0x10, STATUS_GUARD_PAGE_VIOLATION, 0);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(decoy_base + 0x10, STATUS_GUARD_PAGE_VIOLATION, 0);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
         assert!(
@@ -269,7 +338,8 @@ fn test_adversarial_f5_malformed_exception_records() {
 
     // 4. NumberParameters == 1
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(decoy_base + 0x10, STATUS_GUARD_PAGE_VIOLATION, 1);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(decoy_base + 0x10, STATUS_GUARD_PAGE_VIOLATION, 1);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
         assert!(
@@ -281,7 +351,8 @@ fn test_adversarial_f5_malformed_exception_records() {
     // 5. Wrong exception codes with NumberParameters == 2:
     // 5a. STATUS_ACCESS_VIOLATION (0xC0000005)
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(decoy_base + 0x10, STATUS_ACCESS_VIOLATION, 2);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(decoy_base + 0x10, STATUS_ACCESS_VIOLATION, 2);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
         assert!(
@@ -314,7 +385,8 @@ fn test_adversarial_f5_malformed_exception_records() {
 
     // 6. NumberParameters == 15 (maximum Win32 parameter count)
     {
-        let (mut rec, mut ctx, mut ep) = create_test_exception(decoy_base + 0x50, STATUS_GUARD_PAGE_VIOLATION, 15);
+        let (mut rec, mut ctx, mut ep) =
+            create_test_exception(decoy_base + 0x50, STATUS_GUARD_PAGE_VIOLATION, 15);
         ep.ExceptionRecord = &mut rec;
         ep.ContextRecord = &mut ctx;
         assert!(
@@ -382,7 +454,10 @@ fn test_adversarial_f6_guard_page_transition_and_hardware_fault() {
             PAGE_READWRITE | PAGE_GUARD,
         )
     };
-    assert!(!page_ptr.is_null(), "VirtualAlloc failed to allocate test guard page");
+    assert!(
+        !page_ptr.is_null(),
+        "VirtualAlloc failed to allocate test guard page"
+    );
 
     let page_base = page_ptr as usize;
     assert!(register_decoy_region(page_base, 0x1000));
@@ -406,24 +481,24 @@ fn test_adversarial_f6_guard_page_transition_and_hardware_fault() {
     // 3. Simulate NT kernel MMU behavior: when guard page violation occurs,
     // the kernel strips PAGE_GUARD, leaving naked PAGE_READWRITE
     let mut old_prot = PAGE_NOACCESS;
-    let prot_res = unsafe {
-        VirtualProtect(
-            page_ptr,
-            0x1000,
-            PAGE_READWRITE,
-            &mut old_prot,
-        )
-    };
-    assert!(prot_res.is_ok(), "VirtualProtect simulation of kernel unguard failed");
+    let prot_res = unsafe { VirtualProtect(page_ptr, 0x1000, PAGE_READWRITE, &mut old_prot) };
+    assert!(
+        prot_res.is_ok(),
+        "VirtualProtect simulation of kernel unguard failed"
+    );
 
     // 4. Dispatch guard page violation to handle_guard_page_violation
     let test_fault_addr = page_base + 0x42;
-    let (mut rec, mut ctx, mut ep) = create_test_exception(test_fault_addr, STATUS_GUARD_PAGE_VIOLATION, 2);
+    let (mut rec, mut ctx, mut ep) =
+        create_test_exception(test_fault_addr, STATUS_GUARD_PAGE_VIOLATION, 2);
     ep.ExceptionRecord = &mut rec;
     ep.ContextRecord = &mut ctx;
 
     let hit = unsafe { handle_guard_page_violation(&mut ep) };
-    assert!(hit, "handle_guard_page_violation MUST return true for registered decoy");
+    assert!(
+        hit,
+        "handle_guard_page_violation MUST return true for registered decoy"
+    );
 
     // 5. Verify post-handling protection: MUST be PAGE_NOACCESS (0x01)
     let mut post_mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -520,12 +595,16 @@ fn test_adversarial_f6_multi_thread_trap_quarantine_invariance() {
                 let page_base = bases_ref[target_page_idx];
                 let fault_addr = page_base + ((iter * 17) % 0x1000);
 
-                let (mut rec, mut ctx, mut ep) = create_test_exception(fault_addr, STATUS_GUARD_PAGE_VIOLATION, 2);
+                let (mut rec, mut ctx, mut ep) =
+                    create_test_exception(fault_addr, STATUS_GUARD_PAGE_VIOLATION, 2);
                 ep.ExceptionRecord = &mut rec;
                 ep.ContextRecord = &mut ctx;
 
                 let hit = unsafe { handle_guard_page_violation(&mut ep) };
-                assert!(hit, "Every access within registered decoy must register hit");
+                assert!(
+                    hit,
+                    "Every access within registered decoy must register hit"
+                );
             }
         });
         handles.push(handle);
@@ -533,21 +612,29 @@ fn test_adversarial_f6_multi_thread_trap_quarantine_invariance() {
 
     let start = Instant::now();
     for handle in handles {
-        handle.join().expect("Worker thread panicked in multi-thread trap test");
+        handle
+            .join()
+            .expect("Worker thread panicked in multi-thread trap test");
     }
     let elapsed = start.elapsed();
-    assert!(elapsed < Duration::from_secs(5), "Multi-threaded trap handling exceeded deadline (potential lock contention)");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "Multi-threaded trap handling exceeded deadline (potential lock contention)"
+    );
 
     // Verify all 4 pages were transitioned to PAGE_NOACCESS
     for &base in bases_arc.iter() {
         let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let q = unsafe {
-            VirtualQuery(Some(base as *const std::ffi::c_void), &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>())
+            VirtualQuery(
+                Some(base as *const std::ffi::c_void),
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
         };
         assert_ne!(q, 0);
         assert_eq!(
-            mbi.Protect.0,
-            PAGE_NOACCESS.0,
+            mbi.Protect.0, PAGE_NOACCESS.0,
             "Decoy page was not quarantined to PAGE_NOACCESS under concurrency!"
         );
 
@@ -587,8 +674,12 @@ fn test_adversarial_f7_slot_atomic_concurrency_and_saturation() {
     let mut successful_registrations = 0;
     for handle in handles {
         let (r1, r2) = handle.join().expect("Thread panicked");
-        if r1 { successful_registrations += 1; }
-        if r2 { successful_registrations += 1; }
+        if r1 {
+            successful_registrations += 1;
+        }
+        if r2 {
+            successful_registrations += 1;
+        }
     }
 
     // Exactly 8 registrations must have succeeded (MAX_DECOY_REGIONS)
@@ -607,8 +698,15 @@ fn test_adversarial_f7_slot_atomic_concurrency_and_saturation() {
     // 2. Duplicate base registration updates size without consuming new slot
     let existing_base = DECOY_REGIONS[0].0.load(Ordering::Acquire);
     assert_ne!(existing_base, 0, "Slot 0 must have a registered base");
-    assert!(register_decoy_region(existing_base, 0x5000), "Updating existing base must succeed");
-    assert_eq!(DECOY_REGIONS[0].1.load(Ordering::Acquire), 0x5000, "Updated size must be 0x5000");
+    assert!(
+        register_decoy_region(existing_base, 0x5000),
+        "Updating existing base must succeed"
+    );
+    assert_eq!(
+        DECOY_REGIONS[0].1.load(Ordering::Acquire),
+        0x5000,
+        "Updated size must be 0x5000"
+    );
 
     // Table must still be full
     assert!(!register_decoy_region(0x8888_0000, 0x1000));
@@ -616,8 +714,18 @@ fn test_adversarial_f7_slot_atomic_concurrency_and_saturation() {
     // Clear table and verify all slots are reset to 0
     clear_decoy_regions();
     for (idx, slot) in DECOY_REGIONS.iter().enumerate() {
-        assert_eq!(slot.0.load(Ordering::Acquire), 0, "Slot {} base not reset", idx);
-        assert_eq!(slot.1.load(Ordering::Acquire), 0, "Slot {} size not reset", idx);
+        assert_eq!(
+            slot.0.load(Ordering::Acquire),
+            0,
+            "Slot {} base not reset",
+            idx
+        );
+        assert_eq!(
+            slot.1.load(Ordering::Acquire),
+            0,
+            "Slot {} size not reset",
+            idx
+        );
     }
 }
 
@@ -645,15 +753,25 @@ fn prop_adversarial_f5_saturating_interval_algebra() {
             // Invariant 2: When size == 0, interval must be empty
             if m.size == 0 {
                 let hit = m.base > 0 && m.query >= m.base && m.query < sat_end;
-                assert!(!hit, "Zero-size interval must never contain any query point");
+                assert!(
+                    !hit,
+                    "Zero-size interval must never contain any query point"
+                );
             }
 
             // Invariant 3: When no overflow occurs, saturating addition equals exact addition
             if let Some(exact_end) = m.base.checked_add(m.size) {
-                assert_eq!(sat_end, exact_end, "Saturating add diverged from checked add on non-overflow");
+                assert_eq!(
+                    sat_end, exact_end,
+                    "Saturating add diverged from checked add on non-overflow"
+                );
             } else {
                 // On overflow, saturating add must strictly equal usize::MAX
-                assert_eq!(sat_end, usize::MAX, "Saturating add failed to saturate to usize::MAX on overflow");
+                assert_eq!(
+                    sat_end,
+                    usize::MAX,
+                    "Saturating add failed to saturate to usize::MAX on overflow"
+                );
             }
 
             // Invariant 4: Any point in [base, sat_end) requires sat_end > base (non-empty interval)

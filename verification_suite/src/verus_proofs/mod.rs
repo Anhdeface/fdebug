@@ -1,5 +1,5 @@
 //! Verus Formal Deductive Verification Module Root
-//! 
+//!
 //! Provides mathematical models, specifications, and Z3 SMT proofs for:
 //! 1. TinyVM instruction semantics & rolling-key bijectivity
 //! 2. Silent corruption & golden ratio key derivation divergence
@@ -9,19 +9,29 @@
 // Under standalone Verus: builtin and builtin_macros are injected into prelude.
 // Under standard Cargo: import from verus_builtin and verus_builtin_macros.
 #[cfg(not(verus_keep_ghost))]
-pub use verus_builtin_macros::verus;
-#[cfg(not(verus_keep_ghost))]
 pub use verus_builtin::*;
+#[cfg(not(verus_keep_ghost))]
+pub use verus_builtin_macros::verus;
 
 #[cfg(verus_keep_ghost)]
 use builtin::*;
 #[cfg(verus_keep_ghost)]
 use builtin_macros::*;
 
-pub mod tiny_vm_semantics;
-pub mod silent_corruption_math;
+pub mod anti_debug_invariants;
+pub mod anti_dump_decoy_invariants;
+pub mod global_state_invariants;
+pub mod pe_integrity_math;
 pub mod seed_orchestration;
+pub mod silent_corruption_math;
+pub mod stealth_veh_invariants;
+pub mod tiny_vm_semantics;
 
-pub use tiny_vm_semantics::*;
-pub use silent_corruption_math::*;
+pub use anti_debug_invariants::*;
+pub use anti_dump_decoy_invariants::*;
+pub use global_state_invariants::*;
+pub use pe_integrity_math::*;
 pub use seed_orchestration::*;
+pub use silent_corruption_math::*;
+pub use stealth_veh_invariants::*;
+pub use tiny_vm_semantics::*;

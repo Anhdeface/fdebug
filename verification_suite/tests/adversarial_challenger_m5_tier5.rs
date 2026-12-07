@@ -22,6 +22,7 @@
 //! 7. High-concurrency lock-free burst hammer:
 //!    - 16 threads executing 50,000 concurrent operations validating thread safety and epoch tracking.
 
+use bolero::check;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -29,11 +30,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use verification_suite::protector::seed_orchestrator::{
-    get_dynamic_seed, get_dynamic_seed_u8, get_hardened_seed_u8, reconstruct,
-    SeedOrchestrator, DOMAIN_INTEGRITY, DOMAIN_POISON, DOMAIN_THREAT,
-    EXPECTED_POISON_MASK, GOLDEN_INTEGRITY_TOKEN, GOLDEN_RATIO_32,
-    MURMUR3_C1, MURMUR3_C1_INV, MURMUR3_C2, MURMUR3_C2_INV,
-    FIBONACCI_HASH_32,
+    get_dynamic_seed, get_dynamic_seed_u8, get_hardened_seed_u8, reconstruct, SeedOrchestrator,
+    DOMAIN_INTEGRITY, DOMAIN_POISON, DOMAIN_THREAT, EXPECTED_POISON_MASK, FIBONACCI_HASH_32,
+    GOLDEN_INTEGRITY_TOKEN, GOLDEN_RATIO_32, MURMUR3_C1, MURMUR3_C1_INV, MURMUR3_C2,
+    MURMUR3_C2_INV,
 };
 
 static M5_SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -45,7 +45,9 @@ struct FastRng {
 
 impl FastRng {
     fn new(seed: u64) -> Self {
-        let mut rng = Self { state: if seed == 0 { 0x85EBCA6BC2B2AE35 } else { seed } };
+        let mut rng = Self {
+            state: if seed == 0 { 0x85EBCA6BC2B2AE35 } else { seed },
+        };
         // Warm up state
         for _ in 0..10 {
             rng.next_u64();
@@ -122,14 +124,23 @@ fn test_m5_extremal_inputs_and_algebraic_singularities() {
         // A. Two-sided bijectivity
         let fwd = SeedOrchestrator::pure_bijective_kdf(x);
         let rev = SeedOrchestrator::inv_pure_bijective_kdf(fwd);
-        assert_eq!(rev, x, "KDF forward-reverse bijectivity failed for extremal {x:#010X}");
+        assert_eq!(
+            rev, x,
+            "KDF forward-reverse bijectivity failed for extremal {x:#010X}"
+        );
 
         let dual_rev = SeedOrchestrator::inv_pure_bijective_kdf(x);
         let dual_fwd = SeedOrchestrator::pure_bijective_kdf(dual_rev);
-        assert_eq!(dual_fwd, x, "KDF reverse-forward bijectivity failed for extremal {x:#010X}");
+        assert_eq!(
+            dual_fwd, x,
+            "KDF reverse-forward bijectivity failed for extremal {x:#010X}"
+        );
 
         // B. Fixed-point freedom
-        assert_ne!(fwd, x, "KDF produced identity fixed point f(x) == x for extremal {x:#010X}");
+        assert_ne!(
+            fwd, x,
+            "KDF produced identity fixed point f(x) == x for extremal {x:#010X}"
+        );
         if x == 0 {
             assert_ne!(fwd, 0, "KDF produced zero fixed point f(0) == 0");
         }
@@ -142,7 +153,10 @@ fn test_m5_extremal_inputs_and_algebraic_singularities() {
         let token = ((x as u64) << 32) | (x as u64);
         let folded = SeedOrchestrator::arx_fold_token64(token, DOMAIN_INTEGRITY);
         if x != 0 {
-            assert_ne!(folded, 0, "ARX token fold collapsed to 0 for symmetric token of {x:#010X}");
+            assert_ne!(
+                folded, 0,
+                "ARX token fold collapsed to 0 for symmetric token of {x:#010X}"
+            );
         }
     }
 }
@@ -182,8 +196,14 @@ fn test_m5_two_sided_bijective_roundtrip_million_vectors() {
         }
     }
 
-    assert_eq!(fixed_point_count, 0, "Discovered identity fixed points f(x) == x in 1M vectors");
-    assert_eq!(zero_mapped_count, 0, "Discovered zero fixed point f(0) == 0");
+    assert_eq!(
+        fixed_point_count, 0,
+        "Discovered identity fixed points f(x) == x in 1M vectors"
+    );
+    assert_eq!(
+        zero_mapped_count, 0,
+        "Discovered zero fixed point f(0) == 0"
+    );
 }
 
 // ============================================================================
@@ -204,17 +224,21 @@ fn test_m5_differential_non_cancellation_million_vectors() {
 
         // Generate non-zero delta; periodically test special structured deltas
         let delta = match i % 10 {
-            0 => 1u32 << (rng.next_u32() % 32),                      // Single bit flip
-            1 => !(1u32 << (rng.next_u32() % 32)),                     // Single bit clear
-            2 => 0x55555555u32,                                        // Alternating bits
-            3 => 0xAAAAAAAAu32,                                        // Alternating bits
-            4 => 0xFFFFFFFFu32,                                        // All ones
-            5 => GOLDEN_RATIO_32,                                      // Golden ratio
+            0 => 1u32 << (rng.next_u32() % 32),    // Single bit flip
+            1 => !(1u32 << (rng.next_u32() % 32)), // Single bit clear
+            2 => 0x55555555u32,                    // Alternating bits
+            3 => 0xAAAAAAAAu32,                    // Alternating bits
+            4 => 0xFFFFFFFFu32,                    // All ones
+            5 => GOLDEN_RATIO_32,                  // Golden ratio
             6 => (1u32 << (rng.next_u32() % 31 + 1)).wrapping_sub(1), // Carry chain trigger (2^k - 1)
-            7 => rng.next_u32() | 1,                                 // Random odd
+            7 => rng.next_u32() | 1,                                  // Random odd
             _ => {
                 let d = rng.next_u32();
-                if d == 0 { 0x1337BEEF } else { d }
+                if d == 0 {
+                    0x1337BEEF
+                } else {
+                    d
+                }
             }
         };
 
@@ -254,31 +278,26 @@ fn test_m5_differential_non_cancellation_million_vectors() {
 fn test_m5_discovery_msb_differential_cancellation_b_h() {
     let _lock = M5_SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
-    // Proof of MSB cancellation between shard 1 (b) and shard 2 (h):
-    // Shard 1: s1 = b.wrapping_add(FIBONACCI_HASH_32)
-    // Shard 2: s2 = (h ^ MURMUR3_C1).wrapping_mul(GOLDEN_RATIO_32)
-    // For Delta = 0x80000000 (MSB):
-    // s1(b ^ 0x80000000) = (b ^ 2^31) + C_fib = (b + C_fib) ^ 2^31 = s1 ^ 0x80000000
-    // s2(h ^ 0x80000000) = ((h ^ 0x80000000 ^ C1) * GOLDEN_RATIO_32)
-    //                    = ((h ^ C1) * phi + 2^31 * phi)
-    // Since phi is odd (0x9E3779B9), 2^31 * phi = 2^31 (mod 2^32) = 0x80000000
-    // Thus s2(h ^ 0x80000000) = s2 ^ 0x80000000.
-    // In recomposition: (s1 ^ s2) = (s1 ^ 0x80000000) ^ (s2 ^ 0x80000000) = s1 ^ s2!
-    // Therefore, Delta = 0x80000000 ALWAYS cancels between b and h for ALL b, h, p!
-    let mut rng = FastRng::new(0x12345678);
-    for _ in 0..10_000 {
-        let b = rng.next_u32();
-        let h = rng.next_u32();
-        let p = rng.next_u32();
-        let delta = 0x80000000u32;
-
-        let clean = SeedOrchestrator::hardened_recompose(b, h, p);
-        let tampered_bh = SeedOrchestrator::hardened_recompose(b ^ delta, h ^ delta, p);
-        assert_eq!(
-            clean, tampered_bh,
-            "MSB cancellation theorem between (b, h) must hold for all b, h, p"
-        );
-    }
+    // GAP-12 Verification: MSB cancellation across `(b ^ 0x8000_0000, h ^ 0x8000_0000, p)`
+    // and `(b, h ^ 0x8000_0000, p ^ 0x0004_0000)` is eliminated via downward bit diffusion.
+    let msb = 0x8000_0000u32;
+    let rot_msb = 0x0004_0000u32;
+    check!()
+        .with_arbitrary::<(u32, u32, u32)>()
+        .with_iterations(1024)
+        .for_each(|&(b, h, p)| {
+            let clean = SeedOrchestrator::hardened_recompose(b, h, p);
+            let tampered_bh = SeedOrchestrator::hardened_recompose(b ^ msb, h ^ msb, p);
+            assert_ne!(
+                clean, tampered_bh,
+                "GAP-12 regression: MSB cancellation between (b, h) recurred"
+            );
+            let tampered_hp = SeedOrchestrator::hardened_recompose(b, h ^ msb, p ^ rot_msb);
+            assert_ne!(
+                clean, tampered_hp,
+                "GAP-12 regression: rotated-MSB cancellation between (h, p) recurred"
+            );
+        });
 }
 
 // ============================================================================
@@ -375,9 +394,23 @@ fn test_m5_dynamic_evaluation_threat_poison_matrix_stress() {
     assert_ne!(base, 0, "Base dynamic seed must be strictly non-zero");
 
     let threat_scores = [
-        0u32, 1, 2, 5, 10, 50, 100, 255, 1000, 10000, 65535,
-        0x7FFFFFFF, 0x80000000, 0xFFFFFFFF,
-        GOLDEN_RATIO_32, MURMUR3_C1, MURMUR3_C2,
+        0u32,
+        1,
+        2,
+        5,
+        10,
+        50,
+        100,
+        255,
+        1000,
+        10000,
+        65535,
+        0x7FFFFFFF,
+        0x80000000,
+        0xFFFFFFFF,
+        GOLDEN_RATIO_32,
+        MURMUR3_C1,
+        MURMUR3_C2,
     ];
 
     let poison_tokens = [
@@ -473,7 +506,8 @@ fn test_m5_concurrency_race_free_burst_hammer() {
     }
 
     for h in handles {
-        h.join().expect("Worker thread panicked in high-concurrency burst hammer");
+        h.join()
+            .expect("Worker thread panicked in high-concurrency burst hammer");
     }
 
     // Restore clean cache state

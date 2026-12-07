@@ -30,19 +30,17 @@ use bolero::check;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
-use verification_suite::protector::{
-    global_state, pe_integrity, seed_orchestrator,
-    get_dynamic_seed, get_dynamic_seed_u8,
-};
 use verification_suite::protector::seed_orchestrator::SeedOrchestrator;
+use verification_suite::protector::{
+    get_dynamic_seed, get_dynamic_seed_u8, global_state, pe_integrity, seed_orchestrator,
+};
 
 use verification_suite::verus_proofs::seed_orchestration::{
-    exec_murmur3_finalizer, exec_inv_murmur3_finalizer,
-    exec_reconstruct_seed,
+    exec_inv_murmur3_finalizer, exec_murmur3_finalizer, exec_reconstruct_seed,
 };
 
-use verus_builtin_macros::verus;
 use verus_builtin::*;
+use verus_builtin_macros::verus;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -159,10 +157,18 @@ verus! {
 
     /// Hardened ARX Non-Linear Shard Recomposition Specification
     pub open spec fn spec_hardened_recompose(b: u32, h: u32, p: u32) -> u32 {
-        let s1 = b.wrapping_add(0x61C88647u32);
-        let s2 = (h ^ 0x85EBCA6Bu32).wrapping_mul(0x9E3779B9u32);
-        let s3 = (p.rotate_left(13u32)).wrapping_add(0xC2B2AE35u32);
-        (s1 ^ s2).wrapping_add(s3)
+        let s1_a = (b.rotate_left(1u32)).wrapping_add(0x61C88647u32);
+        let s1 = (s1_a ^ ((s1_a >> 15u32) << 1u32)).wrapping_mul(0xC2B2AE35u32);
+
+        let s2_a = (h ^ 0x85EBCA6Bu32).wrapping_mul(0x9E3779B9u32);
+        let s2 = (s2_a ^ ((s2_a >> 16u32) << 1u32)).wrapping_mul(0xC2B2AE35u32);
+
+        let p0 = p ^ (p >> 1u32);
+        let s3_a = (p0.rotate_left(14u32)).wrapping_add(0xC2B2AE35u32);
+        let s3 = (s3_a ^ ((s3_a >> 15u32) << 1u32)).wrapping_mul(0x61C88647u32);
+
+        let combined = (s1 ^ s2).wrapping_add(s3);
+        combined ^ (combined >> 16u32)
     }
 
     /// Theorem 4 (DEF-L2-02 Hardened): Hardened ARX recomposition breaks linear shard symmetry
@@ -284,10 +290,18 @@ pub fn exec_hardened_kdf(x: u32) -> u32 {
 
 #[inline(always)]
 pub fn exec_hardened_recompose(b: u32, h: u32, p: u32) -> u32 {
-    let s1 = b.wrapping_add(0x61C88647u32);
-    let s2 = (h ^ 0x85EBCA6Bu32).wrapping_mul(0x9E3779B9u32);
-    let s3 = (p.rotate_left(13)).wrapping_add(0xC2B2AE35u32);
-    (s1 ^ s2).wrapping_add(s3)
+    let s1_a = (b.rotate_left(1)).wrapping_add(0x61C88647u32);
+    let s1 = (s1_a ^ ((s1_a >> 15) << 1)).wrapping_mul(0xC2B2AE35u32);
+
+    let s2_a = (h ^ 0x85EBCA6Bu32).wrapping_mul(0x9E3779B9u32);
+    let s2 = (s2_a ^ ((s2_a >> 16) << 1)).wrapping_mul(0xC2B2AE35u32);
+
+    let p0 = p ^ (p >> 1);
+    let s3_a = (p0.rotate_left(14)).wrapping_add(0xC2B2AE35u32);
+    let s3 = (s3_a ^ ((s3_a >> 15) << 1)).wrapping_mul(0x61C88647u32);
+
+    let combined = (s1 ^ s2).wrapping_add(s3);
+    combined ^ (combined >> 16)
 }
 
 #[inline(always)]

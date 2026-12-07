@@ -2,7 +2,7 @@
 
 ## Overview
 
-`fdebug` (Cargo package `fuckDebug` v0.2.4) is a user-mode software protection and integrity verification framework engineered for 64-bit Windows environments (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`). The framework implements defensive mechanisms across five concentric architectural layers, combining hardware-anchored entropy derivation, sharded PE image integrity verification, low-level exception handling (VEH), indirect system call dispatching, bytecode virtualization via TinyVM 2.0, and a decentralized atomic suspicion state machine.
+`fdebug` (Cargo package `fuckDebug` v0.3.0) is a user-mode software protection and integrity verification framework engineered for 64-bit Windows environments (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`). The framework implements defensive mechanisms across five concentric architectural layers, combining hardware-anchored entropy derivation, sharded PE image integrity verification, low-level exception handling (VEH), indirect system call dispatching, bytecode virtualization via TinyVM 2.0, and a decentralized atomic suspicion state machine.
 
 Rather than halting process execution with an abrupt crash or error dialogue when analysis tools are detected, `fdebug` employs a fail-poison architecture: detection events silently perturb internal transformation keys, execution tokens, and dynamic cryptographic seeds. Application execution continues, but downstream operations mathematically coupled to these tokens yield corrupted, unusable outputs without exposing discrete failure boundaries.
 
@@ -12,7 +12,7 @@ Rather than halting process execution with an abrupt crash or error dialogue whe
 
 ### Package Identity
 - Cargo Package Name: `fuckDebug`
-- Current Version: `0.2.4`
+- Current Version: `0.3.0`
 - Target Platform: Windows x86_64 (`x86_64-pc-windows-msvc`, `x86_64-pc-windows-gnu`)
 - Edition: Rust 2021
 
@@ -24,7 +24,7 @@ To reference the crate under its canonical package name:
 ```toml
 # Cargo.toml
 [dependencies]
-fuckDebug = "0.2.4"
+fuckDebug = "0.3.0"
 ```
 
 ```rust
@@ -46,7 +46,7 @@ To reference the crate using standard lowercase conventions:
 ```toml
 # Cargo.toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.2.4" }
+fdebug = { package = "fuckDebug", version = "0.3.0" }
 ```
 
 ```rust
@@ -119,7 +119,7 @@ The defense engine is structured into five concentric operational layers. Higher
                                           v
 +-----------------------------------------------------------------------------------+
 | Layer 2: Seed Orchestration & Bijective Key Derivation                            |
-|   - Asymmetric 3-Pipeline ARX Shard Recomposition: (s1 ^ s2).wrapping_add(s3)     |
+|   - Downward-Diffused Asymmetric 3-Pipeline ARX Shard Recomposition                 |
 |   - Pure Bijective KDF (fmix32) with Golden Ratio Offset (Eliminates f(0) = 0)    |
 |   - 4-Stage Non-Linear u8 Projection (Strict Avalanche Criterion, H ~ 7.998 bits) |
 |   - Lock-Free Atomic Cache with Monotonic Reseeding Epochs                        |
@@ -141,7 +141,7 @@ The defense engine is structured into five concentric operational layers. Higher
   Derives execution entropy directly from hardware CPUID leaves and serialized RDTSC counters. Validates PE image integrity by dividing the `.text` section into 1KB blocks, computing sharded checksums verified against compile-time anchors. Hooks early process initialization via a dedicated TLS callback in the `.CRT$XLB` section to sample debug registers (`Dr0` to `Dr7`) and PEB flags (`BeingDebugged`, `NtGlobalFlag`) before `main()` executes.
 
 - **Layer 2: Seed Orchestration & Bijective Key Derivation (`seed_orchestrator.rs`)**
-  Recomposes entropy shards through an asymmetric 3-pipeline ARX function `(s1 ^ s2).wrapping_add(s3)` designed to break linear XOR cancellation (`Delta ^ Delta = 0`). Feeds recomposed state into a pure bijective KDF (`fmix32` with a golden ratio offset `0x9E3779B9`) that eliminates zero fixed points (`f(0) != 0`). Projects 32-bit seeds into 8-bit virtual machine keys via a 4-stage non-linear ARX transformation satisfying the Strict Avalanche Criterion (SAC) with Shannon entropy $H \approx 7.998$ bits.
+  Recomposes entropy shards through a downward-diffused asymmetric 3-pipeline ARX function (`hardened_recompose`) designed to break linear XOR cancellation (`Delta ^ Delta = 0`) and algebraic MSB differential cancellations while preserving single-shard bijectivity. Feeds recomposed state into a pure bijective KDF (`fmix32` with a golden ratio offset `0x9E3779B9`) that eliminates zero fixed points (`f(0) != 0`). Projects 32-bit seeds into 8-bit virtual machine keys via a 4-stage non-linear ARX transformation satisfying the Strict Avalanche Criterion (SAC) with Shannon entropy $H \approx 7.998$ bits.
 
 - **Layer 3: Memory Stealth, Master VEH & Indirect Syscalls (`anti_dump.rs`, `enhanced_veh.rs`, `decoy_system.rs`)**
   Installs a first-priority Vectored Exception Handler (`AddVectoredExceptionHandler(1, ...)`) implementing a 5-phase dispatch pipeline. Validates stack integrity against Thread Environment Block (TEB) limits (`gs:[0x08]` / `gs:[0x10]`) and requires at least two valid frames via `RtlVirtualUnwind`. Deploys lock-free decoy memory regions configured with `PAGE_GUARD` to trap memory dumpers. Executes memory protection transitions (`NtProtectVirtualMemory`) through indirect system calls with a 64-byte 16-byte aligned stack reservation. Employs a lock-free liveness watchdog reading `KUSER_SHARED_DATA` interrupt ticks to detect thread suspension.
@@ -161,7 +161,7 @@ Configure `Cargo.toml` with the package alias:
 
 ```toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.2.4" }
+fdebug = { package = "fuckDebug", version = "0.3.0" }
 ```
 
 ### 2. Implementation Example
@@ -247,7 +247,7 @@ The protection engine relies on process-wide, mutable atomic singletons and glob
 - `POISON_SEED`: Global atomic seed mutated upon threat detection.
 - `GLOBAL_STATE_INITIALIZED`: Guard flag for the 128-shard suspicion table.
 - `SUSPICION_SHARDS`: 128 atomic integers (`AtomicU32`) shared across the entire address space.
-- `INTEGRITY_LOCK`: Global spin-wait CAS lock serializing SipHash-2-4 checksum calculation.
+- `INTEGRITY_LOCK_OWNER`: Global thread-ID-owned spin-wait CAS lock serializing SipHash-2-4 checksum calculation.
 - `DECOY_REGIONS`: Global array of 8 atomic decoy memory slots registered with `PAGE_GUARD`.
 
 When cargo tests run in default parallel mode (multi-threaded), multiple test functions concurrently access, reset, and mutate these global atomics. This causes cross-test race conditions, torn SipHash validations, and false-positive threat score accumulations, resulting in spurious test failures. Single-threaded execution (`--test-threads=1`) ensures deterministic test isolation.
@@ -281,8 +281,20 @@ When cargo tests run in default parallel mode (multi-threaded), multiple test fu
 4. **Virtualization Timing Jitter**:
    On virtualized cloud infrastructure, heavily loaded hosts, or nested VMs, CPU scheduling jitter and hypervisor exits can cause RDTSC timing checks to exceed calibrated thresholds, leading to potential false-positive suspicion accumulation. Applications deployed in high-jitter environments should evaluate timing sensitivity accordingly.
 
-5. **Clean-Run Signature Dynamics**:
-   The internal routine `verify_stealth_state()` validates that memory stealth has erased the NT PE signature. On environments where header erasure is constrained by operating system policies or unwind table dependencies, this check may flag pristine runs as suspicious. Refer to the Architecture Specification for details.
+5. **Clean-Run Stealth State & Header Verification**:
+   The internal routine `verify_stealth_state()` validates that memory stealth has applied `erase_critical_headers()` obfuscation (preserving `0x00004550` while obfuscating `AddressOfEntryPoint` and `SizeOfImage`, captured in `STEALTH_BASELINE`) or performed a full DOS + 264-byte `IMAGE_NT_HEADERS64` wipe via `erase_pe_header()`, without triggering false-positive poisoning on pristine post-`init_protector()` runs. Refer to the [Architecture Specification](docs/architecture.md) and [Formal Verification & Defect Remediation Ledger](docs/formal_verification.md) for details.
+
+---
+
+## M1–M3 Hardening & Defect Audit Summary
+
+The codebase has undergone end-to-end formal verification and production hardening across all 10 `src/protector/` modules using dual-mode Verus SMT proofs (`8` modules) and live Bolero property-based fuzzing (`102` harnesses across `10` modules, `134` total `verification_suite --lib` tests, plus `142` opaque-box `e2e_hardening_suite` tests):
+- **M1 (`F1`–`F4`)**: Safe `cpuid_helper` `rbx` preservation and non-zero fallback entropy; atomic CAS `INTEGRITY_TOKEN` evolution and PE header layout validation; universal `forall` ARX non-cancellation and immutable `BASE_SEED` coherence; `IntegrityLockGuard` serialization, pre-init TLS poison retention, and non-involutory MSB-latched poisoning.
+- **M2 (`F5`–`F8`)**: Unaligned-safe TinyVM memory reads, entry key snapshots, `op_call`/`op_ret` call stack, and score-decoupled semantics; overflow-free page alignment, seqlocked `DECOY_REGIONS`, unaligned-safe header obfuscation, and skew-safe KUSER liveness; full-`.text` VEH Phase 1, TEB stack bounds, and atomic DRx verification; 5-step x86-64 decoy prologue decoding.
+- **M3 (`F9`–`F11` & Challenger Remediation)**: `STEALTH_BASELINE`-reconciled `verify_stealth_state()` + full 264-byte `IMAGE_NT_HEADERS64` `erase_pe_header()` parity (`M3-CHAL-01`); `CANONICAL_CLEAN_TOKEN`-coupled `validate_license()` across `Protector` and `anti_debug`; overflow-free `u64` soft-corruption backoff, UTF-8 scalar-safe `String` corruption, `SecureResult::into_inner()` enforcement, and `i64` `ContextualCorruption`/`Corruptible` (`M3-CHAL-03`); full `Dr7 = 0` single-step sanitization (`M3-CHAL-02`), Hull-Dobell `DetectionVector` integrity, unpadded MAD timing, `"Microsoft Hv"` clean-host exemption, and zero clippy/fmt regressions.
+- **M4 Phase 2 Tier 5 Hardening (`GAP-1`–`GAP-12`)**: Lock-free `PENDING_VEH_SUSPICION` + `try_add_suspicion()` & `SYSTEM_LOAD_STATE.try_lock()` eliminating same-thread VEH spin-deadlocks; thread-ID-owned `INTEGRITY_LOCK_OWNER` & `DECOY_WRITE_LOCK_OWNER` with owner-checked release inside `safe_exit_stub()` prior to `ExitThread(0)` and non-blocking `try_add_suspicion(High)` in `decoy_system::add_tamper_suspicion()` (`GAP-8`); odd `DECOY_SEQ` parity repair (`seq.wrapping_add(1)`) inside `release_decoy_write_lock_if_owned_by_current_thread()` prior to clearing `DECOY_WRITE_LOCK_OWNER` (`GAP-9`); `#[unsafe(naked)]` `safe_exit_stub()` Windows x64 ABI stack realignment (`and rsp, -16; sub rsp, 0x20; call safe_exit_inner; ud2`) preventing `0xC0000005` in FLS/TLS SSE callbacks (`GAP-10`); lock-free seqlock + thread-ID-owned `DV_INITIALIZED` / `DV_TOKEN` / `DV_CHECKSUM` / `DV_LOCK_OWNER` / `DV_SEQ` replacing blocking `GLOBAL_DETECTION_VECTOR` `Mutex` with zero heap allocation under `DvWriteGuard` and owner-checked `DV_SEQ` parity repair inside `release_detection_vector_lock_if_owned_by_current_thread()` prior to `ExitThread(0)` (`GAP-11`); downward-diffused bijective `SeedOrchestrator::hardened_recompose` eliminating 100%-probability MSB differential cancellations across `(b ^ 0x8000_0000, h ^ 0x8000_0000, p)` and `(b, h ^ 0x8000_0000, p ^ 0x0004_0000)` with universal Verus non-cancellation/injectivity theorems and sound Release-green `prop_hardened_shard_recomposition_differential_non_cancellation` Bolero coverage (`GAP-12`); `Dr7.GD` (`0x2000`) + anomalous `(Dr7 & !0x400) != 0` detection and `poison_thread_context` `Dr0..3`/`Dr7`/`TF` sanitization; `erase_pe_header_at` & `get_size_of_image_in_pe` multi-region `VirtualQuery` + unaligned PE safety; prior-window `checkpoint_timing_anomaly` evaluation (`n = 5..=8`) & atomic CAS `GOLDEN_MARKER_HASH`; multi-region `VirtualQuery` memory validation in `tiny_vm`; `push imm32; ret` & `mov r64, imm64; call r64` detour detection in `decoy_system`; and case-insensitive `.md` enforcement (`0` new doc files).
+
+For the full defect tables, remediation options evaluated, legacy pre-fix test divergences, and verification outputs, see [Formal Verification & Defect Remediation Ledger](docs/formal_verification.md).
 
 ---
 
@@ -296,7 +308,7 @@ The `fdebug` documentation suite is organized into five modular technical specif
 | [API Reference](docs/api_reference.md) | Authoritative reference for all public Rust exports, including `Protector`, `SecureVault`, `ShieldedExecution`, `setup_anti_debug!`, and `guarded_value!`. |
 | [Integration Guide](docs/integration_guide.md) | Architectural design patterns (Shield, Sentinel, Checksum), real-world implementation samples, and VM opcode extension guidance. |
 | [Build Guide](docs/build_guide.md) | Build script customization (`build.rs`), build-time entropy injection (`FDEBUG_BUILD_SECRET`), toolchain prerequisites, and compilation profiles. |
-| [Formal Verification](docs/formal_verification.md) | Mathematical proof framework, Verus deductive SMT theorems, Bolero property fuzzing harnesses, and historical defect remediation ledger. |
+| [Formal Verification](docs/formal_verification.md) | Mathematical proof framework, Verus deductive SMT theorems, Bolero property fuzzing harnesses, consolidated M1–M3 defect audit & remediation options, and post-hardening verification results. |
 
 ---
 
@@ -304,7 +316,7 @@ The `fdebug` documentation suite is organized into five modular technical specif
 
 ```
 fdebug/
-|-- Cargo.toml                    # Crate definition (fuckDebug v0.2.4)
+|-- Cargo.toml                    # Crate definition (fuckDebug v0.3.0)
 |-- build.rs                      # Build-time random seed derivation (Shard 1)
 |-- src/
 |   |-- lib.rs                    # Library root export (pub mod protector)
@@ -325,7 +337,7 @@ fdebug/
 |   |-- api_reference.md          # Public API, trait, struct, and macro catalogue
 |   |-- integration_guide.md      # Integration patterns and practical implementation
 |   |-- build_guide.md            # Build system prerequisites and entropy customization
-|   `-- formal_verification.md    # Formal SMT proofs, fuzzing, and defect ledger
+|   `-- formal_verification.md    # Formal SMT proofs, fuzzing, M1-M3 audit & defect ledger
 |-- examples/                     # Practical integration examples
 |   |-- basic_protection.rs       # Basic initialization and status inspection
 |   |-- guarded_logic.rs          # Corruptible financial calculation pattern

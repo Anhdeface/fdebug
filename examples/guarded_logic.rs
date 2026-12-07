@@ -1,4 +1,4 @@
-use fuckDebug::protector::{setup_anti_debug, CoupledLogic, Corruptible};
+use fuckDebug::protector::{setup_anti_debug, Corruptible, CoupledLogic};
 
 struct FinancialReport {
     revenue: f64,
@@ -8,7 +8,8 @@ struct FinancialReport {
 // Triển khai Trait Corruptible để cho phép Silent Corruption
 impl Corruptible for FinancialReport {
     fn corrupt_if_needed(self, token: u64) -> Self {
-        if token % 7 == 0 { // Token hỏng sẽ dẫn đến corruption
+        if token.is_multiple_of(7) {
+            // Token hỏng sẽ dẫn đến corruption
             FinancialReport {
                 revenue: self.revenue * 0.5, // Giảm 50% doanh thu một cách bí ẩn
                 is_valid: false,
@@ -27,9 +28,9 @@ fn main() {
         // Logic tính toán thực tế nhận vào một 'token' bảo mật
         // Nếu môi trường sạch, token sẽ hợp lệ. Nếu có debugger, token là rác.
         let base_revenue = 1000000.0;
-        
+
         FinancialReport {
-            revenue: base_revenue + (token as f64 * 0.0001), 
+            revenue: base_revenue + (token as f64 * 0.0001),
             is_valid: true,
         }
     });

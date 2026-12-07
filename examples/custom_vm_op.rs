@@ -7,7 +7,7 @@ Nhiệm vụ: Thêm Opcode 'OP_CHECK_TIMESTAMP' để kiểm tra thời gian th�
 // BƯỚC 1: Thêm vào enum VmOp
 // pub enum VmOp {
 //     ...
-//     OP_CHECK_TIMESTAMP = auto_op!(0xAA), 
+//     OP_CHECK_TIMESTAMP = auto_op!(0xAA),
 // }
 
 // BƯỚC 2: Thêm state xử lý trong hàm vm_execute
@@ -19,7 +19,7 @@ Nhiệm vụ: Thêm Opcode 'OP_CHECK_TIMESTAMP' để kiểm tra thời gian th�
         vm.vip += 1;
         let start_time = vm.pop();
         let current_time = get_rdtsc(); // Giả định hàm lấy rdtsc
-        
+
         let delta = current_time - start_time;
         if delta > 100000 { // Nếu quá chậm (debugger breakpoint)
             add_suspicion(DetectionSeverity::High);

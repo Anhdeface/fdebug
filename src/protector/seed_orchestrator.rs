@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 //! # Seed Orchestrator - Runtime Seed Reconstruction & Key Derivation (Hardened Layer 2)
-//! 
+//!
 //! Formally hardened multi-source entropy orchestration engine for `fuckDebug`.
 //! Reconstructs the dynamic seed at runtime using non-linear ARX recomposition,
 //! bijective fixed-point-free key derivation, and thread-safe atomic caching.
@@ -29,6 +29,11 @@ use crate::protector::pe_integrity;
 /// Atomic cache for reconstructed dynamic seed
 /// Initialized lazily to 0. Evaluates in ~1-2 nanoseconds via atomic Acquire load.
 static RECONSTRUCTED_SEED: AtomicU32 = AtomicU32::new(0);
+
+/// Immutable baseline dynamic seed captured on initial reconstruction.
+/// Remains coherent across `reseed_with_token` / `invalidate_cache` so `global_state`
+/// shard masks, pair map, and baseline `POISON_SEED` stay consistent.
+static BASE_SEED: AtomicU32 = AtomicU32::new(0);
 
 /// Monotonically increasing epoch counter for dynamic re-seeding and cache invalidation
 static SEED_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -89,12 +94,39 @@ impl SeedOrchestrator {
     fn init_and_cache_seed() -> u32 {
         let computed = Self::compute_seed();
         // Ensure computed seed is strictly non-zero
-        let seed = if computed == 0 { GOLDEN_RATIO_32 } else { computed };
+        let seed = if computed == 0 {
+            GOLDEN_RATIO_32
+        } else {
+            computed
+        };
+
+        let _ = BASE_SEED.compare_exchange(0, seed, Ordering::SeqCst, Ordering::Acquire);
 
         match RECONSTRUCTED_SEED.compare_exchange(0, seed, Ordering::SeqCst, Ordering::Acquire) {
             Ok(_) => seed,
             Err(actual) => actual,
         }
+    }
+
+    /// Return the immutable baseline reconstructed seed (coherent across `reseed_with_token`).
+    #[inline(always)]
+    pub fn get_base_seed() -> u32 {
+        let base = BASE_SEED.load(Ordering::Acquire);
+        if base != 0 {
+            return base;
+        }
+        let _ = Self::reconstruct();
+        BASE_SEED.load(Ordering::Acquire)
+    }
+
+    /// Canonical 4-byte XOR fold projection of a 32-bit seed.
+    #[inline(always)]
+    pub fn xor_fold_u8(val: u32) -> u8 {
+        let b0 = (val & 0xFF) as u8;
+        let b1 = ((val >> 8) & 0xFF) as u8;
+        let b2 = ((val >> 16) & 0xFF) as u8;
+        let b3 = ((val >> 24) & 0xFF) as u8;
+        b0 ^ b1 ^ b2 ^ b3
     }
 
     /// Compute the master seed combining all entropy shards via hardened ARX recomposition
@@ -111,9 +143,7 @@ impl SeedOrchestrator {
         };
 
         #[cfg(not(target_os = "windows"))]
-        let (hw_entropy, integrity_hash) = {
-            (0xA5A5A5A5u32, 0x5A5A5A5Au32)
-        };
+        let (hw_entropy, integrity_hash) = { (0xA5A5A5A5u32, 0x5A5A5A5Au32) };
 
         // 1. Resilient non-linear ARX shard recomposition
         let recomposed = Self::hardened_recompose(BUILD_TIME_SEED, hw_entropy, integrity_hash);
@@ -127,11 +157,7 @@ impl SeedOrchestrator {
         }
 
         // 4. Guarantee non-zero 8-bit XOR fold projection
-        let b0 = (final_seed & 0xFF) as u8;
-        let b1 = ((final_seed >> 8) & 0xFF) as u8;
-        let b2 = ((final_seed >> 16) & 0xFF) as u8;
-        let b3 = ((final_seed >> 24) & 0xFF) as u8;
-        if (b0 ^ b1 ^ b2 ^ b3) == 0 {
+        if Self::xor_fold_u8(final_seed) == 0 {
             final_seed ^= 0x01020408;
         }
 
@@ -139,13 +165,23 @@ impl SeedOrchestrator {
     }
 
     /// Hardened Non-Linear ARX Shard Recomposition.
-    /// Resists linear XOR cancellation (DEF-L2-02) and zero-sum collapse (DEF-L2-03).
+    /// Resists linear XOR cancellation (DEF-L2-02), zero-sum collapse (DEF-L2-03),
+    /// and algebraic MSB differential cancellation across `(b, h)` and `(h, p)` (GAP-12),
+    /// while remaining strictly bijective in each individual shard `(b, h, p)`.
     #[inline(always)]
     pub fn hardened_recompose(b: u32, h: u32, p: u32) -> u32 {
-        let s1 = b.wrapping_add(FIBONACCI_HASH_32);
-        let s2 = (h ^ MURMUR3_C1).wrapping_mul(GOLDEN_RATIO_32);
-        let s3 = (p.rotate_left(13)).wrapping_add(MURMUR3_C2);
-        (s1 ^ s2).wrapping_add(s3)
+        let s1_a = (b.rotate_left(1)).wrapping_add(FIBONACCI_HASH_32);
+        let s1 = (s1_a ^ ((s1_a >> 15) << 1)).wrapping_mul(MURMUR3_C2);
+
+        let s2_a = (h ^ MURMUR3_C1).wrapping_mul(GOLDEN_RATIO_32);
+        let s2 = (s2_a ^ ((s2_a >> 16) << 1)).wrapping_mul(MURMUR3_C2);
+
+        let p0 = p ^ (p >> 1);
+        let s3_a = (p0.rotate_left(14)).wrapping_add(MURMUR3_C2);
+        let s3 = (s3_a ^ ((s3_a >> 15) << 1)).wrapping_mul(FIBONACCI_HASH_32);
+
+        let combined = (s1 ^ s2).wrapping_add(s3);
+        combined ^ (combined >> 16)
     }
 
     /// Backward-compatible alias for hardened ARX shard recomposition
@@ -256,8 +292,7 @@ impl SeedOrchestrator {
     }
 
     /// Asymmetric Dual-Stream ARX Token Folding (64-bit to 32-bit).
-    /// Addresses symmetric token injection by mathematically guaranteeing that
-    /// symmetric tokens (high 32 == low 32) do not cancel to zero.
+    /// Guarantees that any non-zero 64-bit token folds to a non-zero 32-bit value.
     #[inline(always)]
     pub fn arx_fold_token64(token: u64, domain_sep: u32) -> u32 {
         let low = token as u32;
@@ -265,11 +300,17 @@ impl SeedOrchestrator {
 
         let u1 = (low.wrapping_add(domain_sep)).wrapping_mul(GOLDEN_RATIO_32);
         let u2 = ((high.rotate_left(11)) ^ MURMUR3_C1).wrapping_mul(MURMUR3_C2);
-        (u1 ^ u2).rotate_right(7).wrapping_add(u1)
+        let res = (u1 ^ u2).rotate_right(7).wrapping_add(u1);
+        if token != 0 && res == 0 {
+            GOLDEN_RATIO_32
+        } else {
+            res
+        }
     }
 
     /// Dynamic Seed Evaluation with Threat Score and Poison Token Coupling.
-    /// Utilizes ARX mixing to prevent cancellation even when high 32 == low 32 in poison token.
+    /// Utilizes full non-linear ARX token folding and deterministic divergence fallback
+    /// so non-zero threat/poison inputs never cancel out or return `base` or `0`.
     #[inline(always)]
     pub fn evaluate_dynamic_seed(threat_score: u32, poison_token: u64) -> u32 {
         let base = Self::reconstruct();
@@ -277,24 +318,45 @@ impl SeedOrchestrator {
             return base;
         }
 
-        let p_low = poison_token as u32;
-        let p_high = (poison_token >> 32) as u32;
-        // Non-linear ARX fold breaks symmetry if p_low == p_high
-        let poison_mixed = (p_low.wrapping_add(GOLDEN_RATIO_32)).rotate_left(7) ^ p_high;
+        let poison_mixed = if poison_token == 0 {
+            0
+        } else {
+            let folded = Self::arx_fold_token64(poison_token, DOMAIN_POISON);
+            if folded == 0 {
+                GOLDEN_RATIO_32
+            } else {
+                folded
+            }
+        };
         let threat_mixed = (threat_score.wrapping_mul(MURMUR3_C1)).rotate_left(13);
 
-        let dynamic_val = (base.wrapping_add(poison_mixed)) ^ threat_mixed;
-        if dynamic_val == 0 {
-            GOLDEN_RATIO_32
-        } else {
-            dynamic_val
+        let mut dynamic_val = (base.wrapping_add(poison_mixed)) ^ threat_mixed;
+        if dynamic_val == 0 || dynamic_val == base {
+            let alt = base ^ GOLDEN_RATIO_32;
+            dynamic_val = if alt == 0 {
+                base ^ FIBONACCI_HASH_32
+            } else {
+                alt
+            };
         }
+        dynamic_val
     }
 
     /// Dynamically re-seed the orchestrator with a security token update.
+    /// Enforces both non-zero 32-bit seed and non-zero 8-bit XOR fold while preserving
+    /// divergence from `base` when `dynamic_token != 0`.
     #[inline(always)]
     pub fn reseed_with_token(dynamic_token: u64) -> u32 {
-        let new_seed = Self::evaluate_dynamic_seed(0, dynamic_token);
+        let base = Self::reconstruct();
+        let mut new_seed = Self::evaluate_dynamic_seed(0, dynamic_token);
+        if Self::xor_fold_u8(new_seed) == 0 {
+            let c1 = new_seed ^ 0x01020408;
+            new_seed = if dynamic_token != 0 && c1 == base {
+                new_seed ^ 0x02040810
+            } else {
+                c1
+            };
+        }
         RECONSTRUCTED_SEED.store(new_seed, Ordering::Release);
         SEED_EPOCH.fetch_add(1, Ordering::Release);
         new_seed
@@ -318,6 +380,12 @@ impl SeedOrchestrator {
 // PUBLIC CONVENIENCE APIS
 // ============================================================================
 
+/// Public API to get the immutable baseline dynamic seed.
+#[inline(always)]
+pub fn get_base_seed() -> u32 {
+    SeedOrchestrator::get_base_seed()
+}
+
 /// Public API to get the reconstructed seed (cached read).
 #[inline(always)]
 pub fn get_dynamic_seed() -> u32 {
@@ -334,12 +402,7 @@ pub fn reconstruct() -> u32 {
 /// Evaluates the canonical 4-byte projection of the reconstructed seed.
 #[inline(always)]
 pub fn get_dynamic_seed_u8() -> u8 {
-    let seed = get_dynamic_seed();
-    let byte0 = (seed & 0xFF) as u8;
-    let byte1 = ((seed >> 8) & 0xFF) as u8;
-    let byte2 = ((seed >> 16) & 0xFF) as u8;
-    let byte3 = ((seed >> 24) & 0xFF) as u8;
-    byte0 ^ byte1 ^ byte2 ^ byte3
+    SeedOrchestrator::xor_fold_u8(get_dynamic_seed())
 }
 
 /// Convenience accessor for hardened non-linear 8-bit projection of live dynamic seed.
@@ -388,18 +451,32 @@ mod tests {
         let output2 = SeedOrchestrator::avalanche_mix(input2);
         let diff = output1 ^ output2;
         let bit_changes = diff.count_ones();
-        assert!(bit_changes >= 8, "Avalanche effect should change at least 25% of bits, got {}", bit_changes);
+        assert!(
+            bit_changes >= 8,
+            "Avalanche effect should change at least 25% of bits, got {}",
+            bit_changes
+        );
     }
 
     #[test]
     fn test_hardened_zero_fixed_point_eliminated() {
-        assert_ne!(SeedOrchestrator::hardened_kdf(0), 0, "Hardened KDF must eliminate origin fixed point f(0) == 0");
-        assert_ne!(SeedOrchestrator::pure_bijective_kdf(0), 0, "Pure bijective KDF must eliminate f(0) == 0");
+        assert_ne!(
+            SeedOrchestrator::hardened_kdf(0),
+            0,
+            "Hardened KDF must eliminate origin fixed point f(0) == 0"
+        );
+        assert_ne!(
+            SeedOrchestrator::pure_bijective_kdf(0),
+            0,
+            "Pure bijective KDF must eliminate f(0) == 0"
+        );
     }
 
     #[test]
     fn test_pure_bijective_kdf_roundtrip() {
-        let test_cases = [0u32, 1, 2, 42, 0x12345678, 0x9E3779B9, 0x85EBCA6B, 0xDEADBEEF, 0xFFFFFFFF];
+        let test_cases = [
+            0u32, 1, 2, 42, 0x12345678, 0x9E3779B9, 0x85EBCA6B, 0xDEADBEEF, 0xFFFFFFFF,
+        ];
         for &val in &test_cases {
             let fwd = SeedOrchestrator::pure_bijective_kdf(val);
             let rev = SeedOrchestrator::inv_pure_bijective_kdf(fwd);
@@ -418,7 +495,10 @@ mod tests {
         let delta = 0x5A5A5A5A;
         let clean = SeedOrchestrator::hardened_recompose(b, h, p);
         let tampered = SeedOrchestrator::hardened_recompose(b, h ^ delta, p ^ delta);
-        assert_ne!(clean, tampered, "ARX recomposition must resist simultaneous delta cancellation");
+        assert_ne!(
+            clean, tampered,
+            "ARX recomposition must resist simultaneous delta cancellation"
+        );
     }
 
     #[test]
@@ -426,7 +506,10 @@ mod tests {
         let base = SeedOrchestrator::reconstruct();
         let symmetric_token = 0xDEADBEEF_DEADBEEFu64;
         let evaluated = SeedOrchestrator::evaluate_dynamic_seed(0, symmetric_token);
-        assert_ne!(evaluated, base, "Dynamic evaluation must diverge even under symmetric 64-bit token");
+        assert_ne!(
+            evaluated, base,
+            "Dynamic evaluation must diverge even under symmetric 64-bit token"
+        );
     }
 
     #[test]

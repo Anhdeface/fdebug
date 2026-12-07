@@ -1,6 +1,6 @@
 # fuckDebug API Reference
 
-Authoritative technical reference for the public application programming interface (API) of crate `fuckDebug` (version 0.2.4).
+Authoritative technical reference for the public application programming interface (API) of crate `fuckDebug` (version 0.3.0).
 
 ---
 
@@ -8,7 +8,7 @@ Authoritative technical reference for the public application programming interfa
 
 ### 1.1 Package Identity
 - **Cargo Package Name**: `fuckDebug`
-- **Current Version**: `0.2.4`
+- **Current Version**: `0.3.0`
 - **Rust Edition**: `2021`
 - **Target Platform**: Windows x86_64 (`target_os = "windows"`, `target_arch = "x86_64"`)
 - **Compiler Note**: The Rust compiler issues a standard style warning (`warning: crate fuckDebug should have a snake case name`) during compilation due to the PascalCase/CamelCase package name in `Cargo.toml`.
@@ -18,7 +18,7 @@ Authoritative technical reference for the public application programming interfa
 #### Direct Import
 ```toml
 [dependencies]
-fuckDebug = "0.2.4"
+fuckDebug = "0.3.0"
 # Or path-based:
 # fuckDebug = { path = "../fuckDebug" }
 ```
@@ -41,7 +41,7 @@ use fuckDebug::protector::{
 If project naming guidelines favor `fdebug`, Cargo allows package-level renaming:
 ```toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.2.4" }
+fdebug = { package = "fuckDebug", version = "0.3.0" }
 # Or path-based:
 # fdebug = { package = "fuckDebug", path = "../fuckDebug" }
 ```
@@ -186,7 +186,7 @@ Instantiates the protector engine directly.
   - Poison latch: `transformation_key = key_1 ^ POISON_SEED.load(Ordering::SeqCst)`.
 - **Side-Effects**:
   - Increments global invocation counter. Every 10 calls, performs deep checks (timing anomaly detection, decoy watchdog, PE integrity heartbeat, `KUSER_SHARED_DATA` liveness audit).
-  - Verifies PE NT header signature. If signature `0x00004550` is intact (indicating anti-dump header erasure failed or was reversed), calls `global_state::poison_encryption_on_dump_attempt()`.
+  - Verifies PE header stealth state via `verify_stealth_state()`: accepts matching `STEALTH_BASELINE` post-`erase_critical_headers()` obfuscation (preserving `0x00004550`), full DOS + 264-byte `IMAGE_NT_HEADERS64` erasure via `erase_pe_header()`, or valid pre-init PE headers, while calling `global_state::poison_encryption_on_dump_attempt()` on header tampering or partial zeroing.
 - **Thread Safety**: Fully thread-safe. Multiple threads can invoke `run_secure` concurrently.
 
 ##### `pub fn run_coupled<F>(&self, operation: F) -> T where F: FnOnce(u64) -> T, T: Corruptible`
@@ -211,8 +211,8 @@ Decrypts ciphertext previously produced by `encrypt_data`.
 ##### `pub fn validate_license(&self, license_key: &str) -> bool`
 Validates license strings while mathematically binding the result to runtime security integrity.
 - **Parameters**: `license_key: &str` - Candidate license key string.
-- **Returns**: `bool` - `true` if valid and uncorrupted; `false` or randomized boolean if invalid or debugged.
-- **Coupling Mechanism**: Computes `base_result ^ ((token % 2) == 0)`. If `token` is corrupted, validation results invert stochastically.
+- **Returns**: `bool` - `true` if valid and uncorrupted; `false` if invalid, poisoned, or debugged.
+- **Coupling Mechanism**: Computes `base_result && ((token ^ CANONICAL_CLEAN_TOKEN) == 0)`, where `base_result` (`anti_debug::validate_license`) validates the 32-character ASCII alphanumeric format, unmasks `DetectionVector::token` bytes to verify uncorrupted `GLOBAL_ENCRYPTION_KEY`/`GLOBAL_VIRTUAL_MACHINE_KEY` (`0x42`), verifies `DetectionVector` keyed integrity and `POISON_SEED` clean baseline, and requires `get_suspicion_score() <= 50`.
 
 ##### `pub fn get_detection_details(&self) -> DetectionDetails`
 Queries current diagnostic state across individual detection vectors.
@@ -269,9 +269,9 @@ Constructs a new `SecureResult`.
 
 #### Methods
 
-##### `pub fn into_inner(self) -> T`
+##### `pub fn into_inner(self) -> T where T: ContextualCorruption`
 Consumes the wrapper and returns the inner value.
-- **Returns**: `T`. If `is_corrupted` is true, routes through `apply_contextual_corruption(self.value)`.
+- **Returns**: `T`. If `is_corrupted` is true, returns `self.value.corrupt_if_needed()`; otherwise returns `self.value` unmodified.
 
 ##### `pub fn into_inner_specialized(self) -> T where T: ContextualCorruption`
 Specialized extraction for types implementing `ContextualCorruption`.
@@ -320,12 +320,12 @@ Retrieves the 32-bit master dynamic seed.
 - **Performance**: Cached evaluation completes in ~1-3 nanoseconds via lock-free atomic `Acquire` load. Cold evaluation takes ~50-100 microseconds.
 
 ##### `pub fn hardened_recompose(b: u32, h: u32, p: u32) -> u32`
-Combines build seed `b`, hardware entropy `h`, and PE section hash `p` via 3-pipeline ARX recomposition:
-$$s_1 = b + \text{0x61C88647} \pmod{2^{32}}$$
-$$s_2 = ((h \oplus \text{0x85EBCA6B}) \times \text{0x9E3779B9}) \pmod{2^{32}}$$
-$$s_3 = ((p \lll 13) + \text{0xC2B2AE35}) \pmod{2^{32}}$$
-$$\text{recomposed} = (s_1 \oplus s_2) + s_3 \pmod{2^{32}}$$
-- **Properties**: Resists differential XOR cancellation ($\forall \Delta \neq 0, \text{recompose}(b, h \oplus \Delta, p \oplus \Delta) \neq \text{recompose}(b, h, p)$) and zero-sum collapse ($\text{recompose}(0, 0, 0) = \text{0xC5AFC6F9} \neq 0$).
+Combines build seed `b`, hardware entropy `h`, and PE section hash `p` via downward-diffused 3-pipeline ARX recomposition (`GAP-12`):
+$$s_{1a} = ((b \lll 1) + \text{0x61C88647}) \pmod{2^{32}}, \quad s_1 = ((s_{1a} \oplus ((s_{1a} \gg 15) \ll 1)) \times \text{0xC2B2AE35}) \pmod{2^{32}}$$
+$$s_{2a} = ((h \oplus \text{0x85EBCA6B}) \times \text{0x9E3779B9}) \pmod{2^{32}}, \quad s_2 = ((s_{2a} \oplus ((s_{2a} \gg 16) \ll 1)) \times \text{0xC2B2AE35}) \pmod{2^{32}}$$
+$$p_0 = p \oplus (p \gg 1), \quad s_{3a} = ((p_0 \lll 14) + \text{0xC2B2AE35}) \pmod{2^{32}}, \quad s_3 = ((s_{3a} \oplus ((s_{3a} >> 15) \ll 1)) \times \text{0x61C88647}) \pmod{2^{32}}$$
+$$\text{combined} = ((s_1 \oplus s_2) + s_3) \pmod{2^{32}}, \quad \text{recomposed} = \text{combined} \oplus (\text{combined} \gg 16)$$
+- **Properties**: Strictly bijective in each individual shard $(b, h, p)$, breaks linear XOR cancellation ($\text{recompose}(b, h \oplus \text{0x5A5A5A5A}, p \oplus \text{0x5A5A5A5A}) \neq \text{recompose}(b, h, p)$) and algebraic MSB cancellations ($(b \oplus \text{0x80000000}, h \oplus \text{0x80000000}, p)$ and $(b, h \oplus \text{0x80000000}, p \oplus \text{0x00040000})$), and resists zero-sum collapse ($\text{recompose}(0, 0, 0) = \text{0x76C324A8} \neq 0$).
 
 ##### `pub fn pure_bijective_kdf(x: u32) -> u32`
 Applies fixed-point-free bijective permutation:
@@ -407,11 +407,12 @@ pub trait Corruptible {
 
 | Type | Soft Corruption (Delay) | Hard Corruption Trigger | Corruption Logic |
 |---|---|---|---|
-| `String` | $(score - 50)^2$ ms (capped at 50ms on main thread) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Transposes character at index $token \pmod{len}$. Digits shift $+1 \pmod{10}$, lowercase $+1 \pmod{26}$, uppercase $+1 \pmod{26}$, others XOR `0x20`. |
-| `Vec<u8>` | $(score - 50)^2$ ms (capped at 50ms on main thread) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Increments byte at index $token \pmod{len}$ via `wrapping_add(1)`. |
-| `bool` | $(score - 50)^2$ ms (capped at 50ms on main thread) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Inverts boolean value: `!self`. |
-| `u32` | $(score - 50)^2$ ms (capped at 50ms on main thread) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Adds lower 32 bits of token: `self.wrapping_add(token as u32)`. |
-| `f64` | $(score - 50)^2$ ms (capped at 50ms on main thread) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Multiplies by drift factor: `self * (1.0 + (token as f64 * 0.0001))`. |
+| `String` | $(score - 50)^2$ ms in `u64` (capped at `50ms` on `"main"`, `500ms` on other threads) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Mutates Unicode scalar at char index $token \pmod{chars.len()}$. Digits shift $+1 \pmod{10}$, lowercase/uppercase $+1 \pmod{26}$, other ASCII XOR `0x20`, non-ASCII scalars flip bit 0 (`cp ^ 1`). |
+| `Vec<u8>` | $(score - 50)^2$ ms in `u64` (capped at `50ms` on `"main"`, `500ms` on other threads) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Increments byte at index $token \pmod{len}$ via `wrapping_add(1)`. |
+| `bool` | $(score - 50)^2$ ms in `u64` (capped at `50ms` on `"main"`, `500ms` on other threads) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Inverts boolean value: `!self`. |
+| `u32` | $(score - 50)^2$ ms in `u64` (capped at `50ms` on `"main"`, `500ms` on other threads) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Adds non-zero lower 32 bits (`if (token as u32) == 0 { 1 } else { token as u32 }`) via `wrapping_add`. |
+| `i64` | $(score - 50)^2$ ms in `u64` (capped at `50ms` on `"main"`, `500ms` on other threads) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Adds non-zero signed 64-bit delta (`if (token as i64) == 0 { 1 } else { token as i64 }`) via `wrapping_add`. |
+| `f64` | $(score - 50)^2$ ms in `u64` (capped at `50ms` on `"main"`, `500ms` on other threads) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Multiplies by drift factor: `self * (1.0 + (token as f64 * 0.0001))`. |
 
 ---
 
@@ -427,10 +428,11 @@ pub trait ContextualCorruption {
 
 - **Implementations**:
   - `f64`: Multiplies by `0.99`.
-  - `String`: Mutates single character at `(cpu_entropy % len)` index.
+  - `String`: Mutates Unicode scalar at `(cpu_entropy % chars.len())` character index (UTF-8 boundary safe; non-ASCII scalars flip bit 0 via `cp ^ 1`).
   - `Vec<u8>`: Flips bit at `(cpu_entropy % len)` index via `wrapping_add(1)`.
   - `bool`: Inverts boolean (`!self`).
-  - `u32`: Adds `get_cpu_entropy()`.
+  - `u32`: Adds non-zero `get_cpu_entropy()` (`1` fallback if `0`) via `wrapping_add`.
+  - `i64`: Adds non-zero `get_cpu_entropy() as i64` (`1` fallback if `0`) via `wrapping_add`.
 
 ---
 

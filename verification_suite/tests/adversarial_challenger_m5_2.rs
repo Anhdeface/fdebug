@@ -25,10 +25,9 @@ use std::thread;
 use std::time::Instant;
 
 use verification_suite::protector::seed_orchestrator::{
-    get_dynamic_seed, get_dynamic_seed_u8, get_hardened_seed_u8, reconstruct,
-    SeedOrchestrator, DOMAIN_INTEGRITY, DOMAIN_POISON, DOMAIN_THREAT,
-    EXPECTED_POISON_MASK, GOLDEN_INTEGRITY_TOKEN, GOLDEN_RATIO_32,
-    MURMUR3_C1, MURMUR3_C1_INV, MURMUR3_C2, MURMUR3_C2_INV,
+    get_dynamic_seed, get_dynamic_seed_u8, get_hardened_seed_u8, reconstruct, SeedOrchestrator,
+    DOMAIN_INTEGRITY, DOMAIN_POISON, DOMAIN_THREAT, EXPECTED_POISON_MASK, GOLDEN_INTEGRITY_TOKEN,
+    GOLDEN_RATIO_32, MURMUR3_C1, MURMUR3_C1_INV, MURMUR3_C2, MURMUR3_C2_INV,
 };
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -314,7 +313,8 @@ fn test_adversarial_lock_free_concurrency_and_epoch_monotonicity() {
     }
 
     for h in handles {
-        h.join().expect("Worker thread panicked during concurrency stress");
+        h.join()
+            .expect("Worker thread panicked during concurrency stress");
     }
 
     let final_epoch = SeedOrchestrator::get_epoch();

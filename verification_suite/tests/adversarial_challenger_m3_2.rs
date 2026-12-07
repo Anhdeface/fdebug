@@ -42,9 +42,8 @@ use std::thread;
 use verification_suite::protector::anti_dump::{self, parse_ssn_from_stub};
 
 use windows::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, VirtualProtect,
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
-    PAGE_NOACCESS, PAGE_READWRITE,
+    VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS,
+    PAGE_READWRITE,
 };
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -82,7 +81,7 @@ fn test_adversarial_f10_edr_12byte_detour_permutations() {
         ];
         detour.extend_from_slice(&target.to_le_bytes());
         detour.extend_from_slice(&[0xFF, 0xE0]); // jmp rax
-        detour.extend_from_slice(&[0x90; 20]);   // trailing padding
+        detour.extend_from_slice(&[0x90; 20]); // trailing padding
 
         let res = parse_ssn_from_stub(&detour);
         assert_eq!(
@@ -102,7 +101,7 @@ fn test_adversarial_f10_edr_5byte_relative_jump_permutations() {
         1,
         -1,
         0x50,
-        0x2B8,       // Contains 0xB8 in lower byte
+        0x2B8, // Contains 0xB8 in lower byte
         0x1000,
         0x7FFF_FFFF,
         -0x1000,
@@ -136,7 +135,8 @@ fn test_adversarial_f10_short_jumps_and_trap_opcodes() {
         let mut stub = vec![0xEB, disp];
         stub.extend_from_slice(&[0x90; 30]);
         assert_eq!(
-            parse_ssn_from_stub(&stub), None,
+            parse_ssn_from_stub(&stub),
+            None,
             "ADVERSARIAL-F10-FAIL: 2-byte short JMP EB {:02X} was not rejected!",
             disp
         );
@@ -146,15 +146,25 @@ fn test_adversarial_f10_short_jumps_and_trap_opcodes() {
     let trap_patterns: &[(&str, &[u8])] = &[
         ("Single INT 3", &[0xCC; 32]),
         ("Single INT 1 (ICEBP)", &[0xF1; 32]),
-        ("UD2 (Undefined Opcode)", &[0x0F, 0x0B, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
-        ("INT 3 2-byte form (CD 03)", &[0xCD, 0x03, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
-        ("Legacy INT 2E (CD 2E)", &[0xCD, 0x2E, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
+        (
+            "UD2 (Undefined Opcode)",
+            &[0x0F, 0x0B, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90],
+        ),
+        (
+            "INT 3 2-byte form (CD 03)",
+            &[0xCD, 0x03, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90],
+        ),
+        (
+            "Legacy INT 2E (CD 2E)",
+            &[0xCD, 0x2E, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90],
+        ),
         ("HLT sequence", &[0xF4; 32]),
     ];
 
     for (name, pattern) in trap_patterns {
         assert_eq!(
-            parse_ssn_from_stub(pattern), None,
+            parse_ssn_from_stub(pattern),
+            None,
             "ADVERSARIAL-F10-FAIL: Trap pattern '{}' was not rejected!",
             name
         );
@@ -344,23 +354,13 @@ fn test_adversarial_f10_hardware_page_boundary_guard() {
     unsafe {
         // Allocate 2 consecutive 4KB virtual pages: Page 0 (accessible), Page 1 (guarded)
         let total_size = 8192;
-        let base = VirtualAlloc(
-            None,
-            total_size,
-            MEM_COMMIT | MEM_RESERVE,
-            PAGE_READWRITE,
-        );
+        let base = VirtualAlloc(None, total_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         assert!(!base.is_null(), "VirtualAlloc failed in test setup");
 
         // Protect Page 1 (offset 4096..8192) as PAGE_NOACCESS
         let page1 = (base as usize + 4096) as *mut std::ffi::c_void;
         let mut old_protect = windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS(0);
-        let protect_res = VirtualProtect(
-            page1,
-            4096,
-            PAGE_NOACCESS,
-            &mut old_protect,
-        );
+        let protect_res = VirtualProtect(page1, 4096, PAGE_NOACCESS, &mut old_protect);
         assert!(protect_res.is_ok(), "VirtualProtect PAGE_NOACCESS failed");
 
         let page0_ptr = base as *mut u8;
@@ -450,10 +450,22 @@ fn test_adversarial_f10_ssn_semantic_range_limits() {
         (0x0000_0001, Some(1), "SSN = 1 (lowest valid SSN)"),
         (0x0000_0002, Some(2), "SSN = 2 (valid)"),
         (0x0000_002C, Some(0x2C), "SSN = 0x2C (NtTerminateProcess)"),
-        (0x0000_0050, Some(0x50), "SSN = 0x50 (NtProtectVirtualMemory)"),
+        (
+            0x0000_0050,
+            Some(0x50),
+            "SSN = 0x50 (NtProtectVirtualMemory)",
+        ),
         (0x0000_0FFE, Some(0x0FFE), "SSN = 4094 (valid high)"),
-        (0x0000_0FFF, Some(0x0FFF), "SSN = 4095 (maximum valid NT SSN)"),
-        (0x0000_1000, None, "SSN = 4096 (exact architectural ceiling 0x1000)"),
+        (
+            0x0000_0FFF,
+            Some(0x0FFF),
+            "SSN = 4095 (maximum valid NT SSN)",
+        ),
+        (
+            0x0000_1000,
+            None,
+            "SSN = 4096 (exact architectural ceiling 0x1000)",
+        ),
         (0x0000_1001, None, "SSN = 4097 (out of range)"),
         (0x0000_2000, None, "SSN = 0x2000 (out of range)"),
         (0x0000_7FFF, None, "SSN = 0x7FFF (out of range)"),
@@ -586,7 +598,10 @@ fn test_adversarial_f10_prefix_bit_flip_necessity_oracle() {
         }
     }
 
-    assert_eq!(bit_flips_tested, 32, "Must test exactly 32 single-bit corruptions");
+    assert_eq!(
+        bit_flips_tested, 32,
+        "Must test exactly 32 single-bit corruptions"
+    );
 }
 
 // ============================================================================
@@ -617,7 +632,8 @@ fn test_adversarial_f10_concurrent_reentrancy_stress() {
                         1 => {
                             // EDR 12-byte detour
                             let detour = [
-                                0x48, 0xB8, 0x34, 0x12, 0x00, 0x80, 0xFA, 0x7F, 0x00, 0x00, 0xFF, 0xE0,
+                                0x48, 0xB8, 0x34, 0x12, 0x00, 0x80, 0xFA, 0x7F, 0x00, 0x00, 0xFF,
+                                0xE0,
                             ];
                             let res = parse_ssn_from_stub(&detour);
                             assert_eq!(res, None);
@@ -649,7 +665,8 @@ fn test_adversarial_f10_concurrent_reentrancy_stress() {
         .collect();
 
     for h in handles {
-        h.join().expect("Worker thread panicked during reentrancy stress!");
+        h.join()
+            .expect("Worker thread panicked during reentrancy stress!");
     }
 }
 

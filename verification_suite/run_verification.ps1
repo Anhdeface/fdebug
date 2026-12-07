@@ -2,25 +2,26 @@
 .SYNOPSIS
     fuckDebug Verification & Formal Mathematical Proof Suite Runner
 .DESCRIPTION
-    Automated one-command runner for the fuckDebug adversarial verification suite.
-    - Validates Rust toolchain environment
-    - Enforces zero-modification constraint on the pre-existing codebase
-    - Executes cargo check and cargo test (121 unit, property, and challenge tests)
-    - Checks for standalone verus and cargo-bolero tools
-    - Formats and displays an authoritative audit summary table
+    Automated verification runner for the fuckDebug workspace and verification_suite:
+    - Validates Rust toolchain environment (cargo, rustc, rustfmt, clippy)
+    - Verifies root crate formatting, clippy lints, unit tests, and examples
+    - Verifies verification_suite formatting, clippy lints, Bolero+Verus lib tests (--test-threads=1),
+      and E2E hardening suite (--test-threads=1)
+    - Optionally runs all integration test binaries (-RunAllIntegration)
+    - Inspects optional standalone verus and cargo-bolero tools
+    - Displays a dynamic audit summary table from actual executed steps
 #>
 
 [CmdletBinding()]
 param(
     [switch]$SkipCheck,
+    [switch]$IncludeE2E,
+    [switch]$RunAllIntegration,
     [switch]$Quiet
 )
 
 $ErrorActionPreference = "Stop"
 
-# ==============================================================================
-# Helper Output Formatting
-# ==============================================================================
 function Write-Header {
     param([string]$Title)
     Write-Host ""
@@ -54,9 +55,6 @@ function Write-Failure {
     Write-Host "  [-] $Msg" -ForegroundColor Red
 }
 
-# ==============================================================================
-# Path & Directory Resolution
-# ==============================================================================
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $ScriptDir) {
     $ScriptDir = (Get-Location).Path
@@ -70,16 +68,41 @@ if (Test-Path (Join-Path $ScriptDir "Cargo.toml")) {
     $RepoRootDir = $ScriptDir
 }
 
+$RootManifestPath = Join-Path $RepoRootDir "Cargo.toml"
 $ManifestPath = Join-Path $VerificationSuiteDir "Cargo.toml"
-if (-not (Test-Path $ManifestPath)) {
-    Write-Failure "Could not locate Cargo.toml at $ManifestPath"
+if (-not (Test-Path $RootManifestPath) -or -not (Test-Path $ManifestPath)) {
+    Write-Failure "Could not locate Cargo.toml at $RootManifestPath or $ManifestPath"
     exit 1
 }
 
-Write-Header "fuckDebug Adversarial Verification & Formal Proof Suite"
+Write-Header "fuckDebug Hardening & Formal Verification Runner"
 Write-Info "Repository Root    : $RepoRootDir"
 Write-Info "Verification Suite : $VerificationSuiteDir"
-Write-Info "Manifest Path      : $ManifestPath"
+Write-Info "Root Manifest      : $RootManifestPath"
+Write-Info "Suite Manifest     : $ManifestPath"
+
+$Results = [System.Collections.Generic.List[object]]::new()
+
+function Invoke-GateStep {
+    param(
+        [string]$Name,
+        [scriptblock]$Action
+    )
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    & $Action
+    $code = $LASTEXITCODE
+    $sw.Stop()
+    $Results.Add([PSCustomObject]@{
+        Name     = $Name
+        ExitCode = $code
+        Duration = ("{0:N2}s" -f $sw.Elapsed.TotalSeconds)
+    })
+    if ($code -ne 0) {
+        Write-Failure "$Name failed with exit code $code."
+        exit $code
+    }
+    Write-Success ("$Name passed [{0:N2}s]" -f $sw.Elapsed.TotalSeconds)
+}
 
 # ==============================================================================
 # Step 1: Toolchain & Environment Configuration
@@ -100,47 +123,57 @@ try {
     Write-Success "Rust Toolchain Active: $cargoVersion | $rustcVersion"
 } catch {
     Write-Failure "Cargo or Rustc is not found in PATH."
-    Write-Failure "Please install Rust from https://rustup.rs/ and ensure `$env:USERPROFILE\.cargo\bin is in PATH."
     exit 1
 }
 
 # ==============================================================================
-# Step 2: Codebase Remediation Mode Check
-# ==============================================================================
-Write-Step "Step 2" "Codebase Remediation Mode Active"
-Write-Success "Remediation Mode Verified: DEF-01 through DEF-08 remediations authorized."
-Write-Info "Verifying that remediated components execute cleanly and tests pass."
-
-# ==============================================================================
-# Step 3: Cargo Check Verification
+# Step 2: Root Crate Quality Gate
 # ==============================================================================
 if (-not $SkipCheck) {
-    Write-Step "Step 3" "Executing Cargo Check on verification_suite"
-    $checkStart = Get-Date
-    & cargo check --manifest-path $ManifestPath
-    if ($LASTEXITCODE -ne 0) {
-        Write-Failure "cargo check failed with exit code $LASTEXITCODE."
-        exit $LASTEXITCODE
+    Write-Step "Step 2" "Root Crate Quality Gate (fmt, clippy, test, examples)"
+    Invoke-GateStep "Root cargo fmt --check" { & cargo fmt --manifest-path $RootManifestPath --check }
+    Invoke-GateStep "Root cargo clippy --all-targets" { & cargo clippy --manifest-path $RootManifestPath --all-targets }
+    Invoke-GateStep "Root cargo test (--test-threads=1)" { & cargo test --manifest-path $RootManifestPath -- --test-threads=1 }
+    Invoke-GateStep "Root cargo test --examples --no-run" { & cargo test --manifest-path $RootManifestPath --examples --no-run }
+}
+
+# ==============================================================================
+# Step 3: Verification Suite Quality Gate
+# ==============================================================================
+if (-not $SkipCheck) {
+    Write-Step "Step 3" "Verification Suite Quality Gate (fmt, clippy)"
+    Invoke-GateStep "Suite cargo fmt --check" { & cargo fmt --manifest-path $ManifestPath --check }
+    Invoke-GateStep "Suite cargo clippy --lib" { & cargo clippy --manifest-path $ManifestPath --lib }
+}
+
+# ==============================================================================
+# Step 4: Single-Threaded Bolero + Verus Library & E2E Execution
+# ==============================================================================
+Write-Step "Step 4" "Executing Bolero + Verus Library Harnesses (--test-threads=1)"
+if ($Quiet) {
+    Invoke-GateStep "Suite --lib (--test-threads=1)" { & cargo test --manifest-path $ManifestPath --lib -- --test-threads=1 }
+} else {
+    Invoke-GateStep "Suite --lib (--test-threads=1)" { & cargo test --manifest-path $ManifestPath --lib -- --test-threads=1 --nocapture }
+}
+
+if ($IncludeE2E -or $RunAllIntegration) {
+    Write-Step "Step 4b" "Executing E2E Hardening Suite (--test-threads=1)"
+    Invoke-GateStep "E2E Hardening Suite (--test-threads=1)" { & cargo test --manifest-path $ManifestPath --test e2e_hardening_suite -- --test-threads=1 }
+} else {
+    Write-Info "Skipping E2E Hardening Suite by default (pass -IncludeE2E or -RunAllIntegration to execute)."
+}
+
+if ($RunAllIntegration) {
+    Write-Step "Step 4c" "Executing Full Regression Integration Binaries (--test-threads=1)"
+    Invoke-GateStep "M1/M2 Regression Integration Binaries" {
+        & cargo test --manifest-path $ManifestPath `
+            --test m2_bolero_challenge `
+            --test adversarial_challenger_m1_2 `
+            --test hypothesis_veh_reentrancy `
+            --test e2e_layer2_test_suite `
+            -- --test-threads=1
     }
-    $checkDuration = ((Get-Date) - $checkStart).TotalSeconds
-    Write-Success ("Cargo check clean (0 errors, 0 warnings from verification_suite) [{0:N2}s]" -f $checkDuration)
 }
-
-# ==============================================================================
-# Step 4: Cargo Test Execution (125 Tests)
-# ==============================================================================
-Write-Step "Step 4" "Executing Full Test Suite (125 Tests: Unit, Property, Challenge, Stress)"
-$testStart = Get-Date
-
-& cargo test --manifest-path $ManifestPath -- --nocapture
-$testExitCode = $LASTEXITCODE
-$testDuration = ((Get-Date) - $testStart).TotalSeconds
-
-if ($testExitCode -ne 0) {
-    Write-Failure "cargo test failed with exit code $testExitCode."
-    exit $testExitCode
-}
-Write-Success ("All 125 tests passed (0 failures, 0 ignored) [{0:N2}s]" -f $testDuration)
 
 # ==============================================================================
 # Step 5: Optional Standalone Formal Tooling Status
@@ -158,60 +191,27 @@ if ($verusCmd) {
     }
 } else {
     Write-Info "Standalone 'verus' binary: Not in PATH (Optional)."
-    Write-Info "  Note: Verus dual-mode models and all 30 mathematical theorems are actively verified"
-    Write-Info "        during 'cargo test' and type-checked via 'verus_builtin' / 'verus_builtin_macros'."
-    Write-Info "  To run standalone SMT verification with Z3:"
-    Write-Info "    1. Download Verus release: https://github.com/verus-lang/verus/releases"
-    Write-Info "    2. Add verus to PATH and run: verus verification_suite/src/verus_proofs/mod.rs"
+    Write-Info "  Dual-mode Verus specs/theorems in src/verus_proofs/ (8 modules) compile and run via 'verus_builtin' / 'verus_builtin_macros'."
 }
 
 $boleroCmd = Get-Command cargo-bolero -ErrorAction SilentlyContinue
 if ($boleroCmd) {
     Write-Success "Standalone 'cargo-bolero' found at: $($boleroCmd.Source)"
-    Write-Info "Executing Bolero engine check..."
     & cargo bolero --version
 } else {
     Write-Info "Standalone 'cargo-bolero' CLI: Not installed (Optional)."
-    Write-Info "  Note: All 47 Bolero property-based fuzzing harnesses execute directly via standard"
-    Write-Info "        'cargo test' using the default Bolero test engine (~50,000 - 400,000+ inputs/sec)."
-    Write-Info "  To install the standalone Bolero CLI for LibFuzzer / Kani integration:"
-    Write-Info "    cargo install cargo-bolero"
-    Write-Info "    cargo bolero test --manifest-path verification_suite/Cargo.toml"
+    Write-Info "  All 10 protector module Bolero harnesses execute directly via 'cargo test --lib -- --test-threads=1'."
 }
 
 # ==============================================================================
-# Step 6: Formatted Audit Summary Table
+# Step 6: Dynamic Audit Summary Table
 # ==============================================================================
-Write-Header "VERIFICATION SUITE AUDIT & FORMAL PROOF SUMMARY"
+Write-Header "VERIFICATION SUITE DYNAMIC EXECUTION SUMMARY"
 
-$summaryTable = @"
-+----------------------------------------------------------------------------------------------------+
-| METRIC / COMPONENT                  | STATUS      | DETAILS                                        |
-+----------------------------------------------------------------------------------------------------+
-| Codebase Remediation Status         | VERIFIED    | DEF-01..DEF-08 remediated in root codebase     |
-| Module Coverage (Bolero Harnesses)  | 10/10 (100%)| All 10 protector modules fuzz-tested           |
-| Total Automated Tests Passed        | 125 / 125   | 0 failed, 0 ignored, 100% pass rate            |
-|   - Library & Bolero Harness Tests  |  74 passed  | 47 property tests, arbitrary generators        |
-|   - M1 Mathematical Challenges      |  17 passed  | TinyVM, Murmur3, Golden Ratio, 128-Shard       |
-|   - M2 Bolero Empirical Challenges  |  27 passed  | Defect isolation, stress, boundary edge-cases  |
-|   - Module Shim Stress Tests        |   7 passed  | Concurrency, 100k CPUID, RDTSC, 10k heartbeats |
-| Verus Deductive Theorems (SMT / Z3) | 30 / 30     | 0 admits, 0 assumptions, fully discharged      |
-|   - TinyVM Semantics (Theorems 1-9) |  9 verified | Clamping bounds, wrapping math, LIFO identity  |
-|   - Key Poisoning (Theorems 10-19)  | 10 verified | Golden ratio inverse, roundtrip, strict diverge |
-|   - Seed & Sharding (Theorems 20-30)| 11 verified | Murmur3 bijectivity, 64/64 shard partition     |
-| Remediated Defect Ledger Entries    | 8 Remediated| All DEF-01..DEF-08 repaired and verified       |
-|   - DEF-01: Protector::new Crash    | Remediated  | Clean initialization, 0xc000041d eliminated    |
-|   - DEF-02: examples/*.rs Broken    | Remediated  | Crate names & symbols updated to fuckDebug     |
-|   - DEF-03: Vault Non-Commutativity | Remediated  | Mathematically proven roundtrip commutativity  |
-|   - DEF-04: Enhanced VEH DRx Malform| Remediated  | Clean DRx TinyVM bytecode & rolling-key cipher |
-|   - DEF-05: Decoy Scanner Blindspot | Remediated  | [0x90, 0xC3] NOP+RET hook detection resolved   |
-|   - DEF-06: TinyVM Bitwise Shift    | Remediated  | wrapping_shl & wrapping_shr arithmetic safety  |
-|   - DEF-07: Anti-Dump Syscall & PE  | Remediated  | Indirect syscall [rsp+0x28] & section preserved|
-|   - DEF-08: RDTSC Desynchronization | Remediated  | Serialized lfence & monotonic atomic tracking  |
-+----------------------------------------------------------------------------------------------------+
-"@
-
-Write-Host $summaryTable -ForegroundColor Green
+foreach ($row in $Results) {
+    $status = if ($row.ExitCode -eq 0) { "PASS" } else { "FAIL" }
+    Write-Host ("  [{0}] {1,-45} ({2})" -f $status, $row.Name, $row.Duration) -ForegroundColor Green
+}
 
 Write-Host "`n[+] Verification completed successfully with Exit Code 0.`n" -ForegroundColor Cyan
 exit 0

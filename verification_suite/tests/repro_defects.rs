@@ -30,11 +30,7 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
-use verification_suite::protector::{
-    global_state,
-    pe_integrity,
-    CANONICAL_CLEAN_TOKEN,
-};
+use verification_suite::protector::{global_state, pe_integrity, CANONICAL_CLEAN_TOKEN};
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -42,8 +38,8 @@ static SUITE_MUTEX: Mutex<()> = Mutex::new(());
 // VERUS FORMAL SPECIFICATIONS & SMT THEOREMS
 // ============================================================================
 
-use verus_builtin_macros::verus;
 use verus_builtin::*;
+use verus_builtin_macros::verus;
 
 verus! {
     /// Mathematical specification of text section anchor buffer safety (Defect 1)

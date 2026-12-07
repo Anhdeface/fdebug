@@ -13,16 +13,13 @@ use arbitrary::Arbitrary;
 use bolero::check;
 use std::sync::atomic::Ordering;
 
-use verification_suite::protector::{
-    anti_debug,
-    anti_dump,
-    global_state::{self, GLOBAL_INTEGRITY_HASH, POISON_SEED},
-    pe_integrity,
-    vm_execute,
-    VmOp,
-};
-use verification_suite::bolero_harnesses::test_enhanced_veh::ref_evaluate_veh_phase1;
 use verification_suite::bolero_harnesses::test_decoy_system::ref_polynomial_checksum;
+use verification_suite::bolero_harnesses::test_enhanced_veh::ref_evaluate_veh_phase1;
+use verification_suite::protector::{
+    anti_debug, anti_dump,
+    global_state::{self, GLOBAL_INTEGRITY_HASH, POISON_SEED},
+    pe_integrity, vm_execute, VmOp,
+};
 
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -30,8 +27,8 @@ static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // VERUS FORMAL SPECIFICATIONS & SMT THEOREMS
 // ============================================================================
 
-use verus_builtin_macros::verus;
 use verus_builtin::*;
+use verus_builtin_macros::verus;
 
 verus! {
     /// Mathematical specification of stack frame boundary safety (FLAW-09)
@@ -94,58 +91,55 @@ impl Drop for PebRestoreGuard {
 #[test]
 fn prop_defect_flaw01_peb_being_debugged_bypass() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    check!()
-        .with_arbitrary::<Flaw01Input>()
-        .for_each(|input| {
-            if input.mock_debug_flag == 0 {
-                return;
-            }
+    check!().with_arbitrary::<Flaw01Input>().for_each(|input| {
+        if input.mock_debug_flag == 0 {
+            return;
+        }
 
-            // Locate authentic PEB pointer via gs:[0x60]
-            let peb_ptr: *mut u8;
-            unsafe {
-                std::arch::asm!("mov {}, gs:[0x60]", out(reg) peb_ptr);
-            }
-            let flag_ptr = unsafe { peb_ptr.add(2) };
-            let original_flag = unsafe { *flag_ptr };
+        // Locate authentic PEB pointer via gs:[0x60]
+        let peb_ptr: *mut u8;
+        unsafe {
+            std::arch::asm!("mov {}, gs:[0x60]", out(reg) peb_ptr);
+        }
+        let flag_ptr = unsafe { peb_ptr.add(2) };
+        let original_flag = unsafe { *flag_ptr };
 
-            // Temporarily set BeingDebugged in genuine PEB
-            unsafe {
-                *flag_ptr = input.mock_debug_flag;
-            }
-            let _guard = PebRestoreGuard(flag_ptr, original_flag);
+        // Temporarily set BeingDebugged in genuine PEB
+        unsafe {
+            *flag_ptr = input.mock_debug_flag;
+        }
+        let _guard = PebRestoreGuard(flag_ptr, original_flag);
 
-            // Execute TinyVM bytecode: [op_early_bird, op_exit]
-            let enc_key = 0x42u8;
-            let mut plain_bc = Vec::new();
-            plain_bc.push(VmOp::op_early_bird());
-            plain_bc.push(VmOp::op_exit());
+        // Execute TinyVM bytecode: [op_early_bird, op_exit]
+        let enc_key = 0x42u8;
+        let mut plain_bc = Vec::new();
+        plain_bc.push(VmOp::op_early_bird());
+        plain_bc.push(VmOp::op_exit());
 
-            let mut encoded = Vec::with_capacity(plain_bc.len());
-            let mut state_key = 0u8;
-            let integrity_val = pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed) as u8;
-            let global_entropy = global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Relaxed);
+        let mut encoded = Vec::with_capacity(plain_bc.len());
+        let mut state_key = 0u8;
+        let integrity_val = pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed) as u8;
+        let global_entropy = global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Relaxed);
 
-            for (vip, &plain) in plain_bc.iter().enumerate() {
-                let pos_salt = (vip as u8).wrapping_mul(0x7);
-                let raw_byte = plain.wrapping_sub(pos_salt) ^ enc_key ^ state_key ^ integrity_val;
-                encoded.push(raw_byte);
+        for (vip, &plain) in plain_bc.iter().enumerate() {
+            let pos_salt = (vip as u8).wrapping_mul(0x7);
+            let raw_byte = plain.wrapping_sub(pos_salt) ^ enc_key ^ state_key ^ integrity_val;
+            encoded.push(raw_byte);
 
-                state_key = state_key.wrapping_add(raw_byte).wrapping_mul(0x1F);
-                state_key ^= state_key.rotate_right(3) ^ 0x3C;
-                state_key ^= global_entropy;
-            }
+            state_key = state_key.wrapping_add(raw_byte).wrapping_mul(0x1F);
+            state_key ^= state_key.rotate_right(3) ^ 0x3C;
+            state_key ^= global_entropy;
+        }
 
-            let result = vm_execute(&encoded, enc_key, 0);
+        let result = vm_execute(&encoded, enc_key, 0);
 
-            // Correct behavior: VM must read input.mock_debug_flag from PEB+2.
-            // Unpatched failure: Reads TEB[0x62] (which is 0), so result == 0 != mock_debug_flag.
-            assert_eq!(
-                result,
-                input.mock_debug_flag as u64,
-                "FLAW-01: op_early_bird read TEB[0x62] instead of dereferencing PEB.BeingDebugged"
-            );
-        });
+        // Correct behavior: VM must read input.mock_debug_flag from PEB+2.
+        // Unpatched failure: Reads TEB[0x62] (which is 0), so result == 0 != mock_debug_flag.
+        assert_eq!(
+            result, input.mock_debug_flag as u64,
+            "FLAW-01: op_early_bird read TEB[0x62] instead of dereferencing PEB.BeingDebugged"
+        );
+    });
 }
 
 // ============================================================================
@@ -266,29 +260,29 @@ pub struct Flaw05Input {
 #[test]
 fn prop_defect_flaw05_watchdog_time_divergence() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    check!()
-        .with_arbitrary::<Flaw05Input>()
-        .for_each(|input| {
-            // Remediated watchdog reads harmonized KUSER timestamps:
-            // pe_integrity::heartbeat_check updates LAST_VM_HEARTBEAT with the current KUSER timestamp.
-            pe_integrity::heartbeat_check(1);
-            let stored_heartbeat = global_state::LAST_VM_HEARTBEAT.load(Ordering::Relaxed);
+    check!().with_arbitrary::<Flaw05Input>().for_each(|input| {
+        // Remediated watchdog reads harmonized KUSER timestamps:
+        // pe_integrity::heartbeat_check updates LAST_VM_HEARTBEAT with the current KUSER timestamp.
+        pe_integrity::heartbeat_check(1);
+        let stored_heartbeat = global_state::LAST_VM_HEARTBEAT.load(Ordering::Relaxed);
 
-            // Read current KUSER timestamp directly
-            let low = unsafe { (0x7FFE0014 as *const u32).read_volatile() as u64 };
-            let high = unsafe { (0x7FFE0018 as *const u32).read_volatile() as u64 };
-            let current_uptime = (high << 32) | low;
+        // Read current KUSER timestamp directly
+        let low = unsafe { (0x7FFE0014 as *const u32).read_volatile() as u64 };
+        let high = unsafe { (0x7FFE0018 as *const u32).read_volatile() as u64 };
+        let current_uptime = (high << 32) | low;
 
-            let delta = current_uptime.wrapping_sub(stored_heartbeat).saturating_add((input.uptime_ticks % 10_000) as u64);
-            let threshold = 50_000_000u64;
+        let delta = current_uptime
+            .wrapping_sub(stored_heartbeat)
+            .saturating_add((input.uptime_ticks % 10_000) as u64);
+        let threshold = 50_000_000u64;
 
-            // Invariant: For consecutive heartbeats on a healthy process, delta MUST NOT exceed threshold.
-            assert!(
-                delta <= threshold,
-                "FLAW-05: KUSER watchdog delta ({}) exceeded threshold (50000000)",
-                delta
-            );
-        });
+        // Invariant: For consecutive heartbeats on a healthy process, delta MUST NOT exceed threshold.
+        assert!(
+            delta <= threshold,
+            "FLAW-05: KUSER watchdog delta ({}) exceeded threshold (50000000)",
+            delta
+        );
+    });
 }
 
 // ============================================================================
@@ -300,46 +294,44 @@ fn prop_defect_flaw05_watchdog_time_divergence() {
 #[test]
 fn prop_defect_flaw06_tinyvm_heartbeat_token_mutation() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    check!()
-        .with_arbitrary::<u64>()
-        .for_each(|_unused| {
-            // Encode a sequence of 4 instructions: [rdtsc, dup, dup, exit]
-            // Instruction 0 (vip=0): rdtsc (pushes non-zero timestamp)
-            // Instruction 1 (vip=1): dup
-            // Instruction 2 (vip=2): dup
-            // Instruction 3 (vip=3): exit
-            let enc_key = 0x77u8;
-            let mut plain_bc = Vec::new();
-            plain_bc.push(VmOp::op_rdtsc());
-            plain_bc.push(VmOp::op_dup());
-            plain_bc.push(VmOp::op_dup());
-            plain_bc.push(VmOp::op_exit());
+    check!().with_arbitrary::<u64>().for_each(|_unused| {
+        // Encode a sequence of 4 instructions: [rdtsc, dup, dup, exit]
+        // Instruction 0 (vip=0): rdtsc (pushes non-zero timestamp)
+        // Instruction 1 (vip=1): dup
+        // Instruction 2 (vip=2): dup
+        // Instruction 3 (vip=3): exit
+        let enc_key = 0x77u8;
+        let mut plain_bc = Vec::new();
+        plain_bc.push(VmOp::op_rdtsc());
+        plain_bc.push(VmOp::op_dup());
+        plain_bc.push(VmOp::op_dup());
+        plain_bc.push(VmOp::op_exit());
 
-            // Encoder takes a single snapshot of INTEGRITY_TOKEN at VIP 0
-            let token_snapshot = pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed) as u8;
-            let global_entropy = global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Relaxed);
+        // Encoder takes a single snapshot of INTEGRITY_TOKEN at VIP 0
+        let token_snapshot = pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed) as u8;
+        let global_entropy = global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Relaxed);
 
-            let mut encoded = Vec::with_capacity(plain_bc.len());
-            let mut state_key = 0u8;
+        let mut encoded = Vec::with_capacity(plain_bc.len());
+        let mut state_key = 0u8;
 
-            for (vip, &plain) in plain_bc.iter().enumerate() {
-                let pos_salt = (vip as u8).wrapping_mul(0x7);
-                let raw_byte = plain.wrapping_sub(pos_salt) ^ enc_key ^ state_key ^ token_snapshot;
-                encoded.push(raw_byte);
+        for (vip, &plain) in plain_bc.iter().enumerate() {
+            let pos_salt = (vip as u8).wrapping_mul(0x7);
+            let raw_byte = plain.wrapping_sub(pos_salt) ^ enc_key ^ state_key ^ token_snapshot;
+            encoded.push(raw_byte);
 
-                state_key = state_key.wrapping_add(raw_byte).wrapping_mul(0x1F);
-                state_key ^= state_key.rotate_right(3) ^ 0x3C;
-                state_key ^= global_entropy;
-            }
+            state_key = state_key.wrapping_add(raw_byte).wrapping_mul(0x1F);
+            state_key ^= state_key.rotate_right(3) ^ 0x3C;
+            state_key ^= global_entropy;
+        }
 
-            // Execute TinyVM: In remediated code, vip=3 successfully decodes op_exit without hitting op_trap
-            let result = vm_execute(&encoded, enc_key, 0);
+        // Execute TinyVM: In remediated code, vip=3 successfully decodes op_exit without hitting op_trap
+        let result = vm_execute(&encoded, enc_key, 0);
 
-            assert_ne!(
-                result, 0,
-                "FLAW-06: TinyVM hit op_trap at vip=3 due to mid-stream INTEGRITY_TOKEN mutation"
-            );
-        });
+        assert_ne!(
+            result, 0,
+            "FLAW-06: TinyVM hit op_trap at vip=3 due to mid-stream INTEGRITY_TOKEN mutation"
+        );
+    });
 }
 
 // ============================================================================
@@ -356,23 +348,23 @@ pub struct Flaw07Input {
 #[test]
 fn prop_defect_flaw07_decoy_first_use_registration() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    check!()
-        .with_arbitrary::<Flaw07Input>()
-        .for_each(|input| {
-            if input.hook_payload == [0u8; 16] {
-                return;
-            }
+    check!().with_arbitrary::<Flaw07Input>().for_each(|input| {
+        if input.hook_payload == [0u8; 16] {
+            return;
+        }
 
-            // In remediated system: decoy_system pre-initializes expected baselines and rejects
-            // arbitrary attacker hook payloads from being registered as trusted baselines (FLAW-07).
-            let is_modified = verification_suite::protector::decoy_system::is_decoy_payload_tampered(&input.hook_payload);
+        // In remediated system: decoy_system pre-initializes expected baselines and rejects
+        // arbitrary attacker hook payloads from being registered as trusted baselines (FLAW-07).
+        let is_modified = verification_suite::protector::decoy_system::is_decoy_payload_tampered(
+            &input.hook_payload,
+        );
 
-            // Security invariant: An attacker's hook payload must NEVER be accepted as clean (is_modified == false)
-            assert!(
-                is_modified,
-                "FLAW-07: Pre-execution hook was registered as trusted baseline on first call"
-            );
-        });
+        // Security invariant: An attacker's hook payload must NEVER be accepted as clean (is_modified == false)
+        assert!(
+            is_modified,
+            "FLAW-07: Pre-execution hook was registered as trusted baseline on first call"
+        );
+    });
 }
 
 // ============================================================================
@@ -384,18 +376,13 @@ fn prop_defect_flaw07_decoy_first_use_registration() {
 #[test]
 fn prop_defect_flaw08_init_order_hazard_anti_dump_pe_integrity() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    check!()
-        .with_arbitrary::<u32>()
-        .for_each(|_unused| {
-            // In remediated code, anti_dump preserves the NT signature and initializes the shard table,
-            // so subsequent init_shard_table calls consistently succeed.
-            let shard_table_succeeded = unsafe { pe_integrity::init_shard_table() };
+    check!().with_arbitrary::<u32>().for_each(|_unused| {
+        // In remediated code, anti_dump preserves the NT signature and initializes the shard table,
+        // so subsequent init_shard_table calls consistently succeed.
+        let shard_table_succeeded = unsafe { pe_integrity::init_shard_table() };
 
-            assert!(
-                shard_table_succeeded,
-                "FLAW-08: init_shard_table failed"
-            );
-        });
+        assert!(shard_table_succeeded, "FLAW-08: init_shard_table failed");
+    });
 }
 
 // ============================================================================
@@ -472,24 +459,22 @@ pub struct Flaw11Input {
 #[test]
 fn prop_defect_flaw11_driver_slice_out_of_bounds() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    check!()
-        .with_arbitrary::<Flaw11Input>()
-        .for_each(|input| {
-            let buffer = [0u8; 256];
-            let len = (input.raw_len as usize) % 300; // Tests boundary cases including 256
-            
-            // Remediated slice expression from anti_debug.rs:1995:
-            let slice_len = len.min(buffer.len());
-            let slice = &buffer[..slice_len];
+    check!().with_arbitrary::<Flaw11Input>().for_each(|input| {
+        let buffer = [0u8; 256];
+        let len = (input.raw_len as usize) % 300; // Tests boundary cases including 256
 
-            // Invariant: Slice upper bound must not exceed buffer capacity.
-            assert!(
-                slice.len() <= buffer.len(),
-                "FLAW-11: Slice end ({}) exceeds buffer capacity ({})",
-                slice.len(),
-                buffer.len()
-            );
-        });
+        // Remediated slice expression from anti_debug.rs:1995:
+        let slice_len = len.min(buffer.len());
+        let slice = &buffer[..slice_len];
+
+        // Invariant: Slice upper bound must not exceed buffer capacity.
+        assert!(
+            slice.len() <= buffer.len(),
+            "FLAW-11: Slice end ({}) exceeds buffer capacity ({})",
+            slice.len(),
+            buffer.len()
+        );
+    });
 }
 
 // ============================================================================
@@ -506,27 +491,25 @@ extern "system" {
 #[test]
 fn prop_defect_flaw12_terminal_context_handle_leak() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    check!()
-        .with_arbitrary::<u8>()
-        .for_each(|_unused| {
-            unsafe {
-                let proc = GetCurrentProcess();
-                let mut before = 0u32;
-                let _ = GetProcessHandleCount(proc, &mut before);
+    check!().with_arbitrary::<u8>().for_each(|_unused| {
+        unsafe {
+            let proc = GetCurrentProcess();
+            let mut before = 0u32;
+            let _ = GetProcessHandleCount(proc, &mut before);
 
-                // Call remediated is_terminal_context
-                let _ = anti_debug::is_terminal_context();
+            // Call remediated is_terminal_context
+            let _ = anti_debug::is_terminal_context();
 
-                let mut after = 0u32;
-                let _ = GetProcessHandleCount(proc, &mut after);
+            let mut after = 0u32;
+            let _ = GetProcessHandleCount(proc, &mut after);
 
-                // Resource Invariant: Handle count must not increase after context check.
-                assert_eq!(
-                    after, before,
-                    "FLAW-12: is_terminal_context leaked an unclosed kernel handle"
-                );
-            }
-        });
+            // Resource Invariant: Handle count must not increase after context check.
+            assert_eq!(
+                after, before,
+                "FLAW-12: is_terminal_context leaked an unclosed kernel handle"
+            );
+        }
+    });
 }
 
 // ============================================================================
@@ -543,25 +526,23 @@ pub struct Flaw13Input {
 #[test]
 fn prop_defect_flaw13_tinyvm_anti_trace_preemption() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    check!()
-        .with_arbitrary::<Flaw13Input>()
-        .for_each(|input| {
-            // Realistic OS thread preemption or context switch delta: 50,001..200,000 cycles
-            let delta = 50_001u64.wrapping_add(input.extra_cycles as u64 % 150_000);
-            let mut state_key = 0xAAu8;
+    check!().with_arbitrary::<Flaw13Input>().for_each(|input| {
+        // Realistic OS thread preemption or context switch delta: 50,001..200,000 cycles
+        let delta = 50_001u64.wrapping_add(input.extra_cycles as u64 % 150_000);
+        let mut state_key = 0xAAu8;
 
-            // Remediated anti-trace check using tiny_vm::ANTI_TRACE_CYCLE_THRESHOLD (FLAW-13)
-            if delta > verification_suite::protector::ANTI_TRACE_CYCLE_THRESHOLD {
-                state_key ^= 0x55; // Corrupt key silently
-            }
+        // Remediated anti-trace check using tiny_vm::ANTI_TRACE_CYCLE_THRESHOLD (FLAW-13)
+        if delta > verification_suite::protector::ANTI_TRACE_CYCLE_THRESHOLD {
+            state_key ^= 0x55; // Corrupt key silently
+        }
 
-            // Invariant: Clean thread preemption must not alter the execution key.
-            assert_eq!(
-                state_key, 0xAA,
-                "FLAW-13: OS thread preemption (delta={}) falsely corrupted TinyVM execution key",
-                delta
-            );
-        });
+        // Invariant: Clean thread preemption must not alter the execution key.
+        assert_eq!(
+            state_key, 0xAA,
+            "FLAW-13: OS thread preemption (delta={}) falsely corrupted TinyVM execution key",
+            delta
+        );
+    });
 }
 
 // ============================================================================
@@ -637,30 +618,28 @@ pub struct Flaw16Input {
 #[test]
 fn prop_defect_flaw16_tinyvm_arithmetic_inversion_false_positive() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    check!()
-        .with_arbitrary::<Flaw16Input>()
-        .for_each(|input| {
-            if input.b == 0 {
-                return;
-            }
+    check!().with_arbitrary::<Flaw16Input>().for_each(|input| {
+        if input.b == 0 {
+            return;
+        }
 
-            // In remediated system: on a clean execution environment, false-positive score does NOT
-            // accumulate to invert arithmetic operations.
-            let encoded_state = verification_suite::protector::get_global_encoded_state();
+        // In remediated system: on a clean execution environment, false-positive score does NOT
+        // accumulate to invert arithmetic operations.
+        let encoded_state = verification_suite::protector::get_global_encoded_state();
 
-            let result = if (encoded_state & 1) != 0 {
-                input.a.wrapping_sub(input.b) // Inverted to subtraction!
-            } else {
-                input.a.wrapping_add(input.b)
-            };
+        let result = if (encoded_state & 1) != 0 {
+            input.a.wrapping_sub(input.b) // Inverted to subtraction!
+        } else {
+            input.a.wrapping_add(input.b)
+        };
 
-            // Invariant: Normal business addition must calculate (a + b).
-            assert_eq!(
-                result,
-                input.a.wrapping_add(input.b),
-                "FLAW-16: op_add inverted to subtraction during normal execution"
-            );
-        });
+        // Invariant: Normal business addition must calculate (a + b).
+        assert_eq!(
+            result,
+            input.a.wrapping_add(input.b),
+            "FLAW-16: op_add inverted to subtraction during normal execution"
+        );
+    });
 }
 
 // ============================================================================

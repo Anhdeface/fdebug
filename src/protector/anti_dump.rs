@@ -18,7 +18,7 @@
 //! 4. Surgical Stealth: Break dumpers without breaking OS loader stability.
 
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -26,13 +26,79 @@ use std::time::Duration;
 // WINDOWS API FFI & CONSTANTS
 // ============================================================================
 
+#[repr(C)]
+struct MemoryBasicInformation {
+    base_address: *mut std::ffi::c_void,
+    allocation_base: *mut std::ffi::c_void,
+    allocation_protect: u32,
+    alignment1: u32,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    type_: u32,
+    alignment2: u32,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> *mut u8;
     fn GetProcAddress(hModule: *mut u8, lpProcName: *const u8) -> *mut u8;
-    fn VirtualProtect(lpAddress: *mut std::ffi::c_void, dwSize: usize, flNewProtect: u32, lpflOldProtect: *mut u32) -> i32;
-    fn VirtualAlloc(lpAddress: *mut std::ffi::c_void, dwSize: usize, flAllocationType: u32, flProtect: u32) -> *mut std::ffi::c_void;
+    fn VirtualProtect(
+        lpAddress: *mut std::ffi::c_void,
+        dwSize: usize,
+        flNewProtect: u32,
+        lpflOldProtect: *mut u32,
+    ) -> i32;
+    fn VirtualAlloc(
+        lpAddress: *mut std::ffi::c_void,
+        dwSize: usize,
+        flAllocationType: u32,
+        flProtect: u32,
+    ) -> *mut std::ffi::c_void;
+    fn VirtualQuery(
+        lpAddress: *const std::ffi::c_void,
+        lpBuffer: *mut MemoryBasicInformation,
+        dwLength: usize,
+    ) -> usize;
     fn GetCurrentProcess() -> isize;
+}
+
+unsafe fn is_valid_readable_range(addr: usize, len: usize) -> bool {
+    if !(0x10000..=0x7FFF_FFFF_FFFF).contains(&addr) || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    if end > 0x8000_0000_0000 {
+        return false;
+    }
+    const READ_MASK: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+    let mut cur = addr;
+    while cur < end {
+        let mut mbi: MemoryBasicInformation = std::mem::zeroed();
+        let res = VirtualQuery(
+            cur as *const std::ffi::c_void,
+            &mut mbi,
+            std::mem::size_of::<MemoryBasicInformation>(),
+        );
+        if res == 0 || mbi.state != MEM_COMMIT || (mbi.protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
+        {
+            return false;
+        }
+        if (mbi.protect & READ_MASK) == 0 {
+            return false;
+        }
+        let region_base = mbi.base_address as usize;
+        let Some(region_end) = region_base.checked_add(mbi.region_size) else {
+            return false;
+        };
+        if region_end <= cur {
+            return false;
+        }
+        cur = region_end;
+    }
+    true
 }
 
 const PAGE_NOACCESS: u32 = 0x01;
@@ -47,14 +113,30 @@ const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x80000001;
 
-use crate::protector::global_state::{EXCEPTION_RECORD, EXCEPTION_POINTERS, AddVectoredExceptionHandler};
+use crate::protector::global_state::{
+    AddVectoredExceptionHandler, EXCEPTION_POINTERS, EXCEPTION_RECORD,
+};
 
 #[repr(C)]
 struct IMAGE_DOS_HEADER {
     e_magic: u16,
-    e_cblp: u16, e_cp: u16, e_crlc: u16, e_cparhdr: u16, e_minalloc: u16, e_maxalloc: u16,
-    e_ss: u16, e_sp: u16, e_csum: u16, e_ip: u16, e_cs: u16, e_lfarlc: u16, e_ovno: u16,
-    e_res: [u16; 4], e_oemid: u16, e_oeminfo: u16, e_res2: [u16; 10],
+    e_cblp: u16,
+    e_cp: u16,
+    e_crlc: u16,
+    e_cparhdr: u16,
+    e_minalloc: u16,
+    e_maxalloc: u16,
+    e_ss: u16,
+    e_sp: u16,
+    e_csum: u16,
+    e_ip: u16,
+    e_cs: u16,
+    e_lfarlc: u16,
+    e_ovno: u16,
+    e_res: [u16; 4],
+    e_oemid: u16,
+    e_oeminfo: u16,
+    e_res2: [u16; 10],
     e_lfanew: i32, // Offset 0x3C
 }
 
@@ -121,8 +203,35 @@ pub fn parse_ssn_from_stub(stub: &[u8]) -> Option<u32> {
     if stub.len() < 8 {
         return None;
     }
+    let mut start = 0usize;
+    while start < stub.len() && stub[start] == 0x90 {
+        start += 1;
+    }
+    if start > 32 || start.saturating_add(8) > stub.len() {
+        return None;
+    }
+
+    // Reject entry EDR hooks so a hooked stub cannot steal an adjacent ntdll stub's SSN within 32B.
+    let b0 = stub[start];
+    if matches!(b0, 0xE9 | 0xEB | 0xCC | 0xC3 | 0x68) {
+        return None;
+    }
+    if b0 == 0xFF && start + 1 < stub.len() && matches!(stub[start + 1] & 0x38, 0x20 | 0x10) {
+        return None;
+    }
+    if (0x40..=0x4F).contains(&b0)
+        && start + 2 < stub.len()
+        && stub[start + 1] == 0xFF
+        && (stub[start + 2] & 0x38) == 0x20
+    {
+        return None;
+    }
+    if (b0 & 0xF8) == 0x48 && start + 1 < stub.len() && (0xB8..=0xBF).contains(&stub[start + 1]) {
+        return None;
+    }
+
     let max_scan = std::cmp::min(32, stub.len().saturating_sub(8));
-    for i in 0..=max_scan {
+    for i in start..=max_scan {
         if stub[i] == 0x4C && stub[i + 1] == 0x8B && stub[i + 2] == 0xD1 && stub[i + 3] == 0xB8 {
             let bytes = [stub[i + 4], stub[i + 5], stub[i + 6], stub[i + 7]];
             let ssn = u32::from_le_bytes(bytes);
@@ -140,29 +249,45 @@ pub use parse_ssn_from_stub as extract_syscall_number_or_offset;
 unsafe fn resolve_indirect_syscalls() -> bool {
     // SAFETY: GetModuleHandleW(ntdll) is safe because we provide a valid null-terminated
     // wide string. If it fails, we handle the null return.
-    let ntdll = GetModuleHandleW([b'n' as u16, b't' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0].as_ptr());
-    if ntdll.is_null() { return false; }
-    
-    let nt_protect_addr = GetProcAddress(ntdll, b"NtProtectVirtualMemory\0".as_ptr());
-    if nt_protect_addr.is_null() { return false; }
-    
+    let ntdll = GetModuleHandleW(
+        [
+            b'n' as u16,
+            b't' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ]
+        .as_ptr(),
+    );
+    if ntdll.is_null() {
+        return false;
+    }
+
+    let nt_protect_addr = GetProcAddress(ntdll, c"NtProtectVirtualMemory".as_ptr().cast());
+    if nt_protect_addr.is_null() {
+        return false;
+    }
+
     let stub_slice = std::slice::from_raw_parts(nt_protect_addr as *const u8, 32);
     let ssn = match parse_ssn_from_stub(stub_slice) {
         Some(s) => s,
         None => return false,
     };
-    
+
     // Search for 'syscall' instruction (0x0F 0x05) nearby to use for indirect jump
     let mut found_syscall = ptr::null_mut();
     for i in 0..100 {
-        if *nt_protect_addr.add(i) == 0x0F && *nt_protect_addr.add(i+1) == 0x05 {
+        if *nt_protect_addr.add(i) == 0x0F && *nt_protect_addr.add(i + 1) == 0x05 {
             found_syscall = nt_protect_addr.add(i) as *mut std::ffi::c_void;
             break;
         }
     }
-    
-    if found_syscall.is_null() { return false; }
-    
+
+    if found_syscall.is_null() {
+        return false;
+    }
+
     SYSCALL_ID.store(ssn as usize, Ordering::SeqCst);
     SYSCALL_J_ADDR.store(found_syscall, Ordering::SeqCst);
     true
@@ -172,21 +297,35 @@ static EXIT_SYSCALL_ID: AtomicUsize = AtomicUsize::new(0);
 
 unsafe fn resolve_exit_syscall() -> bool {
     // Resolve NtTerminateProcess
-    let ntdll = GetModuleHandleW([b'n' as u16, b't' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0].as_ptr());
-    if ntdll.is_null() { return false; }
-    
-    let addr = GetProcAddress(ntdll, b"NtTerminateProcess\0".as_ptr());
-    if addr.is_null() { return false; }
-    
+    let ntdll = GetModuleHandleW(
+        [
+            b'n' as u16,
+            b't' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ]
+        .as_ptr(),
+    );
+    if ntdll.is_null() {
+        return false;
+    }
+
+    let addr = GetProcAddress(ntdll, c"NtTerminateProcess".as_ptr().cast());
+    if addr.is_null() {
+        return false;
+    }
+
     // Feature F10: Parse SSN safely with hook rejection and bounds checking
     let stub_slice = std::slice::from_raw_parts(addr as *const u8, 32);
     if let Some(ssn) = parse_ssn_from_stub(stub_slice) {
         EXIT_SYSCALL_ID.store(ssn as usize, Ordering::SeqCst);
         return true;
     }
-    
+
     // Hardcoded fallback for Win10/11 x64 (often 0x2C) if scan fails
-    EXIT_SYSCALL_ID.store(0x2C, Ordering::SeqCst); 
+    EXIT_SYSCALL_ID.store(0x2C, Ordering::SeqCst);
     true
 }
 
@@ -203,11 +342,13 @@ unsafe fn indirect_nt_protect_virtual_memory(
 ) -> i32 {
     let ssn = SYSCALL_ID.load(Ordering::Relaxed) as u32;
     let j_addr = SYSCALL_J_ADDR.load(Ordering::Relaxed);
-    
-    if ssn == 0 || j_addr.is_null() { return -1; }
-    
+
+    if ssn == 0 || j_addr.is_null() {
+        return -1;
+    }
+
     let mut status: i32;
-    // SAFETY: We are executing a raw syscall instruction. 
+    // SAFETY: We are executing a raw syscall instruction.
     // - The SSN (eax) and syscall address (SYSCALL_J_ADDR) are resolved dynamically from ntdll.
     // - Argument registers (r10, rdx, r8, r9) match the x64 Windows syscall convention.
     // - Stack is 16-byte aligned before call (0x40 bytes reserved guarantees (RSP - 0x40) % 16 == 0).
@@ -233,24 +374,48 @@ unsafe fn indirect_nt_protect_virtual_memory(
             clobber_abi("system")
         );
     }
-    
+
     status
 }
 
-/// Stealthy VirtualProtect wrapper
-unsafe fn protected_virtual_protect(addr: *mut std::ffi::c_void, size: usize, protect: u32, old: *mut u32) -> bool {
-    let ssn = SYSCALL_ID.load(Ordering::Relaxed);
-    let j_addr = SYSCALL_J_ADDR.load(Ordering::Relaxed);
-    
+/// Overflow-free 4KB page alignment for memory protection bounds.
+pub fn page_align_region(addr: usize, size: usize) -> (usize, usize) {
+    let aligned_base = addr & !0xFFF;
+    if size == 0 {
+        return (aligned_base, 0);
+    }
+    let end_unaligned = addr.saturating_add(size);
+    let end_aligned = end_unaligned.saturating_add(0xFFF) & !0xFFF;
+    (aligned_base, end_aligned.saturating_sub(aligned_base))
+}
+
+/// Stealthy VirtualProtect wrapper.
+///
+/// # Safety
+/// `addr` must be a valid virtual address range of at least `size` bytes (or null, in which
+/// case `false` is returned) and `old` must be a valid writable pointer to `u32`.
+pub unsafe fn protected_virtual_protect(
+    addr: *mut std::ffi::c_void,
+    size: usize,
+    protect: u32,
+    old: *mut u32,
+) -> bool {
+    if addr.is_null() || size == 0 || old.is_null() {
+        return false;
+    }
+
     // Page align the address (MANDATORY for NtProtectVirtualMemory to prevent crashes)
-    let aligned_addr = (addr as usize & !0xFFF) as *mut std::ffi::c_void;
-    let aligned_size = ((addr as usize + size + 0xFFF) & !0xFFF) - aligned_addr as usize;
-    
+    let (aligned_base, aligned_size) = page_align_region(addr as usize, size);
+    if aligned_size == 0 {
+        return false;
+    }
+    let aligned_addr = aligned_base as *mut std::ffi::c_void;
+
     let mut base_ptr = aligned_addr;
     let mut sz_val = aligned_size;
-    
+
     let status = indirect_nt_protect_virtual_memory(-1, &mut base_ptr, &mut sz_val, protect, old);
-    
+
     // NtProtectVirtualMemory returns NTSTATUS. 0 is STATUS_SUCCESS.
     if status == 0 {
         true
@@ -270,25 +435,138 @@ unsafe fn protected_virtual_protect(addr: *mut std::ffi::c_void, size: usize, pr
 // Feature F7: Re-export lock-free decoy tracking table from global_state
 pub use crate::protector::global_state::{DECOY_REGIONS, MAX_DECOY_REGIONS};
 
+#[cfg(target_os = "windows")]
+#[inline(always)]
+fn current_thread_lock_id() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    // SAFETY: GetCurrentThreadId has no preconditions and returns the OS thread identifier.
+    let tid = unsafe { GetCurrentThreadId() };
+    if tid == 0 {
+        1
+    } else {
+        tid
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[inline(always)]
+fn current_thread_lock_id() -> u32 {
+    use std::cell::Cell;
+    static NEXT_THREAD_LOCK_ID: AtomicU32 = AtomicU32::new(1);
+    thread_local! {
+        static THREAD_LOCK_ID: Cell<u32> = const { Cell::new(0) };
+    }
+    THREAD_LOCK_ID
+        .try_with(|cell| {
+            let id = cell.get();
+            if id != 0 {
+                id
+            } else {
+                let mut next = NEXT_THREAD_LOCK_ID.fetch_add(1, Ordering::Relaxed);
+                if next == 0 {
+                    next = NEXT_THREAD_LOCK_ID.fetch_add(1, Ordering::Relaxed);
+                }
+                let non_zero = if next == 0 { 1 } else { next };
+                cell.set(non_zero);
+                non_zero
+            }
+        })
+        .unwrap_or(1)
+}
+
+static DECOY_WRITE_LOCK_OWNER: AtomicU32 = AtomicU32::new(0);
+static DECOY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct DecoyWriteGuard {
+    owner_tid: u32,
+}
+
+impl DecoyWriteGuard {
+    #[inline(always)]
+    fn acquire() -> Self {
+        let tid = current_thread_lock_id();
+        while DECOY_WRITE_LOCK_OWNER
+            .compare_exchange_weak(0, tid, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        Self { owner_tid: tid }
+    }
+}
+
+impl Drop for DecoyWriteGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let _ = DECOY_WRITE_LOCK_OWNER.compare_exchange(
+            self.owner_tid,
+            0,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Releases `DECOY_WRITE_LOCK_OWNER` if and only if it is currently owned by the calling thread,
+/// and repairs any odd `DECOY_SEQ` parity before releasing ownership.
+/// Intended for un-unwound abnormal thread termination paths (such as VEH `ExitThread(0)`),
+/// preserving RAII `Drop` semantics for normal callers and never releasing another thread's lock.
+#[inline(always)]
+pub(crate) fn release_decoy_write_lock_if_owned_by_current_thread() -> bool {
+    let tid = current_thread_lock_id();
+    if DECOY_WRITE_LOCK_OWNER.load(Ordering::Acquire) == tid {
+        let seq = DECOY_SEQ.load(Ordering::Acquire);
+        if (seq & 1) != 0 {
+            core::sync::atomic::fence(Ordering::SeqCst);
+            DECOY_SEQ.store(seq.wrapping_add(1), Ordering::Release);
+        }
+        return DECOY_WRITE_LOCK_OWNER
+            .compare_exchange(tid, 0, Ordering::Release, Ordering::Relaxed)
+            .is_ok();
+    }
+    false
+}
+
+/// Returns the current `DECOY_SEQ` seqlock counter (even when quiescent, odd during active writes).
+#[inline(always)]
+pub fn get_decoy_seq() -> u64 {
+    DECOY_SEQ.load(Ordering::Acquire)
+}
+
 /// Atomically registers a decoy memory region in the fixed-size atomic table (Feature F7).
-/// Returns true if successfully registered, or false if table is full (capacity 8).
+/// Serializes writers via `DECOY_WRITE_LOCK_OWNER` and brackets mutations with `DECOY_SEQ` so lock-free
+/// VEH readers never observe ABA tears, zombie `(base, 0)` slots, or duplicate bases.
 pub fn register_decoy_region(base: usize, size: usize) -> bool {
     if base == 0 || size == 0 {
         return false;
     }
 
-    // Check if region base is already registered
+    let _guard = DecoyWriteGuard::acquire();
+
+    // Pass 1: Update existing base in-place (prevents duplicate-base insertions)
     for slot in DECOY_REGIONS.iter() {
-        if slot.0.load(Ordering::Acquire) == base {
+        if slot.0.load(Ordering::Relaxed) == base {
+            let seq = DECOY_SEQ.load(Ordering::Relaxed);
+            DECOY_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::SeqCst);
             slot.1.store(size, Ordering::Release);
+            DECOY_SEQ.store(seq.wrapping_add(2), Ordering::Release);
             return true;
         }
     }
 
-    // Find an empty slot using CAS
+    // Pass 2: Insert into first empty slot (publish size before base under odd seqlock)
     for slot in DECOY_REGIONS.iter() {
-        if slot.0.compare_exchange(0, base, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        if slot.0.load(Ordering::Relaxed) == 0 {
+            let seq = DECOY_SEQ.load(Ordering::Relaxed);
+            DECOY_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::SeqCst);
             slot.1.store(size, Ordering::Release);
+            slot.0.store(base, Ordering::Release);
+            DECOY_SEQ.store(seq.wrapping_add(2), Ordering::Release);
             return true;
         }
     }
@@ -298,9 +576,35 @@ pub fn register_decoy_region(base: usize, size: usize) -> bool {
 
 /// Clears all registered decoy regions (primarily for test isolation) (Feature F7).
 pub fn clear_decoy_regions() {
+    let _guard = DecoyWriteGuard::acquire();
+    let seq = DECOY_SEQ.load(Ordering::Relaxed);
+    DECOY_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::SeqCst);
     for slot in DECOY_REGIONS.iter() {
-        slot.1.store(0, Ordering::Release);
         slot.0.store(0, Ordering::Release);
+        slot.1.store(0, Ordering::Release);
+    }
+    DECOY_SEQ.store(seq.wrapping_add(2), Ordering::Release);
+}
+
+/// Returns a linearizable, ABA-free seqlock snapshot of all `MAX_DECOY_REGIONS` slots.
+pub fn read_decoy_regions_snapshot() -> [(usize, usize); MAX_DECOY_REGIONS] {
+    let mut snapshot = [(0usize, 0usize); MAX_DECOY_REGIONS];
+    loop {
+        let seq1 = DECOY_SEQ.load(Ordering::Acquire);
+        if (seq1 & 1) != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        for (dst, src) in snapshot.iter_mut().zip(DECOY_REGIONS.iter()) {
+            dst.0 = src.0.load(Ordering::Relaxed);
+            dst.1 = src.1.load(Ordering::Relaxed);
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let seq2 = DECOY_SEQ.load(Ordering::Relaxed);
+        if seq1 == seq2 {
+            return snapshot;
+        }
     }
 }
 
@@ -310,19 +614,24 @@ unsafe fn spawn_decoy_traps() {
         b"API_HASH_CACHE_V2_PROD\0",
         b"MZ\x90\0\x03\0\0\0\x04\0\0\0\xFF\xFF\0\0",
     ];
-    
+
     for _ in 0..4 {
         // SAFETY: VirtualAlloc is called with valid flags (COMMIT|RESERVE) and permissions.
         // We handle null return check.
-        let ptr = VirtualAlloc(ptr::null_mut(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        let ptr = VirtualAlloc(
+            ptr::null_mut(),
+            0x1000,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
         if !ptr.is_null() {
             let entropy = get_kuser_shared_entropy();
             let template = decoy_templates[(entropy % decoy_templates.len() as u64) as usize];
-            
+
             // SAFETY: ptr is non-null and allocated 0x1000 bytes. template.len() is small.
             // memcpy is safe within bounds.
             ptr::copy_nonoverlapping(template.as_ptr(), ptr as *mut u8, template.len());
-            
+
             let mut old = 0u32;
             // SAFETY: VirtualProtect is used to set PAGE_GUARD. This triggers the trap mechanism.
             // ptr is valid.
@@ -336,35 +645,83 @@ unsafe fn spawn_decoy_traps() {
 // COMPONENT 3: SURGICAL PE OBFUSCATION
 // ============================================================================
 
-unsafe fn erase_critical_headers(base: *mut u8) {
-    // SAFETY: base is derived from GetModuleHandle(NULL). 
-    // We check for valid DOS signature (MZ) before proceeding.
-    // All pointer arithmetic is based on relative offsets read from valid headers.
-    let dos = base as *mut IMAGE_DOS_HEADER;
-    if (*dos).e_magic != 0x5A4D { 
-        return; 
+/// Validates DOS header magic (`MZ`) and bounds on `e_lfanew` (`64..=0x10_0000`).
+pub fn validate_dos_lfanew(e_magic: u16, e_lfanew: i32) -> Option<usize> {
+    if e_magic != 0x5A4D {
+        return None;
     }
-    
-    let nt_offset = (*dos).e_lfanew as usize;
-    let nt = (base as usize + nt_offset) as *mut IMAGE_NT_HEADERS64;
+    if !(64..=0x10_0000).contains(&e_lfanew) {
+        return None;
+    }
+    Some(e_lfanew as usize)
+}
+
+/// Surgically obfuscates PE OptionalHeader fields while preserving `0x00004550` NT signature.
+///
+/// # Safety
+/// `base` must be null or point to the base of a valid mapped PE image in memory.
+pub unsafe fn erase_critical_headers(base: *mut u8) {
+    if base.is_null() {
+        return;
+    }
+    if !is_valid_readable_range(base as usize, std::mem::size_of::<IMAGE_DOS_HEADER>()) {
+        return;
+    }
+    // SAFETY: base is non-null and validated readable for IMAGE_DOS_HEADER.
+    // Use addr_of! + read_unaligned so arbitrary PE offsets never trigger misaligned dereference UB.
+    let dos = base as *const IMAGE_DOS_HEADER;
+    let e_magic = ptr::addr_of!((*dos).e_magic).read_unaligned();
+    let e_lfanew = ptr::addr_of!((*dos).e_lfanew).read_unaligned();
+    let Some(nt_offset) = validate_dos_lfanew(e_magic, e_lfanew) else {
+        return;
+    };
+    let Some(nt_addr) = (base as usize).checked_add(nt_offset) else {
+        return;
+    };
+    if !is_valid_readable_range(nt_addr, std::mem::size_of::<IMAGE_NT_HEADERS64>()) {
+        return;
+    }
+    let nt = nt_addr as *mut IMAGE_NT_HEADERS64;
+    let signature = ptr::addr_of!((*nt).Signature).read_unaligned();
+    let magic = ptr::addr_of!((*nt).OptionalHeader.Magic).read_unaligned();
+    if signature != 0x0000_4550 || magic != 0x020B {
+        return;
+    }
     let mut old = 0u32;
-    
-    let prot_res = protected_virtual_protect(nt as *mut _, 512, PAGE_READWRITE, &mut old);
+
+    let prot_res = protected_virtual_protect(
+        nt as *mut _,
+        std::mem::size_of::<IMAGE_NT_HEADERS64>(),
+        PAGE_READWRITE,
+        &mut old,
+    );
     if prot_res {
         let entropy = get_kuser_shared_entropy();
-        
+
         // 1. Preserve NT Signature (PE\0\0) to ensure section headers and shard table remain accessible
         // for runtime integrity verification and system unwind stability (FLAW-08).
         // NOTE: We preserve Signature, DOS Header (e_magic) and section headers (.pdata unwind).
 
         // 2. Corrupt AddressOfEntryPoint -> Bricks execution flow analysis
-        ptr::write_volatile(&mut (*nt).OptionalHeader.AddressOfEntryPoint, ((entropy >> 13) & 0xFFFFFFFF) as u32);
-        
+        ptr::write_unaligned(
+            ptr::addr_of_mut!((*nt).OptionalHeader.AddressOfEntryPoint),
+            ((entropy >> 13) & 0xFFFFFFFF) as u32,
+        );
+
         // 3. Corrupt SizeOfImage -> Bricks memory dumping tools (incorrect size calc)
         // Set to a random large value to confuse dumpers
-        ptr::write_volatile(&mut (*nt).OptionalHeader.SizeOfImage, ((entropy >> 7) & 0xFFFFFF) as u32);
-        
-        protected_virtual_protect(nt as *mut _, 512, PAGE_READONLY, &mut old);
+        ptr::write_unaligned(
+            ptr::addr_of_mut!((*nt).OptionalHeader.SizeOfImage),
+            ((entropy >> 7) & 0xFFFFFF) as u32,
+        );
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+
+        protected_virtual_protect(
+            nt as *mut _,
+            std::mem::size_of::<IMAGE_NT_HEADERS64>(),
+            PAGE_READONLY,
+            &mut old,
+        );
     }
 }
 
@@ -382,60 +739,69 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 pub fn init_anti_dump() -> bool {
     // Atomic check allows multiple calls but only one initialization
-    if INITIALIZED.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        return true; 
+    if INITIALIZED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return true;
     }
-    
+
     unsafe {
         let base = GetModuleHandleW(ptr::null());
-        if base.is_null() { 
-            return false; 
+        if base.is_null() {
+            return false;
         }
-        
+
         // Ensure shard table in pe_integrity is cached / initialized before erasing PE headers (FLAW-08)
         crate::protector::pe_integrity::init_shard_table();
 
         if !resolve_indirect_syscalls() {
-            crate::protector::global_state::add_suspicion(crate::protector::global_state::DetectionSeverity::Medium);
+            crate::protector::global_state::add_suspicion(
+                crate::protector::global_state::DetectionSeverity::Medium,
+            );
         }
-        
+
         let _ = resolve_exit_syscall();
         spawn_decoy_traps();
         erase_critical_headers(base);
     }
-    
+
     true // Initialization successful
 }
 
 /// Public logic to check for guard page violations in decoy regions.
 /// Called by Master VEH (enhanced_veh.rs).
 /// Returns true if a Honeytrap was hit.
+///
+/// # Safety
+/// `ptrs` must be null or point to a valid `EXCEPTION_POINTERS` structure with valid
+/// `ExceptionRecord` when non-null.
 pub unsafe fn handle_guard_page_violation(ptrs: *mut EXCEPTION_POINTERS) -> bool {
     if ptrs.is_null() {
         return false;
     }
     let record = (*ptrs).ExceptionRecord;
-    if !record.is_null() 
-        && (*record).ExceptionCode == STATUS_GUARD_PAGE_VIOLATION 
-        && (*record).NumberParameters >= 2 
+    if !record.is_null()
+        && (*record).ExceptionCode == STATUS_GUARD_PAGE_VIOLATION
+        && (*record).NumberParameters >= 2
     {
         // In STATUS_GUARD_PAGE_VIOLATION, ExceptionInformation[1] is the accessed virtual address
-        let fault_addr = (*record).ExceptionInformation[1] as usize;
-        
-        // F7: Lock-free, zero-allocation iteration over atomic decoy table
-        for slot in DECOY_REGIONS.iter() {
-            let base = slot.0.load(Ordering::Acquire);
-            let size = slot.1.load(Ordering::Acquire);
-            if base != 0 && size > 0 {
-                // F5: Saturating interval point-containment
-                if fault_addr >= base && fault_addr < base.saturating_add(size) {
-                    // HONEYPOT HIT: Dumper or Scanner detected.
-                    // F6: Transition triggered decoy page to PAGE_NOACCESS (quarantine)
-                    // to prevent concurrent dumping threads from reading decoy memory undetected.
-                    let mut old = 0u32;
-                    let _ = VirtualProtect(base as *mut _, size, PAGE_NOACCESS, &mut old);
-                    return true;
-                }
+        let fault_addr = (*record).ExceptionInformation[1];
+
+        // F7: Lock-free, zero-allocation seqlock snapshot over atomic decoy table
+        let snapshot = read_decoy_regions_snapshot();
+        for &(base1, size) in &snapshot {
+            if base1 == 0 || size == 0 {
+                continue;
+            }
+            // F5: Saturating interval point-containment
+            if fault_addr >= base1 && fault_addr < base1.saturating_add(size) {
+                // HONEYPOT HIT: Dumper or Scanner detected.
+                // F6: Transition triggered decoy page to PAGE_NOACCESS (quarantine)
+                // to prevent concurrent dumping threads from reading decoy memory undetected.
+                let mut old = 0u32;
+                let _ = VirtualProtect(base1 as *mut _, size, PAGE_NOACCESS, &mut old);
+                return true;
             }
         }
     }
@@ -464,8 +830,15 @@ fn get_kuser_shared_entropy() -> u64 {
 /// Reading LowPart and High1Time without verifying High1Time == High2Time creates torn reads
 /// during 32-bit rollovers, causing spurious jumps of ~429.5 seconds and triggering silent poisoning.
 /// This lock-free loop ensures that the High1 and High2 words match, proving the 64-bit value is untorn.
+///
+/// # Safety
+/// `base_addr` must be `0` (returns `0`) or point to a valid `KSYSTEM_TIME`-aligned 12-byte
+/// readable region (`LowPart`, `High1Time`, `High2Time`).
 #[inline(always)]
 pub unsafe fn read_kuser_time_lock_free(base_addr: usize) -> u64 {
+    if base_addr == 0 || base_addr.checked_add(12).is_none() {
+        return 0;
+    }
     let low_ptr = base_addr as *const u32;
     let high1_ptr = (base_addr + 4) as *const u32;
     let high2_ptr = (base_addr + 8) as *const u32;
@@ -482,37 +855,57 @@ pub unsafe fn read_kuser_time_lock_free(base_addr: usize) -> u64 {
     }
 }
 
+/// Pure liveness evaluation with saturating subtraction and adaptive threshold.
+/// Returns `true` iff `last_heartbeat != 0` and `current_time.saturating_sub(last_heartbeat) > threshold`.
+pub fn evaluate_kuser_liveness(
+    current_time: u64,
+    last_heartbeat: u64,
+    is_heavy_load: bool,
+) -> bool {
+    if last_heartbeat == 0 {
+        return false;
+    }
+    let threshold = if is_heavy_load {
+        100_000_000u64
+    } else {
+        50_000_000u64
+    };
+    current_time.saturating_sub(last_heartbeat) > threshold
+}
+
 /// DIRECT SYSCALL WATCHDOG
 /// Checks if the VM loop has updated its heartbeat recently.
 /// If not (thread suspended by debugger), it silently poisons execution.
+///
+/// # Safety
+/// Reads fixed Windows user-mode `KUSER_SHARED_DATA` at `0x7FFE0014`.
 pub unsafe fn check_system_liveness_via_kuser() {
     // 1. Warm-up Period: Skip liveness checks for the first 10 seconds
-    if crate::protector::anti_debug::get_load_time().elapsed().as_secs() < 10 {
+    if crate::protector::anti_debug::get_load_time()
+        .elapsed()
+        .as_secs()
+        < 10
+    {
         return;
     }
 
-    let last_heartbeat = crate::protector::global_state::LAST_VM_HEARTBEAT.load(Ordering::Relaxed);
-    
+    if crate::protector::global_state::is_priority_idle() {
+        return;
+    }
+
+    let last_heartbeat = crate::protector::global_state::LAST_VM_HEARTBEAT.load(Ordering::Acquire);
+
     // If heartbeat is 0, system might be just starting, skip check
-    if last_heartbeat == 0 { return; }
-    
+    if last_heartbeat == 0 {
+        return;
+    }
+
     // Read current time (100ns units) from KUSER_SHARED_DATA using lock-free rollover verification (Feature F8)
     // 0x7FFE0014 is LowPart, 0x7FFE0018 is High1Time, 0x7FFE001C is High2Time
     let current_time = read_kuser_time_lock_free(0x7FFE0014);
-    
-    // 2. Adaptive Thresholding
-    // Default threshold: 5 seconds (50,000,000 units)
-    let mut threshold = 50_000_000;
-    
-    // If system is under heavy load, double the threshold to avoid false positives
-    if crate::protector::global_state::is_system_under_heavy_load() {
-        threshold *= 2;
-    }
-    
-    // Delta in 100ns units.
-    let delta = current_time.wrapping_sub(last_heartbeat);
-    
-    if delta > threshold {
+    let is_heavy_load = crate::protector::global_state::is_system_under_heavy_load();
+
+    if evaluate_kuser_liveness(current_time, last_heartbeat, is_heavy_load) {
         // Heartbeat stopped! Likely debugger suspension or process freeze.
         // SILENT DEFENSE: Instead of killing, we poison the environment.
         crate::protector::global_state::trigger_silent_poisoning();
@@ -526,16 +919,16 @@ unsafe fn sys_force_exit() {
         // Fallback if not initialized
         std::process::exit(0xDEAD);
     }
-    
+
     let j_addr = SYSCALL_J_ADDR.load(Ordering::Relaxed);
     if j_addr.is_null() {
         std::process::exit(0xDEAD);
     }
-    
+
     // NtTerminateProcess(ProcessHandle, ExitStatus)
     // ProcessHandle = -1 (Current Process)
     // ExitStatus = 0xC000000D (STATUS_INVALID_PARAMETER) - confusing error code
-    
+
     #[cfg(target_arch = "x86_64")]
     std::arch::asm!(
         "mov r10, -1",      // Param 1: ProcessHandle

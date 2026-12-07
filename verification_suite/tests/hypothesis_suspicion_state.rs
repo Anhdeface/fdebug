@@ -32,13 +32,10 @@ use bolero::check;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
-use verification_suite::protector::{
-    global_state,
-    seed_orchestrator,
-};
+use verification_suite::protector::{global_state, seed_orchestrator};
 
-use verus_builtin_macros::verus;
 use verus_builtin::*;
+use verus_builtin_macros::verus;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -155,7 +152,9 @@ fn is_active_shard_local(index: usize, pair_map: u64) -> bool {
 fn get_active_shard_indices() -> Vec<usize> {
     let seed = seed_orchestrator::get_dynamic_seed();
     let pair_map = mix_seed_to_u64_local(seed);
-    (0..128).filter(|&i| is_active_shard_local(i, pair_map)).collect()
+    (0..128)
+        .filter(|&i| is_active_shard_local(i, pair_map))
+        .collect()
 }
 
 /// Write a decoded numerical value directly into a shard
@@ -213,7 +212,11 @@ fn prop_hypothesis_threat_score_monotonic_saturation() {
 
     global_state::initialize_veh_protection();
     let active_shards = get_active_shard_indices();
-    assert_eq!(active_shards.len(), 64, "Must have exactly 64 active shards");
+    assert_eq!(
+        active_shards.len(),
+        64,
+        "Must have exactly 64 active shards"
+    );
 
     let a0 = active_shards[0];
     let a1 = active_shards[1];
@@ -228,7 +231,10 @@ fn prop_hypothesis_threat_score_monotonic_saturation() {
     write_shard_value(a0, v0);
     write_shard_value(a1, 0);
     let score_baseline = global_state::reconstruct_threat_score();
-    assert_eq!(score_baseline, v0, "Baseline score from single shard must equal v0");
+    assert_eq!(
+        score_baseline, v0,
+        "Baseline score from single shard must equal v0"
+    );
 
     // Adversarial step: Shard a1 suspicion increases from 0 to v1
     write_shard_value(a1, v1);
