@@ -417,6 +417,7 @@ struct GlobalStateSnapshot {
     expected_proc_dbg_hash: u32,
     expected_anti_tamper_hash: u32,
     golden_marker_hash: u32,
+    trip_latched: bool,
 }
 
 impl GlobalStateSnapshot {
@@ -464,6 +465,7 @@ impl GlobalStateSnapshot {
             expected_anti_tamper_hash: decoy_system::EXPECTED_ANTI_TAMPER_HASH
                 .load(Ordering::SeqCst),
             golden_marker_hash: anti_debug::GOLDEN_MARKER_HASH.load(Ordering::SeqCst),
+            trip_latched: global_state::is_poison_latched(),
         }
     }
 
@@ -477,6 +479,7 @@ impl GlobalStateSnapshot {
         global_state::GLOBAL_ENCRYPTION_KEY.store(self.enc_key, Ordering::SeqCst);
         global_state::GLOBAL_VIRTUAL_MACHINE_KEY.store(self.vm_key, Ordering::SeqCst);
         global_state::POISON_SEED.store(self.poison_seed, Ordering::SeqCst);
+        global_state::set_trip_latch_for_tests(self.trip_latched);
         global_state::PRE_INIT_SUSPICION.store(self.pre_init_suspicion, Ordering::SeqCst);
         global_state::PENDING_VEH_SUSPICION.store(self.pending_veh_suspicion, Ordering::SeqCst);
         global_state::DIAGNOSTIC_MODE.store(self.diagnostic, Ordering::SeqCst);
@@ -621,6 +624,7 @@ fn reset_clean_global_state(seed: u32) {
     global_state::GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
     global_state::GLOBAL_VIRTUAL_MACHINE_KEY.store(0x42, Ordering::SeqCst);
     global_state::DIAGNOSTIC_MODE.store(true, Ordering::SeqCst);
+    global_state::reset_trip_latch_for_tests();
     for cp in &global_state::TRIGGERED_CHECKPOINTS {
         cp.store(0, Ordering::SeqCst);
     }
@@ -3765,7 +3769,10 @@ fn tier3_p11_f11_f12_workspace_manifests_and_r1_compliance() {
         let vs_toml =
             fs::read_to_string(root.join("verification_suite/Cargo.toml")).expect("vs Cargo.toml");
         assert!(root_toml.contains("fuckDebug"));
-        assert!(vs_toml.contains("fuckDebug = { path = \"..\" }"));
+        // The suite must depend on the crate by path and enable the test-only
+        // `testing` feature (latch reset hooks); the shipped build never does.
+        assert!(vs_toml.contains("fuckDebug = { path = \"..\", features = [\"testing\"] }"));
+        assert!(root_toml.contains("testing = []"));
         assert!(vs_toml.contains("bolero ="));
         assert!(vs_toml.contains("verus_builtin ="));
     });

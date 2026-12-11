@@ -45,6 +45,7 @@ struct GlobalStateRestoreGuard {
     checkpoints: [u32; 8],
     pre_init_suspicion: u32,
     pending_veh_suspicion: u32,
+    trip_latched: bool,
 }
 
 impl GlobalStateRestoreGuard {
@@ -75,6 +76,7 @@ impl GlobalStateRestoreGuard {
             checkpoints,
             pre_init_suspicion: PRE_INIT_SUSPICION.load(Ordering::SeqCst),
             pending_veh_suspicion: PENDING_VEH_SUSPICION.load(Ordering::SeqCst),
+            trip_latched: crate::protector::global_state::is_poison_latched(),
         }
     }
 }
@@ -100,6 +102,7 @@ impl Drop for GlobalStateRestoreGuard {
         GLOBAL_SIPHASH_V2.store(self.siphash_v2, Ordering::SeqCst);
         GLOBAL_SIPHASH_V3.store(self.siphash_v3, Ordering::SeqCst);
         GLOBAL_STATE_INITIALIZED.store(self.initialized, Ordering::SeqCst);
+        crate::protector::global_state::set_trip_latch_for_tests(self.trip_latched);
     }
 }
 

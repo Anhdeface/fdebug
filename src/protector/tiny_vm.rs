@@ -224,6 +224,10 @@ fn create_ltp_map(mut seed: u32) -> [u8; 256] {
 /// Distinguishes between clean initialized seeds and active debugger traps.
 #[inline(always)]
 pub fn is_environment_poisoned() -> bool {
+    // One-way latch first: a rewritten POISON_SEED cannot make us look clean.
+    if crate::protector::global_state::trip_latch_armed() {
+        return true;
+    }
     let poison_val = POISON_SEED.load(Ordering::Acquire);
     let base_seed = crate::protector::seed_orchestrator::get_base_seed() as u64;
     let expected_poison = 0xCAFEBABE1337BEEF_u64 ^ base_seed;

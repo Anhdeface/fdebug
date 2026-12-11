@@ -10,5 +10,6 @@ pub mod test_global_state;
 pub mod test_hardware_entropy;
 pub mod test_pe_integrity;
 pub mod test_protector;
+pub mod test_public_key_material;
 pub mod test_seed_orchestrator;
 pub mod test_tiny_vm;

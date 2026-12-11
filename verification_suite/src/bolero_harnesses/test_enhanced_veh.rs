@@ -55,6 +55,7 @@ struct VehGlobalStateGuard {
     pending_veh_suspicion: u32,
     integrity_token: u64,
     last_vm_heartbeat: u64,
+    trip_latched: bool,
 }
 
 impl VehGlobalStateGuard {
@@ -77,6 +78,7 @@ impl VehGlobalStateGuard {
             pending_veh_suspicion: PENDING_VEH_SUSPICION.load(Ordering::SeqCst),
             integrity_token: INTEGRITY_TOKEN.load(Ordering::SeqCst),
             last_vm_heartbeat: LAST_VM_HEARTBEAT.load(Ordering::SeqCst),
+            trip_latched: crate::protector::global_state::is_poison_latched(),
         }
     }
 
@@ -91,6 +93,7 @@ impl VehGlobalStateGuard {
         GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
         GLOBAL_VIRTUAL_MACHINE_KEY.store(vm_key, Ordering::SeqCst);
         LAST_VM_HEARTBEAT.store(0, Ordering::SeqCst);
+        crate::protector::global_state::reset_trip_latch_for_tests();
         SeedOrchestrator::invalidate_cache();
         let _ = SeedOrchestrator::reconstruct();
     }
@@ -111,6 +114,7 @@ impl Drop for VehGlobalStateGuard {
         DIAGNOSTIC_MODE.store(self.diagnostic_mode, Ordering::SeqCst);
         INTEGRITY_TOKEN.store(self.integrity_token, Ordering::SeqCst);
         LAST_VM_HEARTBEAT.store(self.last_vm_heartbeat, Ordering::SeqCst);
+        crate::protector::global_state::set_trip_latch_for_tests(self.trip_latched);
         SeedOrchestrator::invalidate_cache();
     }
 }

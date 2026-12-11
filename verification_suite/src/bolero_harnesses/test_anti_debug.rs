@@ -65,6 +65,7 @@ struct AntiDebugStateGuard {
     expected_proc_dbg_hash: u32,
     expected_anti_tamper_hash: u32,
     golden_marker_hash: u32,
+    trip_latched: bool,
 }
 
 impl AntiDebugStateGuard {
@@ -114,6 +115,7 @@ impl AntiDebugStateGuard {
             expected_anti_tamper_hash: decoy_system::EXPECTED_ANTI_TAMPER_HASH
                 .load(Ordering::SeqCst),
             golden_marker_hash: GOLDEN_MARKER_HASH.load(Ordering::SeqCst),
+            trip_latched: crate::protector::global_state::is_poison_latched(),
         }
     }
 
@@ -128,6 +130,7 @@ impl AntiDebugStateGuard {
         GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
         GLOBAL_VIRTUAL_MACHINE_KEY.store(0x42, Ordering::SeqCst);
         DIAGNOSTIC_MODE.store(true, Ordering::SeqCst);
+        global_state::reset_trip_latch_for_tests();
         for slot in TRIGGERED_CHECKPOINTS.iter() {
             slot.store(0, Ordering::SeqCst);
         }
@@ -176,6 +179,7 @@ impl Drop for AntiDebugStateGuard {
             .store(self.expected_anti_tamper_hash, Ordering::SeqCst);
         GOLDEN_MARKER_HASH.store(self.golden_marker_hash, Ordering::SeqCst);
         GLOBAL_STATE_INITIALIZED.store(self.initialized, Ordering::SeqCst);
+        crate::protector::global_state::set_trip_latch_for_tests(self.trip_latched);
         reset_timing_window();
         reset_global_detection_vector();
         SeedOrchestrator::invalidate_cache();

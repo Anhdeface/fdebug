@@ -1,6 +1,6 @@
 # fuckDebug API Reference
 
-Authoritative technical reference for the public application programming interface (API) of crate `fuckDebug` (version 0.3.0).
+Authoritative technical reference for the public application programming interface (API) of crate `fuckDebug` (version 0.3.1).
 
 ---
 
@@ -8,7 +8,7 @@ Authoritative technical reference for the public application programming interfa
 
 ### 1.1 Package Identity
 - **Cargo Package Name**: `fuckDebug`
-- **Current Version**: `0.3.0`
+- **Current Version**: `0.3.1`
 - **Rust Edition**: `2021`
 - **Primary Target Platform**: Windows x86_64 (`target_os = "windows"`, `target_arch = "x86_64"`) with portable non-Windows compilation support for `verification`, `environment`, and `Protector` verification flows.
 - **External Dependencies**: `windows = "0.51"` only (zero external cryptographic crates).
@@ -18,7 +18,7 @@ Authoritative technical reference for the public application programming interfa
 #### Package Aliasing (Recommended)
 ```toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.3.0" }
+fdebug = { package = "fuckDebug", version = "0.3.1" }
 ```
 
 ```rust
@@ -30,7 +30,7 @@ use fdebug::protector::{
 };
 ```
 
-*(Direct import via `fuckDebug = "0.3.0"` is equally supported; `rustc` emits a benign `non_snake_case` lint unless aliased.)*
+*(Direct import via `fuckDebug = "0.3.1"` is equally supported; `rustc` emits a benign `non_snake_case` lint unless aliased.)*
 
 ---
 

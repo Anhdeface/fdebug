@@ -628,60 +628,49 @@ mod tier1_feature_coverage {
         let seed = get_dynamic_seed();
         let base_mix = ref_avalanche_mix(seed);
 
-        let mut total_bit_flips = 0usize;
+        // SAC is a statistical property, so it must not be judged from a single
+        // sample: one unlucky seed (P ~ 0.1% per bit) would fail a single-sample
+        // threshold even though the primitive is sound. Sample a deterministic
+        // family of seeds instead and assert the *expected* diffusion per bit.
+        const SAMPLES: u32 = 4096;
+        let mut per_bit_total = [0usize; 32];
+        for i in 0..SAMPLES {
+            let s = seed ^ i.wrapping_mul(0x9E37_79B9);
+            let m = ref_avalanche_mix(s);
+            for bit in 0..32 {
+                per_bit_total[bit] += (m ^ ref_avalanche_mix(s ^ (1 << bit))).count_ones() as usize;
+            }
+        }
 
-        // Check 1: Single bit flip at bit 0 produces >= 8 bit changes (25% threshold)
-        let flip_0 = ref_avalanche_mix(seed ^ (1 << 0));
-        let diff_0 = (base_mix ^ flip_0).count_ones() as usize;
-        assert!(
-            diff_0 >= 8,
-            "Check 1: Bit 0 flip must produce >= 8 bit changes (got {})",
-            diff_0
-        );
-
-        // Check 2: Single bit flip at bit 15 produces >= 8 bit changes
-        let flip_15 = ref_avalanche_mix(seed ^ (1 << 15));
-        let diff_15 = (base_mix ^ flip_15).count_ones() as usize;
-        assert!(
-            diff_15 >= 8,
-            "Check 2: Bit 15 flip must produce >= 8 bit changes (got {})",
-            diff_15
-        );
-
-        // Check 3: Single bit flip at bit 31 produces >= 8 bit changes
-        let flip_31 = ref_avalanche_mix(seed ^ (1 << 31));
-        let diff_31 = (base_mix ^ flip_31).count_ones() as usize;
-        assert!(
-            diff_31 >= 8,
-            "Check 3: Bit 31 flip must produce >= 8 bit changes (got {})",
-            diff_31
-        );
-
-        // Check 4: Sweep all 32 bit positions and compute average diffusion
+        // For a sound 32-bit avalanche, each single-bit input flip should change
+        // ~half of the output bits. Averaged over many samples this is stable.
         for bit in 0..32 {
-            let flipped = ref_avalanche_mix(seed ^ (1 << bit));
-            let diff = (base_mix ^ flipped).count_ones() as usize;
-            total_bit_flips += diff;
+            let mean = per_bit_total[bit] as f64 / SAMPLES as f64;
             assert!(
-                diff >= 6,
-                "Bit {} flip produced inadequate diffusion ({})",
+                (12.0..=20.0).contains(&mean),
+                "Bit {} flip: mean diffusion {:.2} outside [12, 20] over {} samples",
                 bit,
-                diff
+                mean,
+                SAMPLES
             );
         }
-        let mean_diffusion = total_bit_flips as f64 / 32.0;
+
+        let total: usize = per_bit_total.iter().sum();
+        let mean_diffusion = total as f64 / (32.0 * SAMPLES as f64);
         assert!(
-            mean_diffusion >= 12.0 && mean_diffusion <= 20.0,
-            "Check 4: Mean bit diffusion must be in [12.0, 20.0] (got {:.2})",
+            mean_diffusion >= 14.0 && mean_diffusion <= 18.0,
+            "Check 4: Mean bit diffusion must be in [14.0, 18.0] (got {:.2})",
             mean_diffusion
         );
 
-        // Check 5: None of the 32 flipped outputs equals the original
-        assert_ne!(
-            base_mix ^ flip_0,
-            0,
-            "Check 5: No bit flip can result in identity"
-        );
+        // No single-bit flip may be an identity on the base sample.
+        for bit in 0..32 {
+            assert_ne!(
+                base_mix ^ ref_avalanche_mix(seed ^ (1 << bit)),
+                0,
+                "Check 5: No bit flip can result in identity"
+            );
+        }
     }
 
     /// Feature 14: Bolero Differential Non-Cancellation

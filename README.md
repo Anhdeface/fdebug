@@ -2,7 +2,7 @@
 
 ## Overview
 
-`fdebug` (Cargo package `fuckDebug` v0.3.0) is a pure-Rust, Windows x86_64 user-mode security and integrity verification framework. It combines **non-invertible cryptographic secret verification and authenticated payload sealing** (`verification.rs`), **decoupled opt-in environment assessment** (`environment.rs`), and a **five-layer dynamic runtime defense engine** (hardware-anchored entropy, 100%-`.text` sharded PE integrity, Master VEH, indirect syscalls, TinyVM 2.0 indirect-threaded execution, and a 128-shard fail-poison state machine).
+`fdebug` (Cargo package `fuckDebug` v0.3.1) is a pure-Rust, Windows x86_64 user-mode security and integrity verification framework. It combines **non-invertible cryptographic secret verification and authenticated payload sealing** (`verification.rs`), **decoupled opt-in environment assessment** (`environment.rs`), and a **five-layer dynamic runtime defense engine** (hardware-anchored entropy, 100%-`.text` sharded PE integrity, Master VEH, indirect syscalls, TinyVM 2.0 indirect-threaded execution, and a 128-shard fail-poison state machine).
 
 Rather than relying on outer anti-debug checks to hide statically embedded secrets or exposing single-byte boolean decision points, `fdebug` enforces a **non-invertible cryptographic capability model**:
 
@@ -14,7 +14,7 @@ Rather than relying on outer anti-debug checks to hide statically embedded secre
 
 ## Crate Identity and Cargo Import
 
-- **Cargo Package Name**: `fuckDebug` (`0.3.0`, Rust Edition 2021)
+- **Cargo Package Name**: `fuckDebug` (`0.3.1`, Rust Edition 2021)
 - **Target Platform**: Windows x86_64 (`x86_64-pc-windows-msvc`, `x86_64-pc-windows-gnu`)
 - **External Crate Dependencies**: `windows = "0.51"` only (all cryptographic primitives—SHA-256, HMAC-SHA256, PBKDF2-HMAC-SHA256, CTR stream cipher, constant-time comparisons—are pure Rust `std`)
 
@@ -23,7 +23,7 @@ Rather than relying on outer anti-debug checks to hide statically embedded secre
 ```toml
 # Cargo.toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.3.0" }
+fdebug = { package = "fuckDebug", version = "0.3.1" }
 ```
 
 ```rust
@@ -226,7 +226,7 @@ For full defect tables, remediation options evaluated, and verification outputs,
 
 ```text
 fdebug/
-|-- Cargo.toml                    # Crate definition (fuckDebug v0.3.0) + [profile.release] hardening
+|-- Cargo.toml                    # Crate definition (fuckDebug v0.3.1) + [profile.release] hardening
 |-- build.rs                      # Build-time random seed derivation (Shard 1)
 |-- src/
 |   |-- lib.rs                    # Library root export (pub mod protector)

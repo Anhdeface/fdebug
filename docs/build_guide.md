@@ -1,6 +1,6 @@
 # Build Guide
 
-This guide details compilation prerequisites, `[profile.release]` hardening, `DIAGNOSTIC_MODE` metadata minimization, offline secret provisioning builds, `build.rs` entropy generation, and troubleshooting for `fuckDebug` (version 0.3.0).
+This guide details compilation prerequisites, `[profile.release]` hardening, `DIAGNOSTIC_MODE` metadata minimization, offline secret provisioning builds, `build.rs` entropy generation, and troubleshooting for `fuckDebug` (version 0.3.1).
 
 Related documentation:
 - [Architecture Specification](architecture.md)
@@ -25,7 +25,7 @@ Related documentation:
   ```toml
   [package]
   name = "fuckDebug"
-  version = "0.3.0"
+  version = "0.3.1"
   edition = "2021"
   build = "build.rs"
 

@@ -1651,9 +1651,8 @@ fn derive_antidebug_stream_key() -> [u8; 32] {
     let enc_base = compute_encryption_key() ^ (token as u8);
     let vm_base = compute_vm_key() ^ ((token >> 8) as u8);
     let base_seed = crate::protector::seed_orchestrator::get_base_seed();
-    let expected_clean_poison = (base_seed as u64) ^ 0xCAFE_BABE_1337_BEEF;
     let cur_poison = POISON_SEED.load(Ordering::SeqCst);
-    let poison_clean = cur_poison == 0 || cur_poison == expected_clean_poison;
+    let poison_clean = crate::protector::global_state::poison_state_is_clean();
 
     let state_bytes = [enc_base, vm_base, u8::from(poison_clean)];
     let base_hmac =

@@ -85,6 +85,7 @@ struct GlobalStateRestoreGuard {
     siphash_v1: u64,
     siphash_v2: u64,
     siphash_v3: u64,
+    trip_latched: bool,
 }
 
 impl GlobalStateRestoreGuard {
@@ -120,6 +121,7 @@ impl GlobalStateRestoreGuard {
             siphash_v1,
             siphash_v2,
             siphash_v3,
+            trip_latched: global_state::is_poison_latched(),
         }
     }
 }
@@ -140,6 +142,7 @@ impl Drop for GlobalStateRestoreGuard {
         global_state::GLOBAL_SIPHASH_V1.store(self.siphash_v1, Ordering::SeqCst);
         global_state::GLOBAL_SIPHASH_V2.store(self.siphash_v2, Ordering::SeqCst);
         global_state::GLOBAL_SIPHASH_V3.store(self.siphash_v3, Ordering::SeqCst);
+        global_state::set_trip_latch_for_tests(self.trip_latched);
     }
 }
 
@@ -157,6 +160,7 @@ struct IterationRestoreGuard {
     siphash_v1: u64,
     siphash_v2: u64,
     siphash_v3: u64,
+    trip_latched: bool,
 }
 
 impl IterationRestoreGuard {
@@ -178,6 +182,7 @@ impl IterationRestoreGuard {
             siphash_v1: global_state::GLOBAL_SIPHASH_V1.load(Ordering::SeqCst),
             siphash_v2: global_state::GLOBAL_SIPHASH_V2.load(Ordering::SeqCst),
             siphash_v3: global_state::GLOBAL_SIPHASH_V3.load(Ordering::SeqCst),
+            trip_latched: global_state::is_poison_latched(),
         }
     }
 }
@@ -198,6 +203,7 @@ impl Drop for IterationRestoreGuard {
         global_state::GLOBAL_SIPHASH_V1.store(self.siphash_v1, Ordering::SeqCst);
         global_state::GLOBAL_SIPHASH_V2.store(self.siphash_v2, Ordering::SeqCst);
         global_state::GLOBAL_SIPHASH_V3.store(self.siphash_v3, Ordering::SeqCst);
+        global_state::set_trip_latch_for_tests(self.trip_latched);
     }
 }
 
@@ -1308,7 +1314,16 @@ pub struct PoisonSelfErasingInput {
 #[test]
 fn prop_defect_l5_15_poisoning_self_erasing_integrity_hash() {
     let _guard = GlobalStateRestoreGuard::acquire();
+    // Establish an explicitly clean, initialized baseline: the guard restores
+    // whatever was there before, which may itself be latched by an earlier test.
+    global_state::reset_trip_latch_for_tests();
+    global_state::GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
+    global_state::GLOBAL_VIRTUAL_MACHINE_KEY.store(0x42, Ordering::SeqCst);
+    global_state::POISON_SEED.store(0, Ordering::SeqCst);
     global_state::initialize_veh_protection();
+    // Re-derive the integrity tag for the now-clean state, so the precondition
+    // below does not depend on whatever ordering left the previous tag behind.
+    global_state::recalculate_global_integrity();
 
     check!()
         .with_arbitrary::<PoisonSelfErasingInput>()

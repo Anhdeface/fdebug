@@ -277,7 +277,10 @@ pub fn expected_clean_token_for_process() -> u64 {
 pub(crate) fn compute_runtime_token_from_state(score: u32, poison: u64) -> u64 {
     let base_seed = seed_orchestrator::get_base_seed();
     let expected_clean_poison = (base_seed as u64) ^ 0xCAFE_BABE_1337_BEEF;
-    let poison_clean = poison == 0 || poison == expected_clean_poison;
+    // The one-way latch has the final say: a rewritten POISON_SEED cannot make
+    // this look clean again. See global_state::poison_state_is_clean.
+    let poison_clean =
+        (poison == 0 || poison == expected_clean_poison) && global_state::poison_state_is_clean();
     let clean_token = expected_clean_token_for_process();
     if score == 0 && poison_clean {
         clean_token
@@ -294,6 +297,54 @@ pub(crate) fn compute_runtime_token_from_state(score: u32, poison: u64) -> u64 {
             mutated
         }
     }
+}
+
+/// Process-local stream secret.
+///
+/// Deliberately **private**: it is the one input to `derive_stream_key` that a
+/// consumer of the public API cannot observe. Before this existed, the stream and
+/// seal keys were a pure function of public state (`get_base_seed()`,
+/// `expected_clean_token_for_process()`, `get_current_token()`, `POISON_SEED`,
+/// `SUSPICION_SHARDS`, `GLOBAL_ENCRYPTION_KEY`, `GLOBAL_VIRTUAL_MACHINE_KEY`), so an
+/// external attacker could reproduce them exactly and open `encrypt_data` output.
+static STREAM_SECRET: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+
+/// Returns the process-local secret mixed into every stream/seal key derivation.
+fn stream_secret() -> &'static [u8; 32] {
+    STREAM_SECRET.get_or_init(|| {
+        static INIT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = INIT_COUNTER.fetch_add(1, Ordering::Relaxed);
+
+        let stack_probe = 0u64;
+        let stack_addr = &stack_probe as *const u64 as usize as u64;
+
+        let cpu_ent = {
+            #[cfg(target_os = "windows")]
+            {
+                anti_debug::get_cpu_entropy() as u64
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                0u64
+            }
+        };
+
+        let time_ent = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+
+        let mut material = [0u8; 32];
+        material[..8].copy_from_slice(&stack_addr.to_le_bytes());
+        material[8..16].copy_from_slice(&cpu_ent.to_le_bytes());
+        material[16..24].copy_from_slice(&time_ent.to_le_bytes());
+        material[24..32].copy_from_slice(&seq.to_le_bytes());
+
+        let digest = verification::sha256(&material);
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(&digest);
+        secret
+    })
 }
 
 #[inline]
@@ -403,11 +454,14 @@ impl Protector {
     }
 
     fn derive_stream_key(&self, transformation_key: u64, domain: &[u8]) -> [u8; 32] {
-        let mut msg = [0u8; 18];
-        msg[..8].copy_from_slice(&transformation_key.to_le_bytes());
-        msg[8..16].copy_from_slice(&(seed_orchestrator::get_base_seed() as u64).to_le_bytes());
-        msg[16] = 0x42;
-        msg[17] = 0x42;
+        // 32 bytes of process-local secret first, then the public runtime state.
+        // The secret is the only term an external observer cannot reproduce.
+        let mut msg = [0u8; 50];
+        msg[..32].copy_from_slice(stream_secret());
+        msg[32..40].copy_from_slice(&transformation_key.to_le_bytes());
+        msg[40..48].copy_from_slice(&(seed_orchestrator::get_base_seed() as u64).to_le_bytes());
+        msg[48] = 0x42;
+        msg[49] = 0x42;
         verification::hmac_sha256(&msg, domain)
     }
 
@@ -594,11 +648,14 @@ impl Protector {
     }
 
     fn derive_stream_key(&self, transformation_key: u64, domain: &[u8]) -> [u8; 32] {
-        let mut msg = [0u8; 18];
-        msg[..8].copy_from_slice(&transformation_key.to_le_bytes());
-        msg[8..16].copy_from_slice(&(seed_orchestrator::get_base_seed() as u64).to_le_bytes());
-        msg[16] = anti_debug::compute_encryption_key();
-        msg[17] = anti_debug::compute_vm_key();
+        // 32 bytes of process-local secret first, then the public runtime state.
+        // The secret is the only term an external observer cannot reproduce.
+        let mut msg = [0u8; 50];
+        msg[..32].copy_from_slice(stream_secret());
+        msg[32..40].copy_from_slice(&transformation_key.to_le_bytes());
+        msg[40..48].copy_from_slice(&(seed_orchestrator::get_base_seed() as u64).to_le_bytes());
+        msg[48] = anti_debug::compute_encryption_key();
+        msg[49] = anti_debug::compute_vm_key();
         verification::hmac_sha256(&msg, domain)
     }
 

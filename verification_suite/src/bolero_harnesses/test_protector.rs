@@ -56,6 +56,7 @@ struct ProtectorStateGuard {
     expected_proc_dbg_hash: u32,
     expected_anti_tamper_hash: u32,
     golden_marker_hash: u32,
+    trip_latched: bool,
 }
 
 impl ProtectorStateGuard {
@@ -105,6 +106,7 @@ impl ProtectorStateGuard {
             expected_anti_tamper_hash: decoy_system::EXPECTED_ANTI_TAMPER_HASH
                 .load(Ordering::SeqCst),
             golden_marker_hash: anti_debug::GOLDEN_MARKER_HASH.load(Ordering::SeqCst),
+            trip_latched: crate::protector::global_state::is_poison_latched(),
         }
     }
 
@@ -119,6 +121,7 @@ impl ProtectorStateGuard {
         GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
         GLOBAL_VIRTUAL_MACHINE_KEY.store(0x42, Ordering::SeqCst);
         DIAGNOSTIC_MODE.store(true, Ordering::SeqCst);
+        crate::protector::global_state::reset_trip_latch_for_tests();
         for slot in TRIGGERED_CHECKPOINTS.iter() {
             slot.store(0, Ordering::SeqCst);
         }
@@ -146,6 +149,7 @@ impl Drop for ProtectorStateGuard {
         GLOBAL_ENCRYPTION_KEY.store(self.enc_key, Ordering::SeqCst);
         GLOBAL_VIRTUAL_MACHINE_KEY.store(self.vm_key, Ordering::SeqCst);
         POISON_SEED.store(self.poison_seed, Ordering::SeqCst);
+        crate::protector::global_state::set_trip_latch_for_tests(self.trip_latched);
         PRE_INIT_SUSPICION.store(self.pre_init_suspicion, Ordering::SeqCst);
         PENDING_VEH_SUSPICION.store(self.pending_veh_suspicion, Ordering::SeqCst);
         DIAGNOSTIC_MODE.store(self.diagnostic, Ordering::SeqCst);

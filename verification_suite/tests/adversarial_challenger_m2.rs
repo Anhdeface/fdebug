@@ -904,6 +904,7 @@ impl AdvGlobalStateGuard {
         global_state::POISON_SEED.store(0, Ordering::SeqCst);
         global_state::GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
         global_state::GLOBAL_VIRTUAL_MACHINE_KEY.store(0x42, Ordering::SeqCst);
+        global_state::reset_trip_latch_for_tests();
         global_state::initialize_veh_protection();
     }
 }

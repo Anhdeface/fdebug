@@ -458,6 +458,75 @@ pub static GLOBAL_VIRTUAL_MACHINE_KEY: AtomicU8 = AtomicU8::new(0x42);
 /// Mandatory for all future security token calculations
 pub static POISON_SEED: AtomicU64 = AtomicU64::new(0);
 
+/// One-way trip latch for the poison state.
+///
+/// `POISON_SEED` alone is *not* a sound latch: its "clean" value is
+/// `anchor_seed() ^ 0xCAFEBABE1337BEEF`, which is computable from public exports,
+/// so anything able to write the static can put the environment back into the
+/// clean-looking state and every downstream check reads it as healthy again.
+///
+/// This latch is deliberately **private**: it has no public setter, no public
+/// clearer, and no public handle at all. Code in this module only ever arms it,
+/// and every poison check consults it first, so a rewritten `POISON_SEED`
+/// (or wiped `SUSPICION_SHARDS`) can no longer un-poison the process.
+static TRIP_LATCH: AtomicBool = AtomicBool::new(false);
+
+/// Arm the one-way trip latch. Idempotent; there is intentionally no counterpart.
+#[inline(always)]
+fn arm_trip_latch() {
+    TRIP_LATCH.store(true, Ordering::SeqCst);
+}
+
+/// Whether the one-way trip latch has been armed by any detection path.
+#[inline(always)]
+pub(crate) fn trip_latch_armed() -> bool {
+    TRIP_LATCH.load(Ordering::SeqCst)
+}
+
+/// Whether the poison state is latched (public read-only view for callers that
+/// need to branch on it; there is no way to clear it through this API).
+#[inline(always)]
+pub fn is_poison_latched() -> bool {
+    trip_latch_armed()
+}
+
+/// Test-only latch reset.
+///
+/// Only compiled when the `testing` feature is enabled, which the shipped
+/// release build does not do. It exists so the verification suite can set up a
+/// clean process between properties; it is never a production escape hatch,
+/// and the security properties assert that no *non-test* path clears the latch.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+#[inline(always)]
+pub fn reset_trip_latch_for_tests() {
+    TRIP_LATCH.store(false, Ordering::SeqCst);
+}
+
+/// Test-only latch restore, used by suite guards to put the latch back the way
+/// they found it. Only compiled under the `testing` feature.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+#[inline(always)]
+pub fn set_trip_latch_for_tests(armed: bool) {
+    TRIP_LATCH.store(armed, Ordering::SeqCst);
+}
+
+/// Whether the poison state currently looks clean.
+///
+/// This is the single authoritative answer used by key derivation and token
+/// computation. It returns `false` whenever the one-way latch is armed, no
+/// matter what `POISON_SEED` holds, so rewriting the static cannot restore a
+/// clean verdict.
+#[inline(always)]
+pub fn poison_state_is_clean() -> bool {
+    if trip_latch_armed() {
+        return false;
+    }
+    let cur = POISON_SEED.load(Ordering::SeqCst);
+    cur == 0 || cur == (anchor_seed() as u64) ^ 0xCAFEBABE1337BEEF
+}
+
 // Dynamic SipHash constants that are initialized with dynamic seed (FLAW-14)
 pub static GLOBAL_SIPHASH_V0: AtomicU64 = AtomicU64::new(0);
 pub static GLOBAL_SIPHASH_V1: AtomicU64 = AtomicU64::new(0);
@@ -542,6 +611,10 @@ fn compute_integrity_siphash(score: u32, decay_time: u64) -> u64 {
 
 #[inline(always)]
 fn is_poisoned_internal() -> bool {
+    // One-way latch first: once armed, no downstream value can make us look clean.
+    if trip_latch_armed() {
+        return true;
+    }
     let poison_val = POISON_SEED.load(Ordering::SeqCst);
     if poison_val == 0 {
         return false;
@@ -1621,6 +1694,7 @@ pub fn update_vm_key_with_result(vm_result: u64) {
 /// Poison GLOBAL_ENCRYPTION_KEY and POISON_SEED on dump attempt detection
 /// using non-involutory, non-stuttering MSB-latched CAS transitions.
 pub fn poison_encryption_on_dump_attempt() {
+    arm_trip_latch();
     let entropy = anchor_seed();
     let expected_clean = (entropy as u64) ^ 0xCAFEBABE1337BEEF;
 
@@ -1697,6 +1771,7 @@ pub fn poison_encryption_on_dump_attempt() {
 /// Corrupts internal seeds and keys to break future execution without an immediate crash.
 /// This is the stealthiest way to handle detection.
 pub fn trigger_silent_poisoning() {
+    arm_trip_latch();
     let entropy = crate::protector::seed_orchestrator::get_dynamic_seed();
     let expected_clean = (anchor_seed() as u64) ^ 0xCAFEBABE1337BEEF;
 

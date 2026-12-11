@@ -2,7 +2,7 @@
 
 ## 1. Architectural Overview, Threat Model, and Defense Priority
 
-The `fdebug` protection engine (Cargo package `fuckDebug` v0.3.0) is a user-mode software protection, cryptographic verification, and anti-analysis framework engineered for 64-bit Windows platforms (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`, with portable `#[cfg(not(target_os = "windows"))]` compilation parity for core verification and environment modules).
+The `fdebug` protection engine (Cargo package `fuckDebug` v0.3.1) is a user-mode software protection, cryptographic verification, and anti-analysis framework engineered for 64-bit Windows platforms (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`, with portable `#[cfg(not(target_os = "windows"))]` compilation parity for core verification and environment modules).
 
 ### 1.1 Static-First Attacker Threat Model
 
