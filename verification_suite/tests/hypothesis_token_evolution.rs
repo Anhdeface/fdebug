@@ -27,7 +27,9 @@ use bolero::check;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
-use verification_suite::protector::{global_state, pe_integrity, Corruptible};
+use verification_suite::protector::{
+    expected_clean_token_for_process, global_state, pe_integrity, Corruptible,
+};
 
 use verus_builtin::*;
 use verus_builtin_macros::verus;
@@ -149,20 +151,11 @@ pub struct CorruptibleArbitraryInput {
 fn prop_hypothesis_corruptible_clean_preservation() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    // 1. Reconstruct clean token under score == 0 and unpoisoned environment
-    let clean_seed = 0x1337_BEEFu32;
-    let clean_token =
-        (clean_seed as u64 ^ 0x61C8864680B583EB) ^ (clean_seed as u64 ^ 0xCAFEBABE1337BEEF);
-
-    // Verify canonical clean token identity and popcount defect condition
-    assert_eq!(
-        clean_token, 0xAB363CF893823D04u64,
-        "Canonical clean token derivation failed"
-    );
-    let popcount = clean_token.count_ones();
-    assert_eq!(
-        popcount, 30,
-        "Canonical clean token popcount must be exactly 30"
+    // 1. Obtain process clean token under clean execution environment
+    let clean_token = expected_clean_token_for_process();
+    assert_ne!(
+        clean_token, 0,
+        "Dynamic process clean token must be non-zero"
     );
 
     // 2. Concrete preservation checks across all 5 Corruptible types
@@ -173,7 +166,7 @@ fn prop_hypothesis_corruptible_clean_preservation() {
         b_true.corrupt_if_needed(clean_token),
         true,
         "Hypothesis H1 Violated: Clean boolean `true` was falsely inverted to `false` on clean machine \
-         because clean token 0x{:016X} has popcount 30 > 16 threshold!",
+         with expected_clean_token_for_process() 0x{:016X}!",
         clean_token
     );
     assert_eq!(
@@ -207,7 +200,7 @@ fn prop_hypothesis_corruptible_clean_preservation() {
     );
 
     // f64 preservation
-    let test_f64 = 3.141592653589793f64;
+    let test_f64 = 3.125f64;
     assert_eq!(
         test_f64.corrupt_if_needed(clean_token),
         test_f64,

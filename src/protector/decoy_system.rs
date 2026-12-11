@@ -75,20 +75,15 @@ pub fn init_decoy_system() {
 
 #[inline]
 fn decoy_modrm_len(payload: &[u8], modrm_idx: usize) -> Option<usize> {
-    if modrm_idx >= payload.len() {
-        return None;
-    }
-    let modrm = payload[modrm_idx];
+    let modrm = *payload.get(modrm_idx)?;
     let mod_bits = modrm >> 6;
     let rm = modrm & 7;
     match mod_bits {
         3 => Some(1),
         0 => {
             if rm == 4 {
-                if modrm_idx + 1 >= payload.len() {
-                    return None;
-                }
-                let base = payload[modrm_idx + 1] & 7;
+                let sib = *payload.get(modrm_idx.checked_add(1)?)?;
+                let base = sib & 7;
                 if base == 5 {
                     Some(6)
                 } else {
@@ -114,8 +109,10 @@ fn decoy_decode_next_ip(payload: &[u8], ip: usize) -> Option<(bool, usize)> {
     let mut idx = ip;
     let mut has_66 = false;
     let mut prefix_count = 0usize;
-    while idx < payload.len() && prefix_count < 4 {
-        let b = payload[idx];
+    while prefix_count < 4 {
+        let Some(&b) = payload.get(idx) else {
+            break;
+        };
         if matches!(
             b,
             0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65
@@ -131,22 +128,27 @@ fn decoy_decode_next_ip(payload: &[u8], ip: usize) -> Option<(bool, usize)> {
     }
 
     let mut has_rex_w = false;
-    if idx < payload.len() && (0x40..=0x4F).contains(&payload[idx]) {
-        has_rex_w = (payload[idx] & 0x08) != 0;
-        idx += 1;
+    if let Some(&rex) = payload.get(idx) {
+        if (0x40..=0x4F).contains(&rex) {
+            has_rex_w = (rex & 0x08) != 0;
+            idx += 1;
+        }
     }
 
     let op_idx = idx;
-    if op_idx >= 5 || op_idx >= payload.len() {
+    if op_idx >= 5 {
         return None;
     }
-
-    let op = payload[op_idx];
+    let op = *payload.get(op_idx)?;
     if matches!(op, 0xC3 | 0xCC | 0xEB | 0xE9) {
         return Some((true, op_idx + 1));
     }
-    if op == 0xFF && op_idx + 1 < payload.len() && (payload[op_idx + 1] & 0x38) == 0x20 {
-        return Some((true, op_idx + 2));
+    if op == 0xFF {
+        if let Some(&next_b) = payload.get(op_idx + 1) {
+            if (next_b & 0x38) == 0x20 {
+                return Some((true, op_idx + 2));
+            }
+        }
     }
 
     let imm_word = if has_66 && !has_rex_w { 2 } else { 4 };
@@ -157,7 +159,7 @@ fn decoy_decode_next_ip(payload: &[u8], ip: usize) -> Option<(bool, usize)> {
         }
         0x68 => {
             let ret_ip = op_idx + 1 + imm_word;
-            if ret_ip < payload.len() && payload[ret_ip] == 0xC3 {
+            if payload.get(ret_ip).copied() == Some(0xC3) {
                 return Some((true, ret_ip + 1));
             }
             ret_ip
@@ -174,12 +176,12 @@ fn decoy_decode_next_ip(payload: &[u8], ip: usize) -> Option<(bool, usize)> {
         }
         0xF6 => {
             let ml = decoy_modrm_len(payload, op_idx + 1)?;
-            let reg = (payload[op_idx + 1] >> 3) & 7;
+            let reg = (*payload.get(op_idx + 1)? >> 3) & 7;
             op_idx + 1 + ml + usize::from(reg <= 1)
         }
         0xF7 => {
             let ml = decoy_modrm_len(payload, op_idx + 1)?;
-            let reg = (payload[op_idx + 1] >> 3) & 7;
+            let reg = (*payload.get(op_idx + 1)? >> 3) & 7;
             op_idx + 1 + ml + if reg <= 1 { imm_word } else { 0 }
         }
         0x00..=0x03
@@ -201,10 +203,7 @@ fn decoy_decode_next_ip(payload: &[u8], ip: usize) -> Option<(bool, usize)> {
             op_idx + 1 + ml
         }
         0x0F => {
-            if op_idx + 1 >= payload.len() {
-                return None;
-            }
-            let op2 = payload[op_idx + 1];
+            let op2 = *payload.get(op_idx + 1)?;
             if (0x80..=0x8F).contains(&op2) {
                 op_idx + 2 + 4
             } else if matches!(
@@ -234,7 +233,7 @@ pub fn is_decoy_payload_tampered(payload: &[u8]) -> bool {
 
     // 1. Leading NOP sled (>= 3 NOPs)
     let mut nop_count = 0usize;
-    while nop_count < payload.len() && payload[nop_count] == 0x90 {
+    while payload.get(nop_count).copied() == Some(0x90) {
         nop_count += 1;
         if nop_count >= 3 {
             return true;
@@ -247,24 +246,24 @@ pub fn is_decoy_payload_tampered(payload: &[u8]) -> bool {
     }
 
     // 2. 12-byte and 13-byte absolute register-detour trampolines (`mov r64, imm64; jmp/call r64`)
-    if entry + 12 <= payload.len()
-        && (payload[entry] & 0xF8) == 0x48
-        && (0xB8..=0xBF).contains(&payload[entry + 1])
-        && payload[entry + 10] == 0xFF
-        && ((0xD0..=0xD7).contains(&payload[entry + 11])
-            || (0xE0..=0xE7).contains(&payload[entry + 11]))
-    {
-        return true;
+    if let Some(win12) = payload.get(entry..entry + 12) {
+        if (win12[0] & 0xF8) == 0x48
+            && (0xB8..=0xBF).contains(&win12[1])
+            && win12[10] == 0xFF
+            && ((0xD0..=0xD7).contains(&win12[11]) || (0xE0..=0xE7).contains(&win12[11]))
+        {
+            return true;
+        }
     }
-    if entry + 13 <= payload.len()
-        && (payload[entry] & 0xF8) == 0x48
-        && (payload[entry + 1] & 0xF8) == 0xB8
-        && (payload[entry + 10] & 0xF0) == 0x40
-        && payload[entry + 11] == 0xFF
-        && ((0xD0..=0xD7).contains(&payload[entry + 12])
-            || (0xE0..=0xE7).contains(&payload[entry + 12]))
-    {
-        return true;
+    if let Some(win13) = payload.get(entry..entry + 13) {
+        if (win13[0] & 0xF8) == 0x48
+            && (win13[1] & 0xF8) == 0xB8
+            && (win13[10] & 0xF0) == 0x40
+            && win13[11] == 0xFF
+            && ((0xD0..=0xD7).contains(&win13[12]) || (0xE0..=0xE7).contains(&win13[12]))
+        {
+            return true;
+        }
     }
 
     // 3. Up to 5-step x86-64 instruction-boundary decode within entry window (op_idx < 5)
@@ -280,8 +279,23 @@ pub fn is_decoy_payload_tampered(payload: &[u8]) -> bool {
     false
 }
 
+/// Compile-time FNV-1a 32-bit hash over byte slices (eliminates plaintext probe names from `.rdata`).
+pub const fn const_fnv1a_bytes(bytes: &[u8]) -> u32 {
+    let mut hash = 0x811C_9DC5u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    hash
+}
+
+const HASH_CHECK_KERNEL_DEBUGGER: u32 = const_fnv1a_bytes(b"check_kernel_debugger");
+const HASH_IS_PROCESS_BEING_DEBUGGED: u32 = const_fnv1a_bytes(b"is_process_being_debugged");
+const HASH_ANTI_TAMPER_VALIDATION: u32 = const_fnv1a_bytes(b"anti_tamper_validation");
+
 #[inline(never)]
-#[no_mangle]
 /// Fake kernel debugger check - looks important but does minimal checking
 fn check_kernel_debugger() -> bool {
     // Prevent compiler from stripping this function or its logic
@@ -296,13 +310,12 @@ fn check_kernel_debugger() -> bool {
     });
 
     // Perform tamper detection after the check
-    detect_decoy_tampering("check_kernel_debugger");
+    detect_decoy_tampering_by_hash(HASH_CHECK_KERNEL_DEBUGGER);
 
     result // Return the result directly
 }
 
 #[inline(never)]
-#[no_mangle]
 /// Fake process debugging check - another decoy that looks critical
 pub fn is_process_being_debugged() -> bool {
     std::hint::black_box(());
@@ -316,13 +329,12 @@ pub fn is_process_being_debugged() -> bool {
     });
 
     // Perform tamper detection after the check
-    detect_decoy_tampering("is_process_being_debugged");
+    detect_decoy_tampering_by_hash(HASH_IS_PROCESS_BEING_DEBUGGED);
 
     !result // Return true if no debugger detected (opposite to confuse)
 }
 
 #[inline(never)]
-#[no_mangle]
 /// Fake anti-tamper validation - sounds important but is just a trap
 fn anti_tamper_validation() -> bool {
     std::hint::black_box(());
@@ -335,29 +347,27 @@ fn anti_tamper_validation() -> bool {
     let result = std::hint::black_box((entropy ^ fake_threshold) != 0);
 
     // Perform tamper detection after the check
-    detect_decoy_tampering("anti_tamper_validation");
+    detect_decoy_tampering_by_hash(HASH_ANTI_TAMPER_VALIDATION);
 
     result
 }
 
-/// Function to detect if decoy functions have been tampered with
-/// Uses checksums and pattern detection to detect if the function code has been modified
-pub fn detect_decoy_tampering(function_name: &str) {
-    // Get function pointers and atomic expected hash slots for the decoy functions
-    let (func_ptr, target_atomic) = match function_name {
-        "check_kernel_debugger" => (
+/// Detect decoy function tampering using precomputed FNV-1a probe hashes.
+pub fn detect_decoy_tampering_by_hash(fn_hash: u32) {
+    let (func_ptr, target_atomic) = match fn_hash {
+        HASH_CHECK_KERNEL_DEBUGGER => (
             check_kernel_debugger as *const fn() -> bool as *const u8,
             &EXPECTED_KERNEL_DEBUGGER_HASH,
         ),
-        "is_process_being_debugged" => (
+        HASH_IS_PROCESS_BEING_DEBUGGED => (
             is_process_being_debugged as *const fn() -> bool as *const u8,
             &EXPECTED_PROCESS_DEBUGGED_HASH,
         ),
-        "anti_tamper_validation" => (
+        HASH_ANTI_TAMPER_VALIDATION => (
             anti_tamper_validation as *const fn() -> bool as *const u8,
             &EXPECTED_ANTI_TAMPER_HASH,
         ),
-        _ => return, // Unknown function
+        _ => return,
     };
 
     // Check for common patch patterns first (this catches RET patches immediately)
@@ -392,6 +402,12 @@ pub fn detect_decoy_tampering(function_name: &str) {
         // Add suspicion score through the global state with high penalty
         add_tamper_suspicion();
     }
+}
+
+/// Function to detect if decoy functions have been tampered with
+/// Uses checksums and pattern detection to detect if the function code has been modified
+pub fn detect_decoy_tampering(function_name: &str) {
+    detect_decoy_tampering_by_hash(const_fnv1a_bytes(function_name.as_bytes()));
 }
 
 /// Calculate a simple checksum of memory region.
@@ -508,10 +524,10 @@ pub fn reset_tamper_detection() {
 /// Function to perform anti-hooking checks in real system functions
 /// This should be called from actual protection functions to detect tampering
 pub fn perform_anti_hooking_check() {
-    // Perform integrity checks on all decoy functions
-    detect_decoy_tampering("check_kernel_debugger");
-    detect_decoy_tampering("is_process_being_debugged");
-    detect_decoy_tampering("anti_tamper_validation");
+    // Perform integrity checks on all decoy functions using hashed identifiers
+    detect_decoy_tampering_by_hash(HASH_CHECK_KERNEL_DEBUGGER);
+    detect_decoy_tampering_by_hash(HASH_IS_PROCESS_BEING_DEBUGGED);
+    detect_decoy_tampering_by_hash(HASH_ANTI_TAMPER_VALIDATION);
 }
 
 /// Watchdog function that performs random checks on decoy functions
@@ -520,10 +536,10 @@ pub fn watchdog_check_decoys() -> bool {
     // Perform checks on all decoy functions and return if any tampering was detected
     let original_tampered = is_decoy_tampered();
 
-    // Perform integrity checks on all decoy functions
-    detect_decoy_tampering("check_kernel_debugger");
-    detect_decoy_tampering("is_process_being_debugged");
-    detect_decoy_tampering("anti_tamper_validation");
+    // Perform integrity checks on all decoy functions using hashed identifiers
+    detect_decoy_tampering_by_hash(HASH_CHECK_KERNEL_DEBUGGER);
+    detect_decoy_tampering_by_hash(HASH_IS_PROCESS_BEING_DEBUGGED);
+    detect_decoy_tampering_by_hash(HASH_ANTI_TAMPER_VALIDATION);
 
     // Return true if tampering was detected during this check
     is_decoy_tampered() && !original_tampered // Only return true if newly detected

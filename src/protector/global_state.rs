@@ -11,8 +11,13 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
-/// Diagnostic mode for debugging false positives
-pub static DIAGNOSTIC_MODE: AtomicBool = AtomicBool::new(true);
+/// Diagnostic mode for debugging false positives (disabled by default in release builds)
+pub static DIAGNOSTIC_MODE: AtomicBool = AtomicBool::new(cfg!(debug_assertions));
+
+/// Explicitly enable or disable diagnostic mode at runtime
+pub fn set_diagnostic_mode(enabled: bool) {
+    DIAGNOSTIC_MODE.store(enabled, Ordering::SeqCst);
+}
 /// Guard to ensure shards are initialized before adding or reconstructing suspicion
 pub static GLOBAL_STATE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// Pre-initialization suspicion accumulator (drained on `initialize_veh_protection`)

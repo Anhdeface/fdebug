@@ -205,7 +205,16 @@ fn create_ltp_map(mut seed: u32) -> [u8; 256] {
     // Fisher-Yates Shuffle using PRNG
     for i in (1..256).rev() {
         let j = (rng.next() as usize) % (i + 1);
-        map.swap(i, j);
+        if i != j {
+            if let (Some(&vi), Some(&vj)) = (map.get(i), map.get(j)) {
+                if let Some(slot_i) = map.get_mut(i) {
+                    *slot_i = vj;
+                }
+                if let Some(slot_j) = map.get_mut(j) {
+                    *slot_j = vi;
+                }
+            }
+        }
     }
 
     map
@@ -221,10 +230,10 @@ pub fn is_environment_poisoned() -> bool {
     poison_val == 0xDEADBEEF || (poison_val != 0 && poison_val != expected_poison)
 }
 
-/// Initialize the One-Way Logic-to-Physical Mapping
+/// Initialize and return the One-Way Logic-to-Physical Mapping
 /// **Fail-Deadly**: If a known bad seed is detected, it mixes in RDTSC+ASLR entropy
 /// to create a unique, non-reproducible mapping that silently corrupts execution.
-fn init_vm_mapping() {
+fn get_or_init_ltp_map() -> &'static [u8; 256] {
     LTP_MAP.get_or_init(|| {
         let seed = if is_environment_poisoned() {
             0xDEADBEEF
@@ -232,7 +241,11 @@ fn init_vm_mapping() {
             get_dynamic_seed()
         };
         create_ltp_map(seed)
-    });
+    })
+}
+
+fn init_vm_mapping() {
+    let _ = get_or_init_ltp_map();
 }
 
 // ============================================================================
@@ -365,8 +378,8 @@ impl TinyVm {
     }
     #[inline(always)]
     pub fn push(&mut self, value: u64) {
-        if self.sp < self.v_stack.len() {
-            self.v_stack[self.sp] = value;
+        if let Some(slot) = self.v_stack.get_mut(self.sp) {
+            *slot = value;
             self.sp += 1;
         }
     }
@@ -374,7 +387,7 @@ impl TinyVm {
     pub fn pop(&mut self) -> u64 {
         if self.sp > 0 {
             self.sp -= 1;
-            self.v_stack[self.sp]
+            self.v_stack.get(self.sp).copied().unwrap_or(0)
         } else {
             0
         }
@@ -382,7 +395,7 @@ impl TinyVm {
     #[inline(always)]
     pub fn peek(&self) -> u64 {
         if self.sp > 0 {
-            self.v_stack[self.sp - 1]
+            self.v_stack.get(self.sp - 1).copied().unwrap_or(0)
         } else {
             0
         }
@@ -594,8 +607,9 @@ macro_rules! dynamic_str {
             buffer
         } else {
             for i in 0..S_LEN {
+                let enc_b = ENCRYPTED.get(i).copied().unwrap_or(0);
                 unsafe {
-                    write_volatile(buffer.as_mut_ptr().add(i), black_box(ENCRYPTED[i]));
+                    write_volatile(buffer.as_mut_ptr().add(i), black_box(enc_b));
                 }
             }
 
@@ -671,8 +685,9 @@ macro_rules! dynamic_str {
             emit($crate::protector::tiny_vm::VmOp::op_reconstruct_str());
             emit($crate::protector::tiny_vm::VmOp::op_exit());
 
+            let bc_slice = bytecode.get(..bc_idx).unwrap_or(&[]);
             $crate::protector::tiny_vm::vm_execute_with_keys(
-                &bytecode[..bc_idx],
+                bc_slice,
                 bc_key,
                 hw_seed as u64,
                 integrity_token_raw,
@@ -794,12 +809,10 @@ unsafe fn fetch_next_instruction(
     state: &mut VmExecutionState,
     encryption_key: u8,
 ) {
-    if state.vip >= bytecode.len() {
+    let Some(&raw_byte) = bytecode.get(state.vip) else {
         state.should_exit = true;
         return;
-    }
-
-    let raw_byte = bytecode[state.vip];
+    };
 
     // 1. Calculate Position Dependent Salt
     let pos_salt = (state.vip as u8).wrapping_mul(0x7);
@@ -844,12 +857,10 @@ unsafe fn fetch_operand_byte(
     state: &mut VmExecutionState,
     encryption_key: u8,
 ) -> u8 {
-    if state.vip >= bytecode.len() {
+    let Some(&raw_byte) = bytecode.get(state.vip) else {
         state.should_exit = true;
         return 0;
-    }
-
-    let raw_byte = bytecode[state.vip];
+    };
 
     // 1. Calculate Position Dependent Salt
     let pos_salt = (state.vip as u8).wrapping_mul(0x7);
@@ -942,7 +953,9 @@ pub fn encode_bytecode_array_with_keys<const N: usize>(
     for (vip, &plain) in plain_bytes.iter().enumerate() {
         let pos_salt = (vip as u8).wrapping_mul(0x7);
         let raw_byte = plain.wrapping_sub(pos_salt) ^ encryption_key ^ state_key ^ integrity_val;
-        encoded[vip] = raw_byte;
+        if let Some(slot) = encoded.get_mut(vip) {
+            *slot = raw_byte;
+        }
 
         state_key = state_key.wrapping_add(raw_byte).wrapping_mul(0x1F);
         state_key ^= (state_key << 1) ^ 0x3C;
@@ -1254,7 +1267,7 @@ fn synchronize_jump_key(
 ) -> u8 {
     let mut key: u8 = 0;
     let limit = target.min(bytecode.len());
-    for &raw_byte in &bytecode[..limit] {
+    for &raw_byte in bytecode.get(..limit).unwrap_or(&[]) {
         key = key.wrapping_add(raw_byte).wrapping_mul(0x1F);
         if is_legacy {
             key ^= key.rotate_right(3) ^ 0x3C;
@@ -1342,11 +1355,17 @@ unsafe fn op_call(
         state.should_exit = true;
         return;
     }
-    state.call_stack[state.call_sp] = state.vip;
-    state.call_sp += 1;
-    state.vip = target;
-    state.key = synchronize_jump_key(bytecode, target, state.is_legacy, state.vm_key_snapshot);
-    fetch_next_instruction(bytecode, state, encryption_key);
+    if let Some(slot) = state.call_stack.get_mut(state.call_sp) {
+        *slot = state.vip;
+        state.call_sp += 1;
+        state.vip = target;
+        state.key = synchronize_jump_key(bytecode, target, state.is_legacy, state.vm_key_snapshot);
+        fetch_next_instruction(bytecode, state, encryption_key);
+    } else {
+        state.hit_trap = true;
+        state.exit_value = 0;
+        state.should_exit = true;
+    }
 }
 
 /// Return from subroutine via dedicated call stack
@@ -1363,7 +1382,7 @@ unsafe fn op_ret(
         return;
     }
     state.call_sp -= 1;
-    let target = state.call_stack[state.call_sp];
+    let target = state.call_stack.get(state.call_sp).copied().unwrap_or(0);
     state.vip = target;
     state.key = synchronize_jump_key(bytecode, target, state.is_legacy, state.vm_key_snapshot);
     fetch_next_instruction(bytecode, state, encryption_key);
@@ -1612,7 +1631,7 @@ unsafe fn op_garbage(
     state: &mut VmExecutionState,
     encryption_key: u8,
 ) {
-    let top_value = if vm.sp > 0 { vm.v_stack[vm.sp - 1] } else { 0 };
+    let top_value = vm.peek();
     let x = top_value as u32;
     let rotated_top = (top_value as u32).rotate_left(7);
     let y = rotated_top ^ 0x9E3779B1u32;
@@ -1649,54 +1668,56 @@ unsafe fn op_poly_junk(
 /// Build the 256-entry dispatch table at runtime
 /// Maps polymorphic opcodes to their handlers using RANDOMIZED V-TABLE MAPPING
 fn build_dispatch_table() -> [VmInstruction; 256] {
-    // Initialize Mapping (if not already)
-    init_vm_mapping();
-
-    // Safety: LTP_MAP is initialized by Once call above
-    // Used get().expect() instead of unsafe block for thread safety
-    let map = LTP_MAP.get().expect("VM Mapping not initialized");
+    let map = get_or_init_ltp_map();
 
     let mut table: [VmInstruction; 256] = [op_trap; 256];
+    let mut bind = |op: u8, handler: VmInstruction| {
+        if let Some(&phys) = map.get(op as usize) {
+            if let Some(slot) = table.get_mut(phys as usize) {
+                *slot = handler;
+            }
+        }
+    };
 
     // Map each opcode to its handler Physically via the random permutation
     // The Logical Opcode (VmOp) maps to a Physical Index (map[VmOp]).
-    table[map[VmOp::op_load_imm() as usize] as usize] = op_load_imm;
-    table[map[VmOp::op_read_gs_offset() as usize] as usize] = op_read_gs_offset;
-    table[map[VmOp::op_read_mem_u8() as usize] as usize] = op_read_mem_u8;
-    table[map[VmOp::op_read_mem_u32() as usize] as usize] = op_read_mem_u32;
-    table[map[VmOp::op_read_mem_u64() as usize] as usize] = op_read_mem_u64;
-    table[map[VmOp::op_write_mem_u8() as usize] as usize] = op_write_mem_u8;
-    table[map[VmOp::op_rdtsc() as usize] as usize] = op_rdtsc;
-    table[map[VmOp::op_cpuid() as usize] as usize] = op_cpuid;
-    table[map[VmOp::op_in_port() as usize] as usize] = op_in_port;
-    table[map[VmOp::op_out_port() as usize] as usize] = op_out_port;
-    table[map[VmOp::op_add() as usize] as usize] = op_add;
-    table[map[VmOp::op_sub() as usize] as usize] = op_sub;
-    table[map[VmOp::op_xor() as usize] as usize] = op_xor;
-    table[map[VmOp::op_push() as usize] as usize] = op_push;
-    table[map[VmOp::op_pop() as usize] as usize] = op_pop;
-    table[map[VmOp::op_dup() as usize] as usize] = op_dup;
-    table[map[VmOp::op_swap() as usize] as usize] = op_swap;
-    table[map[VmOp::op_cmp_eq() as usize] as usize] = op_cmp_eq;
-    table[map[VmOp::op_cmp_ne() as usize] as usize] = op_cmp_ne;
-    table[map[VmOp::op_cmp_gt() as usize] as usize] = op_cmp_gt;
-    table[map[VmOp::op_cmp_lt() as usize] as usize] = op_cmp_lt;
-    table[map[VmOp::op_and() as usize] as usize] = op_and;
-    table[map[VmOp::op_or() as usize] as usize] = op_or;
-    table[map[VmOp::op_not() as usize] as usize] = op_not;
-    table[map[VmOp::op_shl() as usize] as usize] = op_shl;
-    table[map[VmOp::op_shr() as usize] as usize] = op_shr;
-    table[map[VmOp::op_jump() as usize] as usize] = op_jump;
-    table[map[VmOp::op_jz() as usize] as usize] = op_jz;
-    table[map[VmOp::op_jnz() as usize] as usize] = op_jnz;
-    table[map[VmOp::op_call() as usize] as usize] = op_call;
-    table[map[VmOp::op_ret() as usize] as usize] = op_ret;
-    table[map[VmOp::op_exit() as usize] as usize] = op_exit;
-    table[map[VmOp::op_garbage() as usize] as usize] = op_garbage;
-    table[map[VmOp::op_poly_junk() as usize] as usize] = op_poly_junk;
-    table[map[VmOp::op_early_bird() as usize] as usize] = op_early_bird;
-    table[map[VmOp::op_reconstruct_str() as usize] as usize] = op_reconstruct_str;
-    table[map[VmOp::op_apply_hardware_key() as usize] as usize] = op_apply_hardware_key;
+    bind(VmOp::op_load_imm(), op_load_imm);
+    bind(VmOp::op_read_gs_offset(), op_read_gs_offset);
+    bind(VmOp::op_read_mem_u8(), op_read_mem_u8);
+    bind(VmOp::op_read_mem_u32(), op_read_mem_u32);
+    bind(VmOp::op_read_mem_u64(), op_read_mem_u64);
+    bind(VmOp::op_write_mem_u8(), op_write_mem_u8);
+    bind(VmOp::op_rdtsc(), op_rdtsc);
+    bind(VmOp::op_cpuid(), op_cpuid);
+    bind(VmOp::op_in_port(), op_in_port);
+    bind(VmOp::op_out_port(), op_out_port);
+    bind(VmOp::op_add(), op_add);
+    bind(VmOp::op_sub(), op_sub);
+    bind(VmOp::op_xor(), op_xor);
+    bind(VmOp::op_push(), op_push);
+    bind(VmOp::op_pop(), op_pop);
+    bind(VmOp::op_dup(), op_dup);
+    bind(VmOp::op_swap(), op_swap);
+    bind(VmOp::op_cmp_eq(), op_cmp_eq);
+    bind(VmOp::op_cmp_ne(), op_cmp_ne);
+    bind(VmOp::op_cmp_gt(), op_cmp_gt);
+    bind(VmOp::op_cmp_lt(), op_cmp_lt);
+    bind(VmOp::op_and(), op_and);
+    bind(VmOp::op_or(), op_or);
+    bind(VmOp::op_not(), op_not);
+    bind(VmOp::op_shl(), op_shl);
+    bind(VmOp::op_shr(), op_shr);
+    bind(VmOp::op_jump(), op_jump);
+    bind(VmOp::op_jz(), op_jz);
+    bind(VmOp::op_jnz(), op_jnz);
+    bind(VmOp::op_call(), op_call);
+    bind(VmOp::op_ret(), op_ret);
+    bind(VmOp::op_exit(), op_exit);
+    bind(VmOp::op_garbage(), op_garbage);
+    bind(VmOp::op_poly_junk(), op_poly_junk);
+    bind(VmOp::op_early_bird(), op_early_bird);
+    bind(VmOp::op_reconstruct_str(), op_reconstruct_str);
+    bind(VmOp::op_apply_hardware_key(), op_apply_hardware_key);
 
     table
 }
@@ -1710,15 +1731,16 @@ fn build_dispatch_table() -> [VmInstruction; 256] {
 /// false positives, while still catching single-stepping / interactive debugger tracing.
 pub const ANTI_TRACE_CYCLE_THRESHOLD: u64 = 2_000_000;
 
-/// Execute bytecode using indirect threading with RANDOMIZED DISPATCH and explicit snapshotted
-/// `integrity_token_snapshot` and `vm_key_snapshot` values.
+/// Execute bytecode using indirect threading with RANDOMIZED DISPATCH, explicit snapshotted
+/// `integrity_token_snapshot` and `vm_key_snapshot` values, and configurable anti-trace check.
 #[inline(never)]
-pub fn vm_execute_with_keys(
+pub fn vm_execute_with_options(
     bytecode: &[u8],
     encryption_key: u8,
     context_key: u64,
     integrity_token_snapshot: u64,
     vm_key_snapshot: u8,
+    enforce_anti_trace: bool,
 ) -> u64 {
     // Dynamic Chaos Trap re-evaluation against late debugger attachment / seed poisoning
     let dynamic_map;
@@ -1726,8 +1748,7 @@ pub fn vm_execute_with_keys(
         dynamic_map = create_ltp_map(0xDEADBEEF);
         &dynamic_map
     } else {
-        init_vm_mapping();
-        LTP_MAP.get().expect("VM Mapping not initialized")
+        get_or_init_ltp_map()
     };
 
     let local_vm_key = (vm_key_snapshot as u64) ^ context_key;
@@ -1785,7 +1806,7 @@ pub fn vm_execute_with_keys(
                 let entropy = current_rip_marker ^ state.anchor_rip;
                 state.key ^= entropy as u8;
 
-                if is_anti_trace_heartbeat_active(state.vip, bytecode.len()) {
+                if enforce_anti_trace && is_anti_trace_heartbeat_active(state.vip, bytecode.len()) {
                     let current_cycles = get_thread_cycles();
                     let delta = current_cycles.wrapping_sub(state.last_cycles);
 
@@ -1795,8 +1816,14 @@ pub fn vm_execute_with_keys(
                     state.last_cycles = current_cycles;
                 }
 
-                let physical_idx = ltp_map[state.next_idx as usize];
-                handlers[physical_idx as usize](bytecode, &mut vm, &mut state, encryption_key);
+                let physical_idx = ltp_map.get(state.next_idx as usize).copied().unwrap_or(0);
+                if let Some(&handler) = handlers.get(physical_idx as usize) {
+                    handler(bytecode, &mut vm, &mut state, encryption_key);
+                } else {
+                    state.hit_trap = true;
+                    state.exit_value = 0;
+                    state.should_exit = true;
+                }
             }
         }
 
@@ -1832,6 +1859,26 @@ pub fn vm_execute_with_keys(
     0
 }
 
+/// Execute bytecode using indirect threading with RANDOMIZED DISPATCH and explicit snapshotted
+/// `integrity_token_snapshot` and `vm_key_snapshot` values.
+#[inline(never)]
+pub fn vm_execute_with_keys(
+    bytecode: &[u8],
+    encryption_key: u8,
+    context_key: u64,
+    integrity_token_snapshot: u64,
+    vm_key_snapshot: u8,
+) -> u64 {
+    vm_execute_with_options(
+        bytecode,
+        encryption_key,
+        context_key,
+        integrity_token_snapshot,
+        vm_key_snapshot,
+        true,
+    )
+}
+
 /// Execute bytecode using indirect threading with RANDOMIZED DISPATCH
 ///
 /// **CFG Analysis Resistance**:
@@ -1856,8 +1903,13 @@ pub fn vm_execute(bytecode: &[u8], encryption_key: u8, context_key: u64) -> u64 
 // PUBLIC HELPER FUNCTIONS
 // ============================================================================
 
-/// Get opcode name for debugging (uses encrypted strings)
+/// Get opcode name for debugging (uses encrypted strings; gated on diagnostic mode)
 pub fn get_opcode_name(opcode: u8) -> String {
+    if !(cfg!(debug_assertions)
+        || crate::protector::global_state::DIAGNOSTIC_MODE.load(Ordering::Relaxed))
+    {
+        return String::new();
+    }
     match opcode {
         op if op == VmOp::op_load_imm() => {
             String::from_utf8_lossy(&enc_string!("LOAD_IMM")).into_owned()
@@ -1886,8 +1938,13 @@ pub fn get_opcode_name(opcode: u8) -> String {
     }
 }
 
-/// Get error message (uses encrypted strings)
+/// Get error message (uses encrypted strings; gated on diagnostic mode)
 pub fn get_error_message(error_type: &str) -> String {
+    if !(cfg!(debug_assertions)
+        || crate::protector::global_state::DIAGNOSTIC_MODE.load(Ordering::Relaxed))
+    {
+        return String::new();
+    }
     match error_type {
         "invalid_opcode" => {
             String::from_utf8_lossy(&enc_string!("Invalid opcode encountered in bytecode"))

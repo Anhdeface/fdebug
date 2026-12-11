@@ -24,10 +24,12 @@ use arbitrary::Arbitrary;
 use bolero::check;
 use fuckDebug::protector::seed_orchestrator::SeedOrchestrator;
 use fuckDebug::protector::{
-    self, anti_debug, anti_dump, decoy_system, enhanced_veh, get_dynamic_seed, get_dynamic_seed_u8,
-    get_suspicion_score, global_state, pe_integrity, setup_anti_debug, tiny_vm, Corruptible,
-    CoupledLogic, DetectionSeverity, Protector, SecureResult, SecureVault, ShieldedExecution,
-    CANONICAL_CLEAN_TOKEN,
+    self, anti_debug, anti_dump, assess_environment, decoy_system, enhanced_veh,
+    expected_clean_token_for_process, get_dynamic_seed, get_dynamic_seed_u8, get_suspicion_score,
+    global_state, is_ci_environment, pe_integrity, seal_with_secret, setup_anti_debug, tiny_vm,
+    verification, Corruptible, CoupledLogic, DetectionSeverity, EnvironmentAssessment,
+    EnvironmentPolicy, Protector, SecretCommitment, SecureResult, SecureVault, ShieldedExecution,
+    StaticSealedPayload, VerificationError, VerifiedCapability,
 };
 use fuckDebug::{dynamic_str, enc_string, guarded_value};
 
@@ -1492,13 +1494,15 @@ fn tier1_f09_01_protector_vault_and_guarded_value_clean() {
         .for_each(|&secret| {
             let _guard = E2eGlobalStateGuard::acquire();
             let protector = ensure_clean_protector(0x1234_5678);
+            let clean_tok = expected_clean_token_for_process();
             let vault = SecureVault::new(secret);
             let unlocked = vault.unlock(&protector, |&v, key| (v, key));
             let guarded = guarded_value!(secret, protector);
             assert_eq!(unlocked.0, secret);
             assert_eq!(guarded.0, secret);
             assert_eq!(unlocked.1, guarded.1);
-            assert_eq!(unlocked.1, CANONICAL_CLEAN_TOKEN);
+            assert_eq!(unlocked.1, clean_tok);
+            assert!(protector.is_clean_token(unlocked.1));
         });
 }
 
@@ -1515,14 +1519,31 @@ fn tier1_f09_02_protector_encrypt_decrypt_roundtrip() {
 }
 
 #[test]
-fn tier1_f09_03_protector_validate_license_format() {
+fn tier1_f09_03_protector_verify_secret_and_capability() {
     check!().with_iterations(8).for_each(|_| {
         let _guard = E2eGlobalStateGuard::acquire();
         let protector = ensure_clean_protector(0x4242_4242);
-        let valid_key = "ABCD1234EFGH5678IJKL9012MNOP3456";
-        assert_eq!(valid_key.len(), 32);
-        assert!(protector.validate_license(valid_key));
-        assert!(!protector.validate_license("TOO_SHORT"));
+        let secret = b"FDBG-DEMO-CAPA-9X7M-4K2P-8Q5W-3Z6J";
+        let commitment =
+            SecretCommitment::from_secret(secret, *b"t1-f09-salt-0001", *b"t1-f09-ctx--0001", 8);
+        let sealed = seal_with_secret(
+            secret,
+            &commitment,
+            *b"t1-f09-nonce-001",
+            b"t1-aad",
+            b"unlocked-payload",
+        );
+        let cap: VerifiedCapability = protector
+            .verify_secret(secret, &commitment)
+            .expect("valid secret must yield VerifiedCapability");
+        assert_eq!(
+            cap.unseal_authenticated(&sealed).as_deref(),
+            Ok(b"unlocked-payload".as_slice())
+        );
+        assert!(matches!(
+            protector.verify_secret(b"WRONG-SECRET", &commitment),
+            Err(VerificationError::InvalidCredential)
+        ));
     });
 }
 
@@ -1534,8 +1555,9 @@ fn tier1_f09_04_coupled_logic_clean_token_preserves_data() {
         .for_each(|&val| {
             let _guard = E2eGlobalStateGuard::acquire();
             let protector = ensure_clean_protector(0x7777_8888);
+            let clean_tok = expected_clean_token_for_process();
             let out: u32 = protector.run_coupled(|token| {
-                assert_eq!(token, CANONICAL_CLEAN_TOKEN);
+                assert_eq!(token, clean_tok);
                 val
             });
             assert_eq!(out, val);
@@ -2919,15 +2941,32 @@ fn tier2_f09_01_protector_encrypt_decrypt_empty_and_large() {
 }
 
 #[test]
-fn tier2_f09_02_validate_license_boundary_lengths_and_chars() {
+fn tier2_f09_02_verify_secret_boundary_inputs_and_errors() {
     check!().with_iterations(8).for_each(|_| {
         let _guard = E2eGlobalStateGuard::acquire();
         let protector = ensure_clean_protector(0x1357_9BDF);
-        assert!(!protector.validate_license(""));
-        assert!(!protector.validate_license(&"A".repeat(31)));
-        assert!(!protector.validate_license(&"A".repeat(33)));
-        assert!(!protector.validate_license(&format!("{}!", "A".repeat(31))));
-        assert!(!protector.validate_license(&format!("{}é", "A".repeat(31))));
+        let secret = b"boundary-test-secret-32-bytes-ok";
+        let commitment =
+            SecretCommitment::from_secret(secret, *b"t2-f09-salt-0001", *b"t2-f09-ctx--0001", 8);
+        assert!(matches!(
+            protector.verify_secret(b"", &commitment),
+            Err(VerificationError::InvalidCredential)
+        ));
+        assert!(matches!(
+            protector.verify_secret(&[b'A'; 31], &commitment),
+            Err(VerificationError::InvalidCredential)
+        ));
+        assert!(matches!(
+            protector.verify_secret(&[b'A'; 33], &commitment),
+            Err(VerificationError::InvalidCredential)
+        ));
+        let mut flipped = *secret;
+        flipped[31] ^= 0x01;
+        assert!(matches!(
+            protector.verify_secret(&flipped, &commitment),
+            Err(VerificationError::InvalidCredential)
+        ));
+        assert!(protector.verify_secret(secret, &commitment).is_ok());
     });
 }
 
@@ -2936,12 +2975,12 @@ fn tier2_f09_03_corruptible_empty_and_multibyte_utf8() {
     check!().with_iterations(16).for_each(|_| {
         let _guard = E2eGlobalStateGuard::acquire();
         reset_clean_global_state(0xAAAA_BBBB);
-        let empty = Corruptible::corrupt_if_needed(String::new(), CANONICAL_CLEAN_TOKEN ^ 0xFF);
+        let clean_tok = expected_clean_token_for_process();
+        let empty = Corruptible::corrupt_if_needed(String::new(), clean_tok ^ 0xFF);
         assert!(empty.is_empty());
 
         for sample in ["🦀", "🦀αβγδ"] {
-            let out_corrupt =
-                Corruptible::corrupt_if_needed(sample.to_string(), CANONICAL_CLEAN_TOKEN ^ 1);
+            let out_corrupt = Corruptible::corrupt_if_needed(sample.to_string(), clean_tok ^ 1);
             assert!(!out_corrupt.is_empty());
             assert_ne!(
                 out_corrupt, sample,
@@ -2980,11 +3019,12 @@ fn tier2_f09_04_soft_corruption_u32_max_no_overflow() {
             if bolero::current_context().is_some_and(|ctx| ctx.iteration == 0) {
                 let _guard = E2eGlobalStateGuard::acquire();
                 reset_clean_global_state(0x9999_8888);
+                let clean_tok = expected_clean_token_for_process();
                 for _ in 0..12 {
                     global_state::add_suspicion(DetectionSeverity::Critical);
                 }
                 assert_eq!(global_state::get_suspicion_score(), 0xFFFF_FFFF);
-                let corrupted = Corruptible::corrupt_if_needed(42u32, CANONICAL_CLEAN_TOKEN ^ 1);
+                let corrupted = Corruptible::corrupt_if_needed(42u32, clean_tok ^ 1);
                 assert_ne!(corrupted, 42);
             }
         });
@@ -3008,17 +3048,21 @@ fn tier2_f09_05_secure_result_threshold_50_vs_51() {
 }
 
 #[test]
-fn tier2_f10_01_validate_license_non_ascii_and_length_bounds() {
+fn tier2_f10_01_verify_secret_clean_vs_tampered_state_masks() {
     check!().with_iterations(16).for_each(|_| {
         let _guard = E2eGlobalStateGuard::acquire();
-        reset_clean_global_state(0x9999_0001);
-        assert!(!anti_debug::validate_license(""));
-        assert!(!anti_debug::validate_license(&"Z".repeat(31)));
-        assert!(!anti_debug::validate_license(&"Z".repeat(33)));
-        assert!(!anti_debug::validate_license(&format!(
-            "{}-",
-            "Z".repeat(31)
-        )));
+        let protector = ensure_clean_protector(0x9999_0001);
+        let secret = b"tier2-f10-clean-vs-tampered-32ch";
+        let commitment =
+            SecretCommitment::from_secret(secret, *b"t2-f10-salt-0001", *b"t2-f10-ctx--0001", 8);
+        assert!(protector.verify_secret(secret, &commitment).is_ok());
+
+        global_state::GLOBAL_ENCRYPTION_KEY.store(0x99, Ordering::SeqCst);
+        assert!(matches!(
+            protector.verify_secret(secret, &commitment),
+            Err(VerificationError::RuntimeStatePoisoned)
+        ));
+        global_state::GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
     });
 }
 
@@ -3160,23 +3204,21 @@ fn tier2_f10_06_tls_poison_latch_preserved_across_init_and_dv_seed() {
         assert_eq!(global_state::PRE_INIT_SUSPICION.load(Ordering::SeqCst), 0);
         assert!(global_state::reconstruct_threat_score() > 0);
 
-        // 2. init_global_detection_vector must re-key anti_debug encryption while round-tripping
+        // 2. init_global_detection_vector round-trips anti_debug stream encryption cleanly
+        // and tampering GLOBAL_ENCRYPTION_KEY / POISON_SEED diverges decryption
         reset_clean_global_state(0x1111_2222);
         let first_ct = anti_debug::encrypt_data(b"PROBE");
         assert_eq!(anti_debug::decrypt_data(&first_ct), b"PROBE");
-        let mut saw_distinct_ct = false;
         for offset in 1..=8u32 {
             anti_debug::init_global_detection_vector(0x1111_2222u32.wrapping_add(offset));
             let ct = anti_debug::encrypt_data(b"PROBE");
             assert_eq!(anti_debug::decrypt_data(&ct), b"PROBE");
-            if ct != first_ct {
-                saw_distinct_ct = true;
-            }
         }
-        assert!(
-            saw_distinct_ct,
-            "Distinct DetectionVector seeds must produce distinct ciphertexts"
-        );
+        global_state::GLOBAL_ENCRYPTION_KEY.store(0x99, Ordering::SeqCst);
+        assert_ne!(anti_debug::decrypt_data(&first_ct), b"PROBE");
+        global_state::GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
+        global_state::POISON_SEED.store(expected_clean ^ 1, Ordering::SeqCst);
+        assert_ne!(anti_debug::decrypt_data(&first_ct), b"PROBE");
     });
 }
 
@@ -3566,10 +3608,12 @@ fn tier3_p04_f4_f9_suspicion_poisoning_to_protector_corruption() {
     check!().with_iterations(8).for_each(|_| {
         let _guard = E2eGlobalStateGuard::acquire();
         let protector = ensure_clean_protector(0xCAFE_0001);
+        let clean_tok = expected_clean_token_for_process();
         global_state::trigger_silent_poisoning();
         let vault = SecureVault::new(0x1234_5678u64);
         let (_, derived_key) = vault.unlock(&protector, |&v, k| (v, k));
-        assert_ne!(derived_key, CANONICAL_CLEAN_TOKEN);
+        assert_ne!(derived_key, clean_tok);
+        assert!(!protector.is_clean_token(derived_key));
         let corrupted = Corruptible::corrupt_if_needed(777u32, derived_key);
         assert_ne!(corrupted, 777);
     });
@@ -3673,7 +3717,7 @@ fn tier3_p08_f8_f9_decoy_watchdog_and_protector_coupled() {
 }
 
 #[test]
-fn tier3_p09_f9_f10_protector_facade_and_anti_debug_crypto_license() {
+fn tier3_p09_f9_f10_protector_facade_and_anti_debug_crypto_verify() {
     check!().with_iterations(64).for_each(|bytes: &[u8]| {
         let _guard = E2eGlobalStateGuard::acquire();
         let protector = ensure_clean_protector(0x9999_AAAA);
@@ -3681,10 +3725,10 @@ fn tier3_p09_f9_f10_protector_facade_and_anti_debug_crypto_license() {
         assert_eq!(protector.decrypt_data(&ct1).as_slice(), bytes);
         let ct2 = anti_debug::encrypt_data(bytes);
         assert_eq!(anti_debug::decrypt_data(&ct2).as_slice(), bytes);
-        assert!(anti_debug::validate_license(
-            "1234567890ABCDEF1234567890ABCDEF"
-        ));
-        assert!(protector.validate_license("1234567890ABCDEF1234567890ABCDEF"));
+        let secret = b"1234567890ABCDEF1234567890ABCDEF";
+        let commitment =
+            SecretCommitment::from_secret(secret, *b"t3-p09-salt-0001", *b"t3-p09-ctx--0001", 4);
+        assert!(protector.verify_secret(secret, &commitment).is_ok());
     });
 }
 
@@ -3753,23 +3797,30 @@ fn tier4_s01_full_protector_vault_and_coupled_workflow() {
         assert_ne!(seed, 0);
         let protector = ensure_clean_protector(seed);
         let clean_poison = global_state::POISON_SEED.load(Ordering::SeqCst);
+        let clean_tok = expected_clean_token_for_process();
 
         let vault = SecureVault::new(0x1337_C0DEu64);
         let (val, vkey) = vault.unlock(&protector, |&v, k| (v, k));
         assert_eq!(val, 0x1337_C0DEu64);
-        assert_eq!(vkey, CANONICAL_CLEAN_TOKEN);
+        assert_eq!(vkey, clean_tok);
 
         let (gval, gkey) = guarded_value!(1337u64, protector);
         assert_eq!(gval, 1337u64);
-        assert_eq!(gkey, CANONICAL_CLEAN_TOKEN);
+        assert_eq!(gkey, clean_tok);
 
         let payload = b"Production-Payload-2026";
         let encrypted = protector.encrypt_data(payload);
         let decrypted = protector.decrypt_data(&encrypted);
         assert_eq!(decrypted.as_slice(), payload);
 
+        let sealed = protector.seal_authenticated(b"s01-aad", payload);
+        assert_eq!(
+            protector.unseal_authenticated(&sealed).as_deref(),
+            Ok(payload.as_slice())
+        );
+
         let coupled = protector.run_coupled(|tok| {
-            assert_eq!(tok, CANONICAL_CLEAN_TOKEN);
+            assert_eq!(tok, clean_tok);
             String::from("CLEAN_REPORT")
         });
         assert_eq!(coupled, "CLEAN_REPORT");
@@ -3900,7 +3951,8 @@ fn tier4_s04_threat_escalation_and_silent_corruption_workflow() {
         assert_ne!(sr.clone().into_inner_specialized(), "Secret2026");
         assert_ne!(sr.into_inner(), "Secret2026");
 
-        let corrupted = Corruptible::corrupt_if_needed(100u32, CANONICAL_CLEAN_TOKEN ^ 0x55AA);
+        let corrupted =
+            Corruptible::corrupt_if_needed(100u32, expected_clean_token_for_process() ^ 0x55AA);
         assert_ne!(corrupted, 100);
     });
 }
@@ -3978,8 +4030,10 @@ fn tier4_s06_r2_r3_docs_and_examples_contract() {
         let readme_txt = fs::read_to_string(root.join("README.md")).expect("read README.md");
         assert!(!readme_txt.trim().is_empty());
         assert!(readme_txt.contains("## M1–M3 Hardening & Defect Audit Summary"));
+        assert!(readme_txt.contains("SecretCommitment"));
+        assert!(readme_txt.contains("EnvironmentPolicy"));
 
-        // R3: All 5 baseline docs and all 4 examples present and intact
+        // R3: All 5 baseline docs and all 5 examples present and aligned
         for doc in [
             "docs/architecture.md",
             "docs/api_reference.md",
@@ -3990,14 +4044,251 @@ fn tier4_s06_r2_r3_docs_and_examples_contract() {
             let txt = fs::read_to_string(root.join(doc)).expect("baseline doc");
             assert!(!txt.trim().is_empty(), "{doc} empty");
         }
+        for doc in [
+            "docs/architecture.md",
+            "docs/api_reference.md",
+            "docs/integration_guide.md",
+        ] {
+            let txt = fs::read_to_string(root.join(doc)).expect("guidance doc");
+            assert!(
+                txt.contains("SecretCommitment") && txt.contains("EnvironmentPolicy"),
+                "{doc} must document SecretCommitment and EnvironmentPolicy"
+            );
+        }
         for ex in [
             "examples/basic_protection.rs",
             "examples/custom_vm_op.rs",
             "examples/guarded_logic.rs",
             "examples/stealth_system.rs",
+            "examples/crackme.rs",
         ] {
             let txt = fs::read_to_string(root.join(ex)).expect("example present");
             assert!(txt.contains("fn main()"));
+            assert!(
+                !txt.contains("validate_license"),
+                "{ex} must not reference removed validate_license"
+            );
+            assert!(
+                !txt.contains("CANONICAL_CLEAN_TOKEN"),
+                "{ex} must not reference removed CANONICAL_CLEAN_TOKEN"
+            );
+        }
+        let crackme_txt =
+            fs::read_to_string(root.join("examples/crackme.rs")).expect("crackme.rs present");
+        for forbidden_static in [
+            "KEY_CHUNK_MASKS",
+            "OBFUSCATED_KEY_CHUNKS",
+            "FDBG-DEMO-CAPA-9X7M-4K2P-8Q5W-3Z6J",
+        ] {
+            assert!(
+                !crackme_txt.contains(forbidden_static),
+                "examples/crackme.rs must not embed static secret/XOR pair {forbidden_static}"
+            );
+        }
+        assert!(crackme_txt.contains("SecretCommitment"));
+    });
+}
+
+#[test]
+fn tier4_s07_r1_non_invertible_commitment_domain_sep_and_text_shards() {
+    check!().with_iterations(1).for_each(|_| {
+        let _guard = E2eGlobalStateGuard::acquire();
+        let protector = ensure_clean_protector(0x2026_0007);
+
+        let secret = b"FDBG-DEMO-CAPA-9X7M-4K2P-8Q5W-3Z6J";
+        let salt = *b"e2e-r1-salt-0001";
+        let ctx = *b"e2e-r1-ctx--0001";
+        assert_eq!(SecretCommitment::MIN_RECOMMENDED_ITERATIONS, 10_000);
+
+        let verify_k = verification::derive_domain_key(&salt, b"fdebug:verify:v1", secret, 16);
+        let seal_k = verification::derive_domain_key(&salt, b"fdebug:seal:v1\0\0", secret, 16);
+        assert_ne!(verify_k, seal_k);
+        assert_ne!(
+            verification::derive_domain_key(&salt, b"fdebug:verify:v1", secret, 1),
+            verify_k
+        );
+
+        let commitment = SecretCommitment::from_secret(secret, salt, ctx, 32);
+        let sealed = seal_with_secret(
+            secret,
+            &commitment,
+            *b"e2e-r1-nonce-001",
+            b"e2e-r1-aad",
+            b"non-invertible-capability-banner",
+        );
+        let static_view = StaticSealedPayload {
+            nonce: &sealed.nonce,
+            aad: &sealed.aad,
+            ciphertext: &sealed.ciphertext,
+            tag: &sealed.tag,
+        };
+
+        let cap = protector
+            .verify_secret(secret, &commitment)
+            .expect("valid commitment must yield VerifiedCapability");
+        assert_eq!(cap.context_tag(), ctx);
+        assert_ne!(cap.integrity_binding(), 0);
+        assert_eq!(
+            cap.unseal_static(&static_view).as_deref(),
+            Ok(b"non-invertible-capability-banner".as_slice())
+        );
+        assert_ne!(cap.derive_subkey(b"sub1"), cap.derive_subkey(b"sub2"));
+
+        // .text shard coverage
+        assert!(pe_integrity::verify_all_shards_integrity().is_some());
+        assert!(pe_integrity::verify_code_range_integrity(0x1000, 32).is_none());
+
+        // Tampering POISON_SEED or wrong credential fails verification
+        assert!(matches!(
+            protector.verify_secret(b"wrong-candidate", &commitment),
+            Err(VerificationError::InvalidCredential)
+        ));
+        global_state::POISON_SEED.store(0x8000_0000_1234_5678, Ordering::SeqCst);
+        assert!(matches!(
+            protector.verify_secret(secret, &commitment),
+            Err(VerificationError::RuntimeStatePoisoned)
+        ));
+    });
+}
+
+#[test]
+fn tier4_s08_r2_opt_in_ci_vm_env_isolation_and_error_precedence() {
+    check!().with_iterations(1).for_each(|_| {
+        let _guard = E2eGlobalStateGuard::acquire();
+        struct EnvReset([(&'static str, Option<String>); 3]);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                for (k, prev) in &self.0 {
+                    match prev {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _env = EnvReset([
+            ("CI", std::env::var("CI").ok()),
+            ("GITHUB_ACTIONS", std::env::var("GITHUB_ACTIONS").ok()),
+            ("TF_BUILD", std::env::var("TF_BUILD").ok()),
+        ]);
+        std::env::set_var("CI", "true");
+        std::env::set_var("GITHUB_ACTIONS", "true");
+        std::env::set_var("TF_BUILD", "1");
+
+        let protector = ensure_clean_protector(0x2026_0008);
+        assert_eq!(protector.policy(), EnvironmentPolicy::default());
+        assert!(is_ci_environment());
+        assert_eq!(
+            protector.assess_environment(),
+            EnvironmentAssessment::default()
+        );
+
+        let secret = b"FDBG-DEMO-CAPA-9X7M-4K2P-8Q5W-3Z6J";
+        let commitment =
+            SecretCommitment::from_secret(secret, *b"e2e-r2-salt-0001", *b"e2e-r2-ctx--0001", 8);
+        assert!(protector
+            .verify_secret_with_env_gate(secret, &commitment)
+            .is_ok());
+        assert_eq!(get_suspicion_score(), 0);
+
+        let advisory = assess_environment(EnvironmentPolicy::advisory());
+        assert!(advisory.is_ci);
+        assert_eq!(get_suspicion_score(), 0);
+
+        let strict = Protector::new_with_policy(0x2026_0008, EnvironmentPolicy::strict_opt_in());
+        reset_clean_global_state(0x2026_0008);
+        assert!(matches!(
+            strict.verify_secret_with_env_gate(b"wrong-key", &commitment),
+            Err(VerificationError::EnvironmentBlocked)
+        ));
+        assert!(matches!(
+            strict.verify_secret(b"wrong-key", &commitment),
+            Err(VerificationError::InvalidCredential)
+        ));
+    });
+}
+
+#[test]
+fn tier4_s09_r1_release_diagnostic_default_and_decoy_hash_hiding() {
+    check!().with_iterations(1).for_each(|_| {
+        let _guard = E2eGlobalStateGuard::acquire();
+        let root = workspace_root();
+        let gs_src =
+            fs::read_to_string(root.join("src/protector/global_state.rs")).expect("global_state");
+        assert!(gs_src.contains("AtomicBool::new(cfg!(debug_assertions))"));
+
+        let decoy_src =
+            fs::read_to_string(root.join("src/protector/decoy_system.rs")).expect("decoy_system");
+        assert!(decoy_src.contains("const_fnv1a_bytes"));
+        assert!(decoy_src.contains("detect_decoy_tampering_by_hash"));
+        assert!(!decoy_src.contains("#[no_mangle]"));
+
+        decoy_system::init_decoy_system();
+        decoy_system::detect_decoy_tampering_by_hash(decoy_system::const_fnv1a_bytes(
+            b"check_kernel_debugger",
+        ));
+        assert!(!decoy_system::is_decoy_tampered());
+    });
+}
+
+#[test]
+fn tier4_s10_r1_full_text_shard_coverage_covers_verification_core() {
+    check!().with_iterations(1).for_each(|_| {
+        let _guard = E2eGlobalStateGuard::acquire();
+        unsafe {
+            assert!(
+                pe_integrity::init_shard_table(),
+                "pe_integrity::init_shard_table() must succeed"
+            );
+        }
+
+        let (text_start, text_end) =
+            pe_integrity::get_text_va_bounds().expect(".text VA bounds must resolve");
+        assert!(text_end > text_start);
+
+        fn resolve_ilt_stub(addr: usize) -> usize {
+            let mut cur = addr;
+            for _ in 0..2 {
+                let opcode = unsafe { *(cur as *const u8) };
+                if opcode == 0xE9 {
+                    let rel = unsafe { std::ptr::read_unaligned((cur + 1) as *const i32) };
+                    cur = ((cur as isize) + 5 + (rel as isize)) as usize;
+                } else {
+                    break;
+                }
+            }
+            cur
+        }
+
+        let targets = [
+            (
+                "Protector::verify_secret",
+                resolve_ilt_stub(Protector::verify_secret as *const () as usize),
+            ),
+            (
+                "pe_integrity::verify_all_shards_integrity",
+                resolve_ilt_stub(pe_integrity::verify_all_shards_integrity as *const () as usize),
+            ),
+            (
+                "verification::sha256",
+                resolve_ilt_stub(verification::sha256 as *const () as usize),
+            ),
+            (
+                "anti_debug::checkpoint_integrity_self_hash",
+                resolve_ilt_stub(anti_debug::checkpoint_integrity_self_hash as *const () as usize),
+            ),
+        ];
+
+        for (name, addr) in targets {
+            assert!(
+                addr >= text_start && addr < text_end,
+                "{name} (0x{addr:X}) must lie inside full .text bounds [0x{text_start:X}, 0x{text_end:X})"
+            );
+            let check_len = 64usize.min(text_end - addr);
+            assert!(
+                pe_integrity::verify_code_range_integrity(addr, check_len).is_some(),
+                "verify_code_range_integrity failed for {name} at 0x{addr:X}"
+            );
         }
     });
 }

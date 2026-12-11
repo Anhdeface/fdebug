@@ -826,58 +826,50 @@ mod tier1_feature_coverage {
     /// Verifies that all required documentation files exist on disk.
     #[test]
     fn test_tier1_f17_technical_documentation_presence() {
-        // Check 1: docs/ARCHITECTURE_LAYER5.md exists and is non-empty
-        let p1 = Path::new(r"D:\Documents\fdebug\docs\ARCHITECTURE_LAYER5.md");
-        assert!(p1.exists(), "Check 1: ARCHITECTURE_LAYER5.md must exist");
-        let meta1 = fs::metadata(p1).expect("Metadata 1");
-        assert!(
-            meta1.len() > 500,
-            "ARCHITECTURE_LAYER5.md must be non-empty"
-        );
-
-        // Check 2: docs/reference_guide_NEW.md exists and is non-empty
-        let p2 = Path::new(r"D:\Documents\fdebug\docs\reference_guide_NEW.md");
-        assert!(p2.exists(), "Check 2: reference_guide_NEW.md must exist");
-        let meta2 = fs::metadata(p2).expect("Metadata 2");
-        assert!(
-            meta2.len() > 500,
-            "reference_guide_NEW.md must be non-empty"
-        );
-
-        // Check 3: docs/BUILD_GUIDE.md exists and is non-empty
-        let p3 = Path::new(r"D:\Documents\fdebug\docs\BUILD_GUIDE.md");
-        assert!(p3.exists(), "Check 3: BUILD_GUIDE.md must exist");
-
-        // Check 4: docs/architecture_guide_NEW.md exists and is non-empty
-        let p4 = Path::new(r"D:\Documents\fdebug\docs\architecture_guide_NEW.md");
-        assert!(p4.exists(), "Check 4: architecture_guide_NEW.md must exist");
-
-        // Check 5: docs/FDEBUG_COMPLETE_GUIDE.md exists and is non-empty
-        let p5 = Path::new(r"D:\Documents\fdebug\docs\FDEBUG_COMPLETE_GUIDE.md");
-        assert!(p5.exists(), "Check 5: FDEBUG_COMPLETE_GUIDE.md must exist");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let docs_dir = root.join("docs");
+        for doc in [
+            "architecture.md",
+            "api_reference.md",
+            "build_guide.md",
+            "formal_verification.md",
+            "integration_guide.md",
+        ] {
+            let p = docs_dir.join(doc);
+            assert!(p.exists(), "Check: docs/{} must exist", doc);
+            let meta = fs::metadata(&p).expect("doc metadata");
+            assert!(meta.len() > 500, "docs/{} must be non-empty", doc);
+        }
     }
 
     /// Feature 18: README.md Synchronization & Preservation
-    /// Verifies exact 11 TOC headings, shields badges, and concentric architecture diagrams.
+    /// Verifies canonical headings, key API coverage, and module structure in README.md.
     #[test]
     fn test_tier1_f18_readme_synchronization_spec() {
-        let readme_path = Path::new(r"D:\Documents\fdebug\README.md");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let readme_path = root.join("README.md");
         assert!(readme_path.exists(), "Check 1: README.md must exist");
         let content = fs::read_to_string(readme_path).expect("Must read README.md");
 
-        // Check 2: Exactly 11 TOC headings matching specification
+        // Check 2: Canonical headings present in README.md
         let expected_headings = [
-            "# fuckDebug — Advanced Anti-Debug & Integrity Protection System",
-            "## Core Philosophy",
-            "## Key Features",
-            "## Five-Layer Concentric Architecture",
-            "### 128-Shard Active/Decoy State (`global_state.rs`)",
-            "## Module Structure",
-            "## Threat Model",
-            "### Defends Against",
-            "### Limitations & Out of Scope",
+            "# fdebug — Static-Hardened & User-Mode Anti-Analysis Engine",
+            "## Overview",
+            "## Crate Identity and Cargo Import",
+            "## Static-First Attacker Threat Model",
+            "## Defense Priority Order (3-Tier Model)",
+            "## Environment, VM, and CI Operational Trade-Offs (Opt-In Policy)",
+            "## Quickstart: Secure Provisioning & Runtime Verification",
+            "## Deterministic Stream Obfuscation vs. Authenticated Sealing",
+            "## Concurrency and Test Execution Constraints",
+            "## M1–M3 Hardening & Defect Audit Summary",
+            "## Documentation Index",
+            "## Repository Structure",
             "## License",
-            "## Author",
         ];
         for heading in &expected_headings {
             assert!(
@@ -887,24 +879,24 @@ mod tier1_feature_coverage {
             );
         }
 
-        // Check 3: Visual Badge Formats preserved
+        // Check 3: Core R1/R2 APIs documented in README.md
         assert!(
-            content.contains("https://img.shields.io/badge/dynamic/toml"),
-            "Check 3a: Version badge present"
+            content.contains("SecretCommitment"),
+            "Check 3a: SecretCommitment documented"
         );
         assert!(
-            content.contains("https://img.shields.io/crates/v/fuckDebug.svg"),
-            "Check 3b: Crates.io badge present"
+            content.contains("EnvironmentPolicy"),
+            "Check 3b: EnvironmentPolicy documented"
         );
         assert!(
-            content.contains("https://img.shields.io/badge/License-MIT-yellow.svg"),
-            "Check 3c: License badge present"
+            content.contains("StaticSealedPayload"),
+            "Check 3c: StaticSealedPayload documented"
         );
 
-        // Check 4: 5-Layer Concentric ASCII Diagram present
+        // Check 4: Layer 2 reference present
         assert!(
-            content.contains("Layer 2: Seed Orchestration & MurmurHash3 Key Derivation"),
-            "Check 4: ASCII Diagram mentions Layer 2"
+            content.contains("Layer 2: 3-pipeline ARX & pure bijective KDF"),
+            "Check 4: Repository structure mentions Layer 2"
         );
 
         // Check 5: Module structure references seed_orchestrator.rs
@@ -1776,11 +1768,18 @@ mod tier4_real_world_application_scenarios {
             "Step 4: Decrypted matches plaintext exactly"
         );
 
-        // Step 5: Validate license key logic
-        let valid_license = "ABCD1234EFGH5678IJKL9012MNOP3456";
-        let is_valid =
-            valid_license.len() == 32 && valid_license.chars().all(|c| c.is_ascii_alphanumeric());
-        assert!(is_valid, "Step 5: Clean license validation succeeded");
+        // Step 5: Verify non-invertible secret commitment
+        let demo_secret = b"FDBG-E2E-LAYER2-TEST-SECRET-32CH";
+        let commitment = fuckDebug::protector::SecretCommitment::from_secret(
+            demo_secret,
+            *b"l2-e2e-salt-0001",
+            *b"l2-e2e-ctx--0001",
+            8,
+        );
+        let cap = protector
+            .verify_secret(demo_secret, &commitment)
+            .expect("Step 5: Valid secret commitment verification succeeded");
+        assert_ne!(cap.integrity_binding(), 0);
     }
 
     /// Scenario 2: High-Concurrency Multi-Threaded Service

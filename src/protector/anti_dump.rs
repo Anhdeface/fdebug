@@ -204,7 +204,7 @@ pub fn parse_ssn_from_stub(stub: &[u8]) -> Option<u32> {
         return None;
     }
     let mut start = 0usize;
-    while start < stub.len() && stub[start] == 0x90 {
+    while stub.get(start).copied() == Some(0x90) {
         start += 1;
     }
     if start > 32 || start.saturating_add(8) > stub.len() {
@@ -212,31 +212,40 @@ pub fn parse_ssn_from_stub(stub: &[u8]) -> Option<u32> {
     }
 
     // Reject entry EDR hooks so a hooked stub cannot steal an adjacent ntdll stub's SSN within 32B.
-    let b0 = stub[start];
+    let b0 = *stub.get(start)?;
     if matches!(b0, 0xE9 | 0xEB | 0xCC | 0xC3 | 0x68) {
         return None;
     }
-    if b0 == 0xFF && start + 1 < stub.len() && matches!(stub[start + 1] & 0x38, 0x20 | 0x10) {
-        return None;
+    if b0 == 0xFF {
+        if let Some(&b1) = stub.get(start + 1) {
+            if matches!(b1 & 0x38, 0x20 | 0x10) {
+                return None;
+            }
+        }
     }
     if (0x40..=0x4F).contains(&b0)
-        && start + 2 < stub.len()
-        && stub[start + 1] == 0xFF
-        && (stub[start + 2] & 0x38) == 0x20
+        && stub.get(start + 1).copied() == Some(0xFF)
+        && stub.get(start + 2).is_some_and(|&b2| (b2 & 0x38) == 0x20)
     {
         return None;
     }
-    if (b0 & 0xF8) == 0x48 && start + 1 < stub.len() && (0xB8..=0xBF).contains(&stub[start + 1]) {
+    if (b0 & 0xF8) == 0x48
+        && stub
+            .get(start + 1)
+            .is_some_and(|&b1| (0xB8..=0xBF).contains(&b1))
+    {
         return None;
     }
 
     let max_scan = std::cmp::min(32, stub.len().saturating_sub(8));
     for i in start..=max_scan {
-        if stub[i] == 0x4C && stub[i + 1] == 0x8B && stub[i + 2] == 0xD1 && stub[i + 3] == 0xB8 {
-            let bytes = [stub[i + 4], stub[i + 5], stub[i + 6], stub[i + 7]];
-            let ssn = u32::from_le_bytes(bytes);
-            if ssn > 0 && ssn < 0x1000 {
-                return Some(ssn);
+        if let Some(win) = stub.get(i..i + 8) {
+            if win[0] == 0x4C && win[1] == 0x8B && win[2] == 0xD1 && win[3] == 0xB8 {
+                let bytes = [win[4], win[5], win[6], win[7]];
+                let ssn = u32::from_le_bytes(bytes);
+                if ssn > 0 && ssn < 0x1000 {
+                    return Some(ssn);
+                }
             }
         }
     }
@@ -609,13 +618,7 @@ pub fn read_decoy_regions_snapshot() -> [(usize, usize); MAX_DECOY_REGIONS] {
 }
 
 unsafe fn spawn_decoy_traps() {
-    let decoy_templates: [&[u8]; 3] = [
-        b"XOR_KEY_BUFFER_STATIC_0xAF43\0",
-        b"API_HASH_CACHE_V2_PROD\0",
-        b"MZ\x90\0\x03\0\0\0\x04\0\0\0\xFF\xFF\0\0",
-    ];
-
-    for _ in 0..4 {
+    for page_idx in 0..4u64 {
         // SAFETY: VirtualAlloc is called with valid flags (COMMIT|RESERVE) and permissions.
         // We handle null return check.
         let ptr = VirtualAlloc(
@@ -625,12 +628,23 @@ unsafe fn spawn_decoy_traps() {
             PAGE_READWRITE,
         );
         if !ptr.is_null() {
-            let entropy = get_kuser_shared_entropy();
-            let template = decoy_templates[(entropy % decoy_templates.len() as u64) as usize];
+            let mut state =
+                get_kuser_shared_entropy() ^ page_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            if state == 0 {
+                state = 0x517C_C1B7_2722_0A95 ^ page_idx;
+            }
+            let mut opaque_buf = [0u8; 64];
+            let (chunks, _) = opaque_buf.as_chunks_mut::<8>();
+            for chunk in chunks {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                let word = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
 
-            // SAFETY: ptr is non-null and allocated 0x1000 bytes. template.len() is small.
-            // memcpy is safe within bounds.
-            ptr::copy_nonoverlapping(template.as_ptr(), ptr as *mut u8, template.len());
+            // SAFETY: ptr is non-null and allocated 0x1000 bytes; opaque_buf is 64 bytes.
+            ptr::copy_nonoverlapping(opaque_buf.as_ptr(), ptr as *mut u8, opaque_buf.len());
 
             let mut old = 0u32;
             // SAFETY: VirtualProtect is used to set PAGE_GUARD. This triggers the trap mechanism.

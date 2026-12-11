@@ -267,7 +267,7 @@ pub unsafe fn init_shard_table() -> bool {
 
     for i in 0..num_sections {
         let sec = &*sections.add(i as usize);
-        if &sec.name[0..5] == b".text"
+        if sec.name.get(..5) == Some(b".text".as_slice())
             && sec.virtual_address > 0
             && sec.virtual_size > 0
             && sec.virtual_address.checked_add(sec.virtual_size).is_some()
@@ -279,19 +279,6 @@ pub unsafe fn init_shard_table() -> bool {
     }
 
     if text_rva == 0 || text_size == 0 {
-        return false;
-    }
-
-    // Align text_rva with INERT_TEXT_ANCHOR to ensure RVA text_rva lands on inert NOP buffer
-    let anchor_ptr = INERT_TEXT_ANCHOR.as_ptr();
-    let Some((adj_rva, adj_size)) =
-        adjust_text_bounds_with_anchor(text_rva, text_size, base as usize, anchor_ptr as usize)
-    else {
-        return false;
-    };
-    text_rva = adj_rva;
-    text_size = adj_size;
-    if text_size == 0 {
         return false;
     }
 
@@ -375,7 +362,10 @@ pub fn heartbeat_check(seed: u32) -> u64 {
     };
 
     // 4. Compare with Golden Reference
-    let reference_hash = table.hashes[shard_idx];
+    let reference_hash = match table.hashes.get(shard_idx) {
+        Some(&h) => h,
+        None => return 0,
+    };
     let is_match = current_hash == reference_hash;
 
     if !is_match {
@@ -415,6 +405,148 @@ pub fn heartbeat_check(seed: u32) -> u64 {
     token
 }
 
+/// Returns whether `SHARD_TABLE` has been initialized.
+pub fn is_shard_table_initialized() -> bool {
+    SHARD_TABLE.get().is_some()
+}
+
+/// Returns the cached runtime virtual address range `(text_start, text_end)` of `.text`.
+pub fn get_text_va_bounds() -> Option<(usize, usize)> {
+    let table = SHARD_TABLE.get()?;
+    let start = table.base_address.checked_add(table.text_rva as usize)?;
+    let end = start.checked_add(table.text_size as usize)?;
+    Some((start, end))
+}
+
+/// Verifies every `.text` shard overlapping `[start_addr, start_addr + len)`.
+/// Returns `Some(folded_u64_digest)` on full match; returns `None` if bounds fall
+/// outside `.text` or if any shard mismatches (poisoning `POISON_SEED` and evolving
+/// `INTEGRITY_TOKEN` via `evolve_token_mismatch` on hash mismatch).
+pub fn verify_code_range_integrity(start_addr: usize, len: usize) -> Option<u64> {
+    if len == 0 {
+        return None;
+    }
+    let table = match SHARD_TABLE.get() {
+        Some(t) => t,
+        None => {
+            unsafe {
+                if !init_shard_table() {
+                    POISON_SEED.fetch_add(0xBADF_AA11, Ordering::Relaxed);
+                    return None;
+                }
+            }
+            SHARD_TABLE.get()?
+        }
+    };
+
+    if table.hashes.is_empty() || table.text_size == 0 {
+        return None;
+    }
+
+    let text_start = table.base_address.checked_add(table.text_rva as usize)?;
+    let text_end = text_start.checked_add(table.text_size as usize)?;
+    let range_end = start_addr.saturating_add(len);
+    if start_addr < text_start || start_addr >= text_end || range_end > text_end {
+        return None;
+    }
+
+    let first_rel = start_addr - text_start;
+    let last_rel = (range_end - text_start).saturating_sub(1);
+    let first_shard = first_rel / SHARD_SIZE;
+    let last_shard = last_rel / SHARD_SIZE;
+    if last_shard >= table.hashes.len() {
+        return None;
+    }
+
+    let mut folded = 0x9E37_79B9_7F4A_7C15u64 ^ ((last_shard - first_shard + 1) as u64);
+    for shard_idx in first_shard..=last_shard {
+        let offset = shard_idx * SHARD_SIZE;
+        let remaining = (table.text_size as usize).saturating_sub(offset);
+        let chunk_size = std::cmp::min(remaining, SHARD_SIZE);
+        let current_hash = unsafe {
+            let slice = std::slice::from_raw_parts((text_start + offset) as *const u8, chunk_size);
+            fnv1a_hash(slice)
+        };
+        let reference_hash = *table.hashes.get(shard_idx)?;
+        if current_hash != reference_hash {
+            POISON_SEED.fetch_add(0xBAD_C0DE_DEAD_1337, Ordering::Relaxed);
+            let mut current = INTEGRITY_TOKEN.load(Ordering::Acquire);
+            loop {
+                let next = evolve_token_mismatch(current);
+                match INTEGRITY_TOKEN.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+            return None;
+        }
+        folded = evolve_token_match(folded ^ (shard_idx as u64), current_hash);
+    }
+
+    Some(if folded == 0 { 1 } else { folded })
+}
+
+/// Deterministically re-hashes all `.text` shards in `SHARD_TABLE`.
+/// Returns `Some(folded_u64_digest)` when 100% of shards match, or `None` on
+/// initialization failure or any shard mismatch (poisoning `POISON_SEED` and
+/// evolving `INTEGRITY_TOKEN` via `evolve_token_mismatch`).
+pub fn verify_all_shards_integrity() -> Option<u64> {
+    let table = match SHARD_TABLE.get() {
+        Some(t) => t,
+        None => {
+            unsafe {
+                if !init_shard_table() {
+                    POISON_SEED.fetch_add(0xBADF_AA11, Ordering::Relaxed);
+                    return None;
+                }
+            }
+            SHARD_TABLE.get()?
+        }
+    };
+
+    if table.hashes.is_empty() || table.text_size == 0 {
+        return None;
+    }
+
+    let text_start = table.base_address.checked_add(table.text_rva as usize)?;
+    let mut folded = 0x517C_C1B7_2722_0A95u64 ^ (table.hashes.len() as u64);
+
+    for (shard_idx, &reference_hash) in table.hashes.iter().enumerate() {
+        let offset = shard_idx * SHARD_SIZE;
+        let remaining = (table.text_size as usize).saturating_sub(offset);
+        let chunk_size = std::cmp::min(remaining, SHARD_SIZE);
+        let current_hash = unsafe {
+            let slice = std::slice::from_raw_parts((text_start + offset) as *const u8, chunk_size);
+            fnv1a_hash(slice)
+        };
+        if current_hash != reference_hash {
+            POISON_SEED.fetch_add(0xBAD_C0DE_DEAD_1337, Ordering::Relaxed);
+            let mut current = INTEGRITY_TOKEN.load(Ordering::Acquire);
+            loop {
+                let next = evolve_token_mismatch(current);
+                match INTEGRITY_TOKEN.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+            return None;
+        }
+        folded = evolve_token_match(folded ^ (shard_idx as u64), current_hash);
+    }
+
+    Some(if folded == 0 { 1 } else { folded })
+}
+
 /// Get the cached reference hash for the shard selected by `seed` (diagnostic / verification helper).
 pub fn get_shard_reference_hash(seed: u32) -> Option<u32> {
     let table = SHARD_TABLE.get()?;
@@ -422,7 +554,7 @@ pub fn get_shard_reference_hash(seed: u32) -> Option<u32> {
         return None;
     }
     let shard_idx = (seed as usize) % table.hashes.len();
-    Some(table.hashes[shard_idx])
+    table.hashes.get(shard_idx).copied()
 }
 
 /// Get the cached .text section bounds for other modules (e.g., VEH)
@@ -501,5 +633,77 @@ mod tests {
         let new_token = heartbeat_check(seed);
 
         assert_ne!(old_token, new_token, "Token should evolve on success");
+    }
+
+    #[test]
+    fn test_verify_code_range_and_all_shards_integrity() {
+        heartbeat_check(0);
+        assert!(is_shard_table_initialized());
+
+        let (start, end) = get_text_va_bounds().expect(".text bounds should exist");
+        assert!(end > start);
+
+        let range_len = 64usize.min(end - start);
+        let range_digest = verify_code_range_integrity(start, range_len);
+        assert!(range_digest.is_some());
+
+        // Synthetic out-of-range pointers must return None cleanly without panicking
+        assert_eq!(verify_code_range_integrity(0x1000, 64), None);
+        assert_eq!(verify_code_range_integrity(start, 0), None);
+        assert_eq!(verify_code_range_integrity(end, 64), None);
+
+        let all_digest = verify_all_shards_integrity();
+        assert!(all_digest.is_some());
+        assert_ne!(all_digest.unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn test_shard_table_covers_full_text_section() {
+        heartbeat_check(0);
+        assert!(is_shard_table_initialized());
+
+        let (rva, size) = get_text_section_bounds().expect(".text bounds should exist");
+        let (start, end) = get_text_va_bounds().expect(".text VA bounds should exist");
+        assert_eq!(end - start, size as usize);
+
+        unsafe {
+            let base = GetModuleHandleW(ptr::null());
+            assert!(!base.is_null());
+            let dos = &*(base as *const IMAGE_DOS_HEADER);
+            let nt = &*(base.add(dos.e_lfanew as usize) as *const IMAGE_NT_HEADERS64);
+            let (_, sec_off) = validate_pe_header_offsets(
+                dos.e_lfanew,
+                nt.file_header.size_of_optional_header,
+                nt.file_header.number_of_sections,
+                nt.optional_header.size_of_headers,
+            )
+            .expect("PE header offsets must validate");
+            let sections = base.add(sec_off) as *const IMAGE_SECTION_HEADER;
+            let mut pe_text = None;
+            for i in 0..nt.file_header.number_of_sections {
+                let sec = &*sections.add(i as usize);
+                if sec.name.get(..5) == Some(b".text".as_slice())
+                    && sec.virtual_address > 0
+                    && sec.virtual_size > 0
+                {
+                    pe_text = Some((sec.virtual_address, sec.virtual_size));
+                    break;
+                }
+            }
+            let (pe_rva, pe_size) = pe_text.expect("PE .text section must exist");
+            assert_eq!(
+                rva, pe_rva,
+                "SHARD_TABLE must start at PE .text VirtualAddress"
+            );
+            assert_eq!(
+                size, pe_size,
+                "SHARD_TABLE must span full PE .text VirtualSize"
+            );
+        }
+
+        let anchor_addr = INERT_TEXT_ANCHOR.as_ptr() as usize;
+        assert!(anchor_addr >= start && anchor_addr + INERT_TEXT_ANCHOR.len() <= end);
+        assert!(verify_code_range_integrity(start, 64.min(end - start)).is_some());
+        assert!(verify_code_range_integrity(anchor_addr, INERT_TEXT_ANCHOR.len()).is_some());
     }
 }

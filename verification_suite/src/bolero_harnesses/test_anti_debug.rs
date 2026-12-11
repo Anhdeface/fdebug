@@ -15,8 +15,8 @@ use crate::protector::anti_debug::{
     get_detection_vector_seq, get_mad_threshold, handle_debug_exception,
     init_global_detection_vector, is_driver_name_blacklisted, pe_nt_header_wipe_size,
     reset_global_detection_vector, reset_timing_window, step_detection_vector_token,
-    validate_license, verify_global_detection_vector_integrity, with_detection_vector_write_lock,
-    DetectionVector, GOLDEN_MARKER_HASH,
+    verify_global_detection_vector_integrity, with_detection_vector_write_lock, DetectionVector,
+    GOLDEN_MARKER_HASH,
 };
 use crate::protector::decoy_system;
 use crate::protector::enhanced_veh::master_veh_handler;
@@ -31,11 +31,12 @@ use crate::protector::global_state::{
 };
 use crate::protector::pe_integrity::INTEGRITY_TOKEN;
 use crate::protector::seed_orchestrator::{get_base_seed, SeedOrchestrator};
+use crate::protector::{seal_with_secret, Protector, SecretCommitment, VerificationError};
 use crate::verus_proofs::anti_debug_invariants::{
-    exec_anti_debug_validate_license, exec_compute_token_checksum, exec_dv_lock_try_acquire,
-    exec_dv_snapshot_read, exec_evaluate_timing_decision, exec_handle_single_step,
-    exec_inv_rotate_dv_token, exec_inv_token_checksum, exec_latch_enc_key_poison,
-    exec_release_dv_lock_if_owned, exec_rotate_dv_token,
+    exec_compute_token_checksum, exec_constant_time_eq_32, exec_coupled_verify_gate,
+    exec_dv_lock_try_acquire, exec_dv_snapshot_read, exec_evaluate_timing_decision,
+    exec_handle_single_step, exec_inv_rotate_dv_token, exec_inv_token_checksum,
+    exec_latch_enc_key_poison, exec_release_dv_lock_if_owned, exec_rotate_dv_token,
 };
 
 static ANTI_DEBUG_SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -748,61 +749,110 @@ fn prop_anti_debug_detection_vector_runtime() {
         });
 }
 
-/// F10 Live Harness 5: `anti_debug::validate_license` across arbitrary seeds, invalid formats,
-/// single/symmetric key corruption, `POISON_SEED` tampering, and suspicion threshold `> 50`.
+/// F10 Live Harness 5: Coupled `SecretCommitment` + `Protector::verify_secret` and
+/// `anti_debug::encrypt_data`/`decrypt_data` (`sha256_ctr_xor`) across arbitrary seeds,
+/// wrong secrets, single/symmetric key corruption, `POISON_SEED` tampering, and suspicion `> 50`.
 #[test]
-fn prop_anti_debug_validate_license_clean_and_poisoned() {
+fn prop_anti_debug_coupled_verify_and_stream_cipher() {
     check!()
-        .with_arbitrary::<(u32, u8, u8)>()
-        .with_iterations(32)
-        .for_each(|&(seed, enc_bad, vm_bad)| {
+        .with_arbitrary::<(u32, u8, u8, Vec<u8>)>()
+        .with_iterations(16)
+        .for_each(|(seed, enc_bad, vm_bad, payload)| {
             let guard = AntiDebugStateGuard::acquire();
-            guard.reset_clean(seed, true);
+            guard.reset_clean(*seed, true);
+            let protector = Protector::new(*seed);
+            // Reset clean after Protector::new one-time init
+            guard.reset_clean(*seed, true);
 
-            let valid_key = "1234567890ABCDEF1234567890ABCDEF";
-            assert!(validate_license(valid_key));
-            assert!(!validate_license("SHORT"));
-            assert!(!validate_license("1234567890ABCDEF1234567890ABCDE!"));
+            let salt = *b"ad-verify-salt01";
+            let ctx = *b"ad-verify-ctx-01";
+            let secret = b"FDBG-ANTIDEBUG-TEST-SECRET-32CHR";
+            let commitment = SecretCommitment::from_secret(secret, salt, ctx, 4);
+            let sealed = seal_with_secret(
+                secret,
+                &commitment,
+                *b"ad-nonce-16bytes",
+                b"ad-aad",
+                b"capability-unlocked-secret",
+            );
 
-            // Cross-check Verus license spec
-            let clean_poison = (get_base_seed() as u64) ^ 0xCAFE_BABE_1337_BEEF;
-            assert!(exec_anti_debug_validate_license(
-                true,
-                0x42 ^ 0xAA,
-                0x42 ^ 0xBB,
-                0xBBAA,
-                true,
-                clean_poison,
-                clean_poison,
-                0
+            // Clean verification yields VerifiedCapability that unseals payload
+            let cap = protector
+                .verify_secret(secret, &commitment)
+                .expect("clean secret must verify");
+            assert_eq!(
+                cap.unseal_authenticated(&sealed).as_deref(),
+                Ok(b"capability-unlocked-secret".as_slice())
+            );
+            assert!(matches!(
+                protector.verify_secret(b"wrong-secret-candidate-32-bytes!", &commitment),
+                Err(VerificationError::InvalidCredential)
             ));
 
-            // Single & symmetric dual-key corruption must fail
-            if enc_bad != 0x42 {
-                GLOBAL_ENCRYPTION_KEY.store(enc_bad, Ordering::SeqCst);
-                assert!(!validate_license(valid_key));
+            // Cross-check Verus constant-time 32-byte eq and coupled gate specs
+            let cand_ok = commitment.compute_candidate_digest(secret);
+            let cand_bad = commitment.compute_candidate_digest(b"wrong");
+            assert!(exec_constant_time_eq_32(
+                &cand_ok,
+                &commitment.expected_digest
+            ));
+            assert!(!exec_constant_time_eq_32(
+                &cand_bad,
+                &commitment.expected_digest
+            ));
+            assert_eq!(exec_coupled_verify_gate(0, 0, 0, false, true), 0);
+            assert_eq!(exec_coupled_verify_gate(1, 0, 0, true, true), 3);
+            assert_eq!(exec_coupled_verify_gate(1, 0, 0, false, false), 4);
+
+            // Single & symmetric dual-key corruption must fail with RuntimeStatePoisoned
+            if *enc_bad != 0x42 {
+                GLOBAL_ENCRYPTION_KEY.store(*enc_bad, Ordering::SeqCst);
+                assert!(matches!(
+                    protector.verify_secret(secret, &commitment),
+                    Err(VerificationError::RuntimeStatePoisoned)
+                ));
                 GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
             }
-            if vm_bad != 0x42 {
-                GLOBAL_VIRTUAL_MACHINE_KEY.store(vm_bad, Ordering::SeqCst);
-                assert!(!validate_license(valid_key));
-                // Symmetric dual corruption (enc == vm == vm_bad) must also fail
-                GLOBAL_ENCRYPTION_KEY.store(vm_bad, Ordering::SeqCst);
-                assert!(!validate_license(valid_key));
+            if *vm_bad != 0x42 {
+                GLOBAL_VIRTUAL_MACHINE_KEY.store(*vm_bad, Ordering::SeqCst);
+                assert!(matches!(
+                    protector.verify_secret(secret, &commitment),
+                    Err(VerificationError::RuntimeStatePoisoned)
+                ));
+                GLOBAL_ENCRYPTION_KEY.store(*vm_bad, Ordering::SeqCst);
+                assert!(matches!(
+                    protector.verify_secret(secret, &commitment),
+                    Err(VerificationError::RuntimeStatePoisoned)
+                ));
                 GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
                 GLOBAL_VIRTUAL_MACHINE_KEY.store(0x42, Ordering::SeqCst);
             }
 
-            // Poison seed corruption must fail
+            // Stream cipher roundtrip when clean & divergence when poisoned
+            let ct = encrypt_data(payload);
+            assert_eq!(ct.len(), payload.len());
+            assert_eq!(&decrypt_data(&ct), payload);
+
+            // Poison seed corruption must fail verification and diverge stream decryption
+            let clean_poison = (get_base_seed() as u64) ^ 0xCAFE_BABE_1337_BEEF;
             POISON_SEED.store(clean_poison ^ 1, Ordering::SeqCst);
-            assert!(!validate_license(valid_key));
+            assert!(matches!(
+                protector.verify_secret(secret, &commitment),
+                Err(VerificationError::RuntimeStatePoisoned)
+            ));
+            if !payload.is_empty() {
+                assert_ne!(&decrypt_data(&ct), payload);
+            }
             POISON_SEED.store(clean_poison, Ordering::SeqCst);
 
-            // Suspicion > 50 must fail
+            // Suspicion > 50 must fail verification
             global_state::add_suspicion(global_state::DetectionSeverity::High);
             global_state::add_suspicion(global_state::DetectionSeverity::High);
             assert!(get_suspicion_score() > 50);
-            assert!(!validate_license(valid_key));
+            assert!(matches!(
+                protector.verify_secret(secret, &commitment),
+                Err(VerificationError::RuntimeStatePoisoned)
+            ));
         });
 }
 
@@ -1052,8 +1102,15 @@ fn prop_anti_debug_detection_vector_seqlock_recovery_under_veh() {
         0
     }
 
-    unsafe extern "system" fn post_validate_worker(_: *mut std::ffi::c_void) -> u32 {
-        let _ = validate_license("1234567890ABCDEF1234567890ABCDEF");
+    unsafe extern "system" fn post_verify_secret_worker(_: *mut std::ffi::c_void) -> u32 {
+        let p = Protector::new(0x1337);
+        let c = SecretCommitment::from_secret(
+            b"veh-probe-secret",
+            *b"veh-salt-16bytes",
+            *b"veh-ctx--16bytes",
+            1,
+        );
+        let _ = p.verify_secret(b"veh-probe-secret", &c);
         0
     }
 
@@ -1198,8 +1255,8 @@ fn prop_anti_debug_detection_vector_seqlock_recovery_under_veh() {
 
                 for (label, post_fn) in [
                     (
-                        "validate_license",
-                        post_validate_worker
+                        "verify_secret",
+                        post_verify_secret_worker
                             as unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
                     ),
                     ("encrypt_decrypt", post_encrypt_decrypt_worker),

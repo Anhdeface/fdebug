@@ -9,9 +9,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use crate::protector::decoy_system::{
-    calculate_checksum, detect_decoy_tampering, get_tamper_count, init_decoy_system,
-    is_decoy_payload_tampered, is_decoy_tampered, is_function_patched, is_process_being_debugged,
-    non_zero_golden_hash, perform_anti_hooking_check, restore_tamper_state, watchdog_check_decoys,
+    calculate_checksum, const_fnv1a_bytes, detect_decoy_tampering, detect_decoy_tampering_by_hash,
+    get_tamper_count, init_decoy_system, is_decoy_payload_tampered, is_decoy_tampered,
+    is_function_patched, is_process_being_debugged, non_zero_golden_hash,
+    perform_anti_hooking_check, restore_tamper_state, watchdog_check_decoys,
     EXPECTED_ANTI_TAMPER_HASH, EXPECTED_KERNEL_DEBUGGER_HASH, EXPECTED_PROCESS_DEBUGGED_HASH,
 };
 use crate::protector::global_state::{
@@ -763,10 +764,12 @@ fn prop_decoy_detect_tampering_and_zero_collision_guard() {
             assert_eq!(nz, exec_nonzero_golden_hash(raw_hash));
             assert_ne!(nz, 0);
 
-            // 2. Lazy initialization from 0 -> non-zero without false tamper
+            // 2. Lazy initialization from 0 -> non-zero without false tamper (both string and hash APIs)
             detect_decoy_tampering("check_kernel_debugger");
+            detect_decoy_tampering_by_hash(const_fnv1a_bytes(b"is_process_being_debugged"));
             let initialized_k = EXPECTED_KERNEL_DEBUGGER_HASH.load(Ordering::SeqCst);
             assert_ne!(initialized_k, 0);
+            assert_ne!(EXPECTED_PROCESS_DEBUGGED_HASH.load(Ordering::SeqCst), 0);
             assert!(!is_decoy_tampered());
             assert_eq!(get_tamper_count(), 0);
 

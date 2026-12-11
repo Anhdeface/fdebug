@@ -128,66 +128,85 @@ verus! {
     }
 
     // ========================================================================
-    // 4. F10: ANTI_DEBUG::VALIDATE_LICENSE SOUNDNESS
+    // 4. R1/R2: CONSTANT-TIME 32-BYTE DIGEST & COUPLED VERIFY GATE SOUNDNESS
     // ========================================================================
 
-    pub open spec fn spec_anti_debug_validate_license(
-        format_valid: bool,
-        enc_key_mixed: u8,
-        vm_key_mixed: u8,
-        token: u64,
-        dv_intact: bool,
-        poison_seed: u64,
-        expected_clean_poison: u64,
-        score: u32,
+    pub open spec fn spec_constant_time_eq_32(
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        b0: u64,
+        b1: u64,
+        b2: u64,
+        b3: u64,
     ) -> bool {
-        let enc_base = enc_key_mixed ^ ((token & 0xFFu64) as u8);
-        let vm_base = vm_key_mixed ^ (((token >> 8u32) & 0xFFu64) as u8);
-        let poison_clean = poison_seed == 0u64 || poison_seed == expected_clean_poison;
-        format_valid
-            && enc_base == 0x42u8
-            && vm_base == 0x42u8
-            && dv_intact
-            && poison_clean
-            && score <= 50u32
+        ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) == 0u64
     }
 
-    pub proof fn theorem_validate_license_soundness(
-        format_valid: bool,
-        enc_base: u8,
-        vm_base: u8,
-        token: u64,
-        dv_intact: bool,
-        poison_seed: u64,
-        expected_clean_poison: u64,
-        score: u32,
+    pub proof fn theorem_constant_time_eq_32_soundness(
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        b0: u64,
+        b1: u64,
+        b2: u64,
+        b3: u64,
+    )
+        ensures
+            spec_constant_time_eq_32(a0, a1, a2, a3, b0, b1, b2, b3)
+                <==> (a0 == b0 && a1 == b1 && a2 == b2 && a3 == b3),
+    {
+        assert_bitvector_by({});
+    }
+
+    pub open spec fn spec_coupled_verify_gate(
+        vm_mask: u64,
+        integrity_mask: u64,
+        clean_mask: u64,
+        block_on_anomaly: bool,
+        env_anomaly: bool,
+    ) -> u8 {
+        if block_on_anomaly && env_anomaly {
+            3u8
+        } else if integrity_mask != 0u64 {
+            1u8
+        } else if clean_mask != 0u64 {
+            2u8
+        } else if vm_mask != 0u64 {
+            4u8
+        } else {
+            0u8
+        }
+    }
+
+    pub proof fn theorem_coupled_verify_gate_soundness(
+        vm_mask: u64,
+        integrity_mask: u64,
+        clean_mask: u64,
+        block_on_anomaly: bool,
+        env_anomaly: bool,
     )
         ensures ({
-            let enc_key_mixed = enc_base ^ ((token & 0xFFu64) as u8);
-            let vm_key_mixed = vm_base ^ (((token >> 8u32) & 0xFFu64) as u8);
-            let res = spec_anti_debug_validate_license(
-                format_valid,
-                enc_key_mixed,
-                vm_key_mixed,
-                token,
-                dv_intact,
-                poison_seed,
-                expected_clean_poison,
-                score,
+            let res = spec_coupled_verify_gate(
+                vm_mask,
+                integrity_mask,
+                clean_mask,
+                block_on_anomaly,
+                env_anomaly,
             );
-            (!format_valid ==> !res)
-                && (enc_base != 0x42u8 ==> !res)
-                && (vm_base != 0x42u8 ==> !res)
-                && (!dv_intact ==> !res)
-                && ((poison_seed != 0u64 && poison_seed != expected_clean_poison) ==> !res)
-                && (score > 50u32 ==> !res)
-                && ((format_valid
-                    && enc_base == 0x42u8
-                    && vm_base == 0x42u8
-                    && dv_intact
-                    && (poison_seed == 0u64 || poison_seed == expected_clean_poison)
-                    && score <= 50u32)
-                    ==> res)
+            ((block_on_anomaly && env_anomaly) ==> res == 3u8)
+                && ((!block_on_anomaly && integrity_mask == 0u64 && clean_mask == 0u64 && vm_mask == 0u64)
+                    ==> res == 0u8)
+                && ((res == 0u8)
+                    <==> (!(block_on_anomaly && env_anomaly)
+                        && integrity_mask == 0u64
+                        && clean_mask == 0u64
+                        && vm_mask == 0u64))
+                && ((!(block_on_anomaly && env_anomaly)
+                    && (integrity_mask != 0u64 || clean_mask != 0u64 || vm_mask != 0u64))
+                    ==> res != 0u8)
         }),
     {
         assert_bitvector_by({});
@@ -466,21 +485,35 @@ pub fn exec_evaluate_timing_decision(
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub fn exec_anti_debug_validate_license(
-    format_valid: bool,
-    enc_key_mixed: u8,
-    vm_key_mixed: u8,
-    token: u64,
-    dv_intact: bool,
-    poison_seed: u64,
-    expected_clean_poison: u64,
-    score: u32,
-) -> bool {
-    let enc_base = enc_key_mixed ^ (token & 0xFF) as u8;
-    let vm_base = vm_key_mixed ^ ((token >> 8) & 0xFF) as u8;
-    let poison_clean = poison_seed == 0 || poison_seed == expected_clean_poison;
-    format_valid && enc_base == 0x42 && vm_base == 0x42 && dv_intact && poison_clean && score <= 50
+pub fn exec_constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    let mut i = 0;
+    while i < 32 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+#[inline(always)]
+pub fn exec_coupled_verify_gate(
+    vm_mask: u64,
+    integrity_mask: u64,
+    clean_mask: u64,
+    block_on_anomaly: bool,
+    env_anomaly: bool,
+) -> u8 {
+    if block_on_anomaly && env_anomaly {
+        3
+    } else if integrity_mask != 0 {
+        1
+    } else if clean_mask != 0 {
+        2
+    } else if vm_mask != 0 {
+        4
+    } else {
+        0
+    }
 }
 
 #[inline(always)]

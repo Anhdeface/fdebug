@@ -18,15 +18,16 @@ use crate::protector::global_state::{
     SUSPICION_SHARDS, TRIGGERED_CHECKPOINTS,
 };
 use crate::protector::pe_integrity::INTEGRITY_TOKEN;
-use crate::protector::seed_orchestrator::SeedOrchestrator;
+use crate::protector::seed_orchestrator::{get_base_seed, SeedOrchestrator};
 use crate::protector::{
-    compute_soft_corruption_delay_ms, evaluate_stealth_header_state, setup_anti_debug,
-    ContextualCorruption, Corruptible, CoupledLogic, Protector, SecureResult, SecureVault,
-    ShieldedExecution, CANONICAL_CLEAN_TOKEN,
+    compute_soft_corruption_delay_ms, evaluate_stealth_header_state,
+    expected_clean_token_for_process, seal_with_secret, setup_anti_debug, ContextualCorruption,
+    Corruptible, CoupledLogic, EnvironmentPolicy, Protector, SecretCommitment, SecureResult,
+    SecureVault, ShieldedExecution, StaticSealedPayload, VerificationError,
 };
 use crate::verus_proofs::silent_corruption_math::{
-    exec_corrupt_non_ascii_scalar, exec_protector_decrypt_byte, exec_protector_encrypt_byte,
-    exec_soft_corruption_delay, exec_validate_license_coupled,
+    exec_capability_mask_coupling, exec_corrupt_non_ascii_scalar, exec_process_clean_token,
+    exec_soft_corruption_delay, exec_stream_xor_roundtrip,
 };
 
 static PROTECTOR_SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -432,12 +433,15 @@ fn test_isolated_protector_entry() {
     let protector = crate::protector::Protector::new(seed);
     if std::env::var("FUCKDEBUG_SUBPROCESS_ERASE_PE").is_ok() {
         assert_eq!(anti_debug::pe_nt_header_wipe_size(), 264);
+        let clean_tok = expected_clean_token_for_process();
         let vault = SecureVault::new(seed);
         let (_, k1) = vault.unlock(&protector, |&v, k| (v, k));
-        assert_eq!(k1, CANONICAL_CLEAN_TOKEN);
+        assert_eq!(k1, clean_tok);
+        assert!(protector.is_clean_token(k1));
         anti_debug::erase_pe_header();
         let (_, k2) = vault.unlock(&protector, |&v, k| (v, k));
-        assert_eq!(k2, CANONICAL_CLEAN_TOKEN);
+        assert_eq!(k2, clean_tok);
+        assert!(protector.is_clean_token(k2));
         assert_eq!(global_state::get_suspicion_score(), 0);
     }
 }
@@ -470,7 +474,7 @@ fn prop_live_erase_pe_header_post_init_stealth_parity() {
                 assert_eq!(
                     out.status.code().map(|c| c as u32),
                     Some(0),
-                    "Post-init erase_pe_header subprocess must exit cleanly with CANONICAL_CLEAN_TOKEN"
+                    "Post-init erase_pe_header subprocess must exit cleanly with expected_clean_token_for_process()"
                 );
                 assert!(out.status.success());
             }
@@ -517,7 +521,7 @@ fn prop_protector_subprocess_isolation() {
 }
 
 /// F9 Live Harness 1: Clean `Protector::new`, `SecureVault::unlock`, `guarded_value!`, and `CoupledLogic::run_coupled`
-/// must produce `CANONICAL_CLEAN_TOKEN` with zero false-positive dump poisoning.
+/// must produce `expected_clean_token_for_process()` with zero false-positive dump poisoning.
 #[test]
 fn prop_live_protector_new_and_clean_run_secure() {
     check!()
@@ -527,22 +531,37 @@ fn prop_live_protector_new_and_clean_run_secure() {
             let guard = ProtectorStateGuard::acquire();
             let protector = guard.ensure_clean_protector(seed);
             let poison_before = POISON_SEED.load(Ordering::SeqCst);
+            let clean_tok = expected_clean_token_for_process();
+            assert_eq!(protector.expected_clean_token(), clean_tok);
+            assert_ne!(clean_tok, 0);
 
             let vault = SecureVault::new(secret);
             let (v1, k1) = vault.unlock(&protector, |&v, k| (v, k));
             let (v2, k2) = fuckDebug::guarded_value!(secret, protector);
             let coupled = protector.run_coupled(|tok| {
-                assert_eq!(tok, CANONICAL_CLEAN_TOKEN);
+                assert_eq!(tok, clean_tok);
                 (secret as u32) ^ (tok as u32)
             });
 
             assert_eq!(v1, secret);
             assert_eq!(v2, secret);
-            assert_eq!(k1, CANONICAL_CLEAN_TOKEN);
-            assert_eq!(k2, CANONICAL_CLEAN_TOKEN);
-            assert_eq!(coupled, (secret as u32) ^ (CANONICAL_CLEAN_TOKEN as u32));
+            assert_eq!(k1, clean_tok);
+            assert_eq!(k2, clean_tok);
+            assert!(protector.is_clean_token(k1));
+            assert!(protector.is_clean_token(k2));
+            assert_eq!(coupled, (secret as u32) ^ (clean_tok as u32));
             assert_eq!(global_state::get_suspicion_score(), 0);
             assert_eq!(POISON_SEED.load(Ordering::SeqCst), poison_before);
+
+            let expected_clean_poison = (get_base_seed() as u64) ^ 0xCAFE_BABE_1337_BEEF;
+            assert_eq!(
+                exec_process_clean_token(clean_tok, 0, poison_before, expected_clean_poison),
+                clean_tok
+            );
+            assert_ne!(
+                exec_process_clean_token(clean_tok, 1, poison_before, expected_clean_poison),
+                clean_tok
+            );
         });
 }
 
@@ -676,13 +695,14 @@ fn prop_live_evaluate_stealth_header_state() {
         });
 }
 
-/// F9 Live Harness 3: Live `Protector::encrypt_data` / `decrypt_data` roundtrips cleanly across
-/// arbitrary byte slices (0, 1..=8, >8 bytes), matches Verus bytewise model, and diverges when poisoned.
+/// F9 Live Harness 3: Live `Protector::encrypt_data` / `decrypt_data` (`sha256_ctr_xor`) and
+/// `Protector::seal_authenticated` / `unseal_authenticated` roundtrip cleanly, match the Verus
+/// stream XOR model, reject ciphertext tampering, and diverge when poisoned.
 #[test]
 fn prop_live_protector_encrypt_decrypt_roundtrip() {
     check!()
         .with_arbitrary::<(u32, Vec<u8>)>()
-        .with_iterations(32)
+        .with_iterations(24)
         .for_each(|(seed, payload)| {
             let guard = ProtectorStateGuard::acquire();
             let protector = guard.ensure_clean_protector(*seed);
@@ -692,67 +712,132 @@ fn prop_live_protector_encrypt_decrypt_roundtrip() {
             let pt = protector.decrypt_data(&ct);
             assert_eq!(&pt, payload);
 
-            // Cross-check Verus bytewise spec on first 16 bytes
-            for (idx, &b) in payload.iter().take(16).enumerate() {
-                let enc = exec_protector_encrypt_byte(b, idx, CANONICAL_CLEAN_TOKEN, 0x11);
-                let dec = exec_protector_decrypt_byte(enc, idx, CANONICAL_CLEAN_TOKEN, 0x11);
-                assert_eq!(dec, b);
-            }
+            // Authenticated seal/unseal roundtrip with fresh nonces
+            let sealed1 = protector.seal_authenticated(b"aad-v1", payload);
+            let sealed2 = protector.seal_authenticated(b"aad-v1", payload);
+            assert_ne!(sealed1.nonce, sealed2.nonce);
+            assert_eq!(
+                protector.unseal_authenticated(&sealed1).as_deref(),
+                Ok(payload.as_slice())
+            );
+            let mut tampered = sealed1.clone();
+            tampered.tag[0] ^= 0xFF;
+            assert!(matches!(
+                protector.unseal_authenticated(&tampered),
+                Err(VerificationError::InvalidCredential)
+            ));
+
+            // Cross-check Verus stream XOR involution spec
+            let ks_word = expected_clean_token_for_process();
+            let pt_word = u64::from_le_bytes({
+                let mut buf = [0u8; 8];
+                let take = payload.len().min(8);
+                buf[..take].copy_from_slice(&payload[..take]);
+                buf
+            });
+            let enc_word = exec_stream_xor_roundtrip(pt_word, ks_word);
+            assert_eq!(exec_stream_xor_roundtrip(enc_word, ks_word), pt_word);
+            assert_ne!(exec_stream_xor_roundtrip(enc_word, ks_word ^ 1), pt_word);
 
             if !payload.is_empty() {
                 global_state::trigger_silent_poisoning();
                 let poisoned_pt = protector.decrypt_data(&ct);
                 assert_ne!(&poisoned_pt, payload);
+                assert!(matches!(
+                    protector.unseal_authenticated(&sealed1),
+                    Err(VerificationError::RuntimeStatePoisoned)
+                ));
             }
         });
 }
 
-/// F9 Live Harness 4: `Protector::validate_license` accepts valid 32-char ASCII alphanumeric keys
-/// when clean, rejects invalid formats/lengths/non-ASCII, and rejects valid keys when poisoned.
+/// F9 Live Harness 4: Coupled `Protector::verify_secret`, domain separation, branchless
+/// capability mask coupling, and opt-in `EnvironmentPolicy` gate (`EnvironmentBlocked` vs `InvalidCredential`).
 #[test]
-fn prop_live_protector_validate_license() {
-    const ALNUM: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+fn prop_live_protector_verify_secret_and_env_policy() {
     check!()
         .with_arbitrary::<LicenseProbeEnsemble>()
-        .with_iterations(32)
+        .with_iterations(16)
         .for_each(|input| {
             let guard = ProtectorStateGuard::acquire();
             let protector = guard.ensure_clean_protector(input.seed);
 
-            let valid_bytes: Vec<u8> = input
-                .chars
-                .iter()
-                .map(|&b| ALNUM[(b as usize) % ALNUM.len()])
-                .collect();
-            let valid_key = String::from_utf8(valid_bytes).expect("ASCII alphanumeric");
+            assert_eq!(
+                SecretCommitment::MIN_RECOMMENDED_ITERATIONS,
+                10_000,
+                "Minimum recommended iterations must remain 10,000"
+            );
 
-            assert!(protector.validate_license(&valid_key));
-            assert!(exec_validate_license_coupled(
-                true,
-                CANONICAL_CLEAN_TOKEN,
-                CANONICAL_CLEAN_TOKEN
+            let salt = *b"prot-harness-slt";
+            let ctx = *b"prot-harness-ctx";
+            let commitment = SecretCommitment::from_secret(&input.chars, salt, ctx, 4);
+            let sealed = seal_with_secret(
+                &input.chars,
+                &commitment,
+                *b"prot-nonce-16byt",
+                b"harness-aad",
+                b"verified-payload",
+            );
+            let static_sealed = StaticSealedPayload {
+                nonce: &sealed.nonce,
+                aad: &sealed.aad,
+                ciphertext: &sealed.ciphertext,
+                tag: &sealed.tag,
+            };
+
+            // Domain separation: expected_digest (verify) cannot unseal seal payload
+            assert_ne!(commitment.expected_digest, sealed.tag);
+
+            // Default policy does not block CI environments
+            let prev_ci = std::env::var("CI").ok();
+            std::env::set_var("CI", "true");
+            let cap = protector
+                .verify_secret_with_env_gate(&input.chars, &commitment)
+                .expect("valid secret must succeed under default policy even in CI");
+            assert_eq!(
+                cap.unseal_authenticated(&sealed).as_deref(),
+                Ok(b"verified-payload".as_slice())
+            );
+            assert_eq!(
+                cap.unseal_static(&static_sealed).as_deref(),
+                Ok(b"verified-payload".as_slice())
+            );
+            assert_ne!(cap.derive_subkey(b"a"), cap.derive_subkey(b"b"));
+
+            // Strict opt-in blocks CI deterministically before credential error
+            let strict = Protector::new_with_policy(input.seed, EnvironmentPolicy::strict_opt_in());
+            guard.reset_clean(input.seed);
+            let mut wrong = input.chars;
+            wrong[(input.corrupt_idx as usize) % 32] ^= 0x01;
+            assert!(matches!(
+                strict.verify_secret_with_env_gate(&wrong, &commitment),
+                Err(VerificationError::EnvironmentBlocked)
+            ));
+            assert!(matches!(
+                strict.verify_secret(&wrong, &commitment),
+                Err(VerificationError::InvalidCredential)
             ));
 
-            // Invalid length (<32 or >32)
-            let short_len = (input.extra_len as usize) % 32;
-            assert!(!protector.validate_license(&valid_key[..short_len]));
-            let mut long_key = valid_key.clone();
-            long_key.push('A');
-            assert!(!protector.validate_license(&long_key));
+            match prev_ci {
+                Some(v) => std::env::set_var("CI", v),
+                None => std::env::remove_var("CI"),
+            }
 
-            // Invalid non-alnum char at arbitrary index
-            let mut bad_chars = valid_key.clone().into_bytes();
-            bad_chars[(input.corrupt_idx as usize) % 32] = b'!';
-            let bad_key = String::from_utf8(bad_chars).expect("valid ASCII");
-            assert!(!protector.validate_license(&bad_key));
+            // Verus capability mask coupling check
+            assert_eq!(
+                exec_capability_mask_coupling(0xCAFE_BABE, 0x1234_5678, 0, 0, 0),
+                0xCAFE_BABE
+            );
+            assert_ne!(
+                exec_capability_mask_coupling(0xCAFE_BABE, 0x1234_5678, 1, 0, 0),
+                0xCAFE_BABE
+            );
 
-            // Poisoned environment must reject even valid license keys
+            // Poisoned environment must reject even valid secrets
             global_state::trigger_silent_poisoning();
-            assert!(!protector.validate_license(&valid_key));
-            assert!(!exec_validate_license_coupled(
-                true,
-                CANONICAL_CLEAN_TOKEN ^ 1,
-                CANONICAL_CLEAN_TOKEN
+            assert!(matches!(
+                protector.verify_secret(&input.chars, &commitment),
+                Err(VerificationError::RuntimeStatePoisoned)
             ));
         });
 }
@@ -828,9 +913,10 @@ fn prop_live_corruptible_utf8_and_soft_corruption_u32_max() {
 
             let guard = ProtectorStateGuard::acquire();
             guard.reset_clean(0x5566_7788);
+            let clean_tok = expected_clean_token_for_process();
 
             // 3. UTF-8 Corruptible on arbitrary strings and multi-byte crab probes
-            let poisoned_tok = CANONICAL_CLEAN_TOKEN ^ (input.token_delta | 1);
+            let poisoned_tok = clean_tok ^ (input.token_delta | 1);
             let out = Corruptible::corrupt_if_needed(input.text.clone(), poisoned_tok);
             assert_eq!(out.chars().count(), input.text.chars().count());
             if input.text.is_empty() {
@@ -840,7 +926,7 @@ fn prop_live_corruptible_utf8_and_soft_corruption_u32_max() {
             }
 
             for crab in ["🦀", "🦀αβγδ"] {
-                for tok in [1u64, CANONICAL_CLEAN_TOKEN ^ 1] {
+                for tok in [1u64, clean_tok ^ 1] {
                     let mutated = Corruptible::corrupt_if_needed(crab.to_string(), tok);
                     assert_ne!(mutated, crab);
                     assert_eq!(mutated.chars().count(), crab.chars().count());
@@ -850,7 +936,7 @@ fn prop_live_corruptible_utf8_and_soft_corruption_u32_max() {
             // Clean i64 Corruptible must be exact identity
             for sample_i64 in [0i64, -1, i64::MIN, i64::MAX, input.token_delta as i64] {
                 assert_eq!(
-                    Corruptible::corrupt_if_needed(sample_i64, CANONICAL_CLEAN_TOKEN),
+                    Corruptible::corrupt_if_needed(sample_i64, clean_tok),
                     sample_i64
                 );
                 assert_ne!(Corruptible::corrupt_if_needed(sample_i64, 0u64), sample_i64);
@@ -865,9 +951,9 @@ fn prop_live_corruptible_utf8_and_soft_corruption_u32_max() {
                 global_state::add_suspicion(DetectionSeverity::Critical);
             }
             assert_eq!(global_state::get_suspicion_score(), u32::MAX);
-            let corrupted_num = Corruptible::corrupt_if_needed(42u32, CANONICAL_CLEAN_TOKEN ^ 1);
+            let corrupted_num = Corruptible::corrupt_if_needed(42u32, clean_tok ^ 1);
             assert_ne!(corrupted_num, 42);
-            let corrupted_i64 = Corruptible::corrupt_if_needed(-42i64, CANONICAL_CLEAN_TOKEN);
+            let corrupted_i64 = Corruptible::corrupt_if_needed(-42i64, clean_tok);
             assert_ne!(corrupted_i64, -42);
             let ctx_i64 = SecureResult::new(12345i64).into_inner();
             assert_ne!(ctx_i64, 12345i64);

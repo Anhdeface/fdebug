@@ -122,11 +122,38 @@ fn detect_build_mode() -> &'static str {
     }
 }
 
-/// Check if running in known CI/CD environments
-fn is_ci_environment() -> bool {
-    std::env::var("CI").is_ok()
-        || std::env::var("GITHUB_ACTIONS").is_ok()
-        || std::env::var("GITLAB_CI").is_ok()
+/// Check if running in known CI/CD environments (delegates to `environment::is_ci_environment`)
+pub fn is_ci_environment() -> bool {
+    crate::protector::environment::is_ci_environment()
+}
+
+/// Read-only CPUID vendor check for virtualization indicators.
+pub(crate) fn probe_vm_vendor_readonly() -> bool {
+    detect_virtual_environment()
+}
+
+/// Read-only CPUID leaf 1 hypervisor-present bit check.
+pub(crate) fn probe_hypervisor_present_readonly() -> bool {
+    detect_cloud_environment()
+}
+
+/// Read-only CPUID leaf 0x40000000 hypervisor brand check (excludes clean Microsoft Hv).
+pub(crate) fn probe_hypervisor_vendor_readonly() -> bool {
+    let mut brand_string = [0u8; 12];
+    unsafe {
+        let (_, ebx, ecx, edx) = cpuid_helper(0x40000000);
+        brand_string[0..4].copy_from_slice(&ebx.to_le_bytes());
+        brand_string[4..8].copy_from_slice(&ecx.to_le_bytes());
+        brand_string[8..12].copy_from_slice(&edx.to_le_bytes());
+    }
+    const VMWARE_ENCODED: [u8; 6] = [0x7C, 0x27, 0x1D, 0x04, 0x18, 0x0B]; // "VMware" XOR 0x5A
+    const VBOX_ENCODED: [u8; 4] = [0x0C, 0x18, 0x35, 0x22]; // "VBox" XOR 0x5A
+    const KVM_ENCODED: [u8; 3] = [0x11, 0x0C, 0x17]; // "KVM" XOR 0x5A
+    const XEN_ENCODED: [u8; 3] = [0x02, 0x3F, 0x34]; // "Xen" XOR 0x5A
+    contains_encoded_string(&brand_string, &VMWARE_ENCODED, 0x5A)
+        || contains_encoded_string(&brand_string, &VBOX_ENCODED, 0x5A)
+        || contains_encoded_string(&brand_string, &KVM_ENCODED, 0x5A)
+        || contains_encoded_string(&brand_string, &XEN_ENCODED, 0x5A)
 }
 
 /// Initialize environmental detection
@@ -215,8 +242,10 @@ fn calibrate_hard_threshold() -> u64 {
         // This filters out extreme outliers that could be caused by interrupts, etc.
         if latency < 10000 {
             // Reasonable upper bound for normal operation
-            measurements[valid_count] = latency;
-            valid_count += 1;
+            if let Some(slot) = measurements.get_mut(valid_count) {
+                *slot = latency;
+                valid_count += 1;
+            }
 
             if valid_count >= 2000 {
                 break; // We have enough valid measurements
@@ -230,17 +259,22 @@ fn calibrate_hard_threshold() -> u64 {
     }
 
     // Sort the measurements to calculate percentiles
-    let sorted_measurements = &mut measurements[0..valid_count];
+    let Some(sorted_measurements) = measurements.get_mut(0..valid_count) else {
+        return 1000;
+    };
     sorted_measurements.sort();
 
     // Use the 10th percentile as our baseline to avoid noise from occasional spikes
     // This is more robust than using the absolute minimum which could be affected by measurement noise
     let baseline_idx = (valid_count * 10 / 100).min(valid_count - 1);
-    let baseline_latency = sorted_measurements[baseline_idx];
+    let baseline_latency = sorted_measurements
+        .get(baseline_idx)
+        .copied()
+        .unwrap_or(1000);
 
     // Calculate median for reference
     let median_idx = valid_count / 2;
-    let median_latency = sorted_measurements[median_idx];
+    let median_latency = sorted_measurements.get(median_idx).copied().unwrap_or(1000);
 
     // Adjust thresholds based on environment detection
     let is_vm_env = IS_VM_ENVIRONMENT.load(std::sync::atomic::Ordering::SeqCst);
@@ -931,18 +965,65 @@ pub fn evaluate_and_record_timing_sample(delta: u64, is_terminal: bool) -> bool 
     for sample in &TIMING_WINDOW {
         let val = sample.load(Ordering::SeqCst);
         if val > 0 {
-            valid_samples[valid_count] = val;
-            valid_count += 1;
+            if let Some(slot) = valid_samples.get_mut(valid_count) {
+                *slot = val;
+                valid_count += 1;
+            }
         }
     }
 
-    if evaluate_timing_window(&valid_samples[..valid_count], delta, is_terminal) {
+    if evaluate_timing_window(
+        valid_samples.get(..valid_count).unwrap_or(&[]),
+        delta,
+        is_terminal,
+    ) {
         return true;
     }
 
     let idx = WINDOW_INDEX.fetch_add(1, Ordering::SeqCst) % 10;
-    TIMING_WINDOW[idx].store(delta, Ordering::SeqCst);
+    if let Some(slot) = TIMING_WINDOW.get(idx) {
+        slot.store(delta, Ordering::SeqCst);
+    }
     false
+}
+
+/// Read-only timing anomaly probe for `environment::assess_environment`.
+/// Never mutates `TIMING_WINDOW`, `WINDOW_INDEX`, `SUSPICION_SHARDS`, or encryption keys.
+pub(crate) fn probe_timing_anomaly_readonly() -> bool {
+    if get_load_time().elapsed().as_secs() < 5 || is_priority_idle() {
+        return false;
+    }
+
+    let delta = unsafe {
+        let start_low: u32;
+        let start_high: u32;
+        std::arch::asm!("lfence", "rdtscp", "lfence", out("eax") start_low, out("edx") start_high, out("ecx") _, options(nomem, nostack));
+        let start = ((start_high as u64) << 32) | (start_low as u64);
+        std::hint::black_box(0);
+        let end_low: u32;
+        let end_high: u32;
+        std::arch::asm!("lfence", "rdtscp", "lfence", out("eax") end_low, out("edx") end_high, out("ecx") _, options(nomem, nostack));
+        let end = ((end_high as u64) << 32) | (end_low as u64);
+        end.saturating_sub(start)
+    };
+
+    let mut valid_samples = [0u64; 10];
+    let mut valid_count = 0usize;
+    for sample in &TIMING_WINDOW {
+        let val = sample.load(Ordering::SeqCst);
+        if val > 0 {
+            if let Some(slot) = valid_samples.get_mut(valid_count) {
+                *slot = val;
+                valid_count += 1;
+            }
+        }
+    }
+
+    evaluate_timing_window(
+        valid_samples.get(..valid_count).unwrap_or(&[]),
+        delta,
+        is_terminal_context(),
+    )
 }
 
 /// Checkpoint 2: Advanced timing-based detection using M-of-N check
@@ -997,23 +1078,28 @@ pub fn get_mad_threshold(window_samples: &[u64]) -> u64 {
     // Create a copy for sorting
     let mut samples = [0u64; 16];
     let copy_len = std::cmp::min(count, 16);
-    if copy_len > 0 {
-        samples[..copy_len].copy_from_slice(&window_samples[..copy_len]);
+    if let (Some(dst), Some(src)) = (samples.get_mut(..copy_len), window_samples.get(..copy_len)) {
+        dst.copy_from_slice(src);
     }
 
     // Implement insertion sort to find median
     for i in 1..copy_len {
-        let key = samples[i];
+        let key = samples.get(i).copied().unwrap_or(0);
         let mut j = i as i32 - 1;
-        while j >= 0 && samples[j as usize] > key {
-            samples[(j + 1) as usize] = samples[j as usize];
+        while j >= 0 && samples.get(j as usize).copied().unwrap_or(0) > key {
+            let prev = samples.get(j as usize).copied().unwrap_or(0);
+            if let Some(slot) = samples.get_mut((j + 1) as usize) {
+                *slot = prev;
+            }
             j -= 1;
         }
-        samples[(j + 1) as usize] = key;
+        if let Some(slot) = samples.get_mut((j + 1) as usize) {
+            *slot = key;
+        }
     }
 
     let median = if copy_len > 0 {
-        samples[copy_len / 2]
+        samples.get(copy_len / 2).copied().unwrap_or(0)
     } else {
         0
     };
@@ -1021,22 +1107,30 @@ pub fn get_mad_threshold(window_samples: &[u64]) -> u64 {
     // Calculate deviations from median
     let mut deviations = [0u64; 16];
     for i in 0..copy_len {
-        deviations[i] = samples[i].abs_diff(median);
+        let s = samples.get(i).copied().unwrap_or(0);
+        if let Some(slot) = deviations.get_mut(i) {
+            *slot = s.abs_diff(median);
+        }
     }
 
     // Sort deviations to find MAD (Median Absolute Deviation)
     for i in 1..copy_len {
-        let key = deviations[i];
+        let key = deviations.get(i).copied().unwrap_or(0);
         let mut j = i as i32 - 1;
-        while j >= 0 && deviations[j as usize] > key {
-            deviations[(j + 1) as usize] = deviations[j as usize];
+        while j >= 0 && deviations.get(j as usize).copied().unwrap_or(0) > key {
+            let prev = deviations.get(j as usize).copied().unwrap_or(0);
+            if let Some(slot) = deviations.get_mut((j + 1) as usize) {
+                *slot = prev;
+            }
             j -= 1;
         }
-        deviations[(j + 1) as usize] = key;
+        if let Some(slot) = deviations.get_mut((j + 1) as usize) {
+            *slot = key;
+        }
     }
 
     let mad = if copy_len > 0 {
-        deviations[copy_len / 2]
+        deviations.get(copy_len / 2).copied().unwrap_or(0)
     } else {
         0
     };
@@ -1076,6 +1170,11 @@ pub fn checkpoint_hypervisor_detection() -> bool {
     // 1. Warm-up Period: Disable suspicion for first 5 seconds
     if get_load_time().elapsed().as_secs() < 5 {
         return false;
+    }
+
+    // Lazy initialization when hypervisor detection is explicitly invoked
+    if !ENVIRONMENT_DETECTION_DONE.load(std::sync::atomic::Ordering::SeqCst) {
+        initialize_environment_detection();
     }
 
     let mut detected = false;
@@ -1179,41 +1278,74 @@ pub fn checkpoint_integrity_self_hash() -> bool {
         return false;
     }
 
+    let mut tampered = false;
+
     unsafe {
         // Use black_box to ensure the function addresses are not optimized away
         let start_ptr = std::hint::black_box(_integrity_marker_start as *const u8);
         let end_ptr = std::hint::black_box(_integrity_marker_end as *const u8);
 
-        if start_ptr >= end_ptr {
-            return false; // Invalid range
-        }
+        if start_ptr < end_ptr {
+            let current_hash = crate::protector::decoy_system::non_zero_golden_hash(
+                calculate_runtime_hash(start_ptr, end_ptr),
+            );
 
-        let current_hash = crate::protector::decoy_system::non_zero_golden_hash(
-            calculate_runtime_hash(start_ptr, end_ptr),
-        );
+            let stored_hash = GOLDEN_MARKER_HASH.load(Ordering::Acquire);
+            let marker_tampered = if stored_hash == 0 {
+                // First time or startup initialization: atomically record authentic non-zero baseline
+                match GOLDEN_MARKER_HASH.compare_exchange(
+                    0,
+                    current_hash,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => false,
+                    Err(actual) => current_hash != actual,
+                }
+            } else {
+                current_hash != stored_hash
+            };
 
-        let stored_hash = GOLDEN_MARKER_HASH.load(Ordering::Acquire);
-        let tampered = if stored_hash == 0 {
-            // First time or startup initialization: atomically record authentic non-zero baseline
-            match GOLDEN_MARKER_HASH.compare_exchange(
-                0,
-                current_hash,
-                Ordering::SeqCst,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => false,
-                Err(actual) => current_hash != actual,
+            if marker_tampered {
+                tampered = true;
             }
-        } else {
-            current_hash != stored_hash
-        };
-
-        if tampered {
-            add_suspicion(DetectionSeverity::High); // High suspicion for tampering
         }
-
-        std::hint::black_box(tampered)
     }
+
+    // Verify the live self-hash routine range inside `.text` when SHARD_TABLE is initialized
+    if let Some((text_start, text_end)) = crate::protector::pe_integrity::get_text_va_bounds() {
+        let mut fn_addr = checkpoint_integrity_self_hash as *const () as usize;
+        // Resolve MSVC incremental-linking ILT `jmp rel32` (0xE9) stub in debug builds
+        if fn_addr < text_start || fn_addr >= text_end {
+            unsafe {
+                if super::is_valid_readable_range(fn_addr, 5)
+                    && std::ptr::read_volatile(fn_addr as *const u8) == 0xE9
+                {
+                    let rel = std::ptr::read_unaligned((fn_addr + 1) as *const i32);
+                    let resolved = (fn_addr as isize)
+                        .wrapping_add(5)
+                        .wrapping_add(rel as isize);
+                    if resolved > 0 {
+                        fn_addr = resolved as usize;
+                    }
+                }
+            }
+        }
+        if fn_addr >= text_start && fn_addr < text_end {
+            let check_len = 256usize.min(text_end.saturating_sub(fn_addr)).max(1);
+            if crate::protector::pe_integrity::verify_code_range_integrity(fn_addr, check_len)
+                .is_none()
+            {
+                tampered = true;
+            }
+        }
+    }
+
+    if tampered {
+        add_suspicion(DetectionSeverity::High); // High suspicion for tampering
+    }
+
+    std::hint::black_box(tampered)
 }
 
 /// Calculate a hash of memory region using DJB2 algorithm
@@ -1290,7 +1422,7 @@ fn contains_encoded_string(haystack: &[u8], encoded_needle: &[u8], key: u8) -> b
     let decoded_needle: Vec<u8> = encoded_needle.iter().map(|&b| b ^ key).collect();
 
     for i in 0..=(haystack.len() - encoded_needle.len()) {
-        if &haystack[i..i + encoded_needle.len()] == decoded_needle.as_slice() {
+        if haystack.get(i..i + encoded_needle.len()) == Some(decoded_needle.as_slice()) {
             return true;
         }
     }
@@ -1439,7 +1571,7 @@ fn read_detection_vector_snapshot() -> (bool, u64, u64) {
 }
 
 #[inline(always)]
-fn compute_encryption_key() -> u8 {
+pub(crate) fn compute_encryption_key() -> u8 {
     // Use the distributed state to get the current encryption key
     // This will return the corrupted key if debugger was detected
     let base_key = DetectionVector::get_current_encryption_key();
@@ -1450,7 +1582,7 @@ fn compute_encryption_key() -> u8 {
 }
 
 #[inline(always)]
-fn compute_vm_key() -> u8 {
+pub(crate) fn compute_vm_key() -> u8 {
     // Use the distributed state to get the current VM key
     // This will return the corrupted key if debugger was detected
     let base_key = DetectionVector::get_current_vm_key();
@@ -1513,75 +1645,53 @@ pub fn reset_global_detection_vector() {
 // BUSINESS LOGIC FUNCTIONS WITH EMBEDDED DECENTRALIZED CHECKS
 // ============================================================================
 
-/// Example: Encrypt sensitive data with embedded memory integrity check
-/// RISK 2 Mitigation: Constant-time operations to prevent timing analysis
-/// ENHANCEMENT: Opaque predicates to confuse static analysis
+#[inline]
+fn derive_antidebug_stream_key() -> [u8; 32] {
+    let token = get_current_token();
+    let enc_base = compute_encryption_key() ^ (token as u8);
+    let vm_base = compute_vm_key() ^ ((token >> 8) as u8);
+    let base_seed = crate::protector::seed_orchestrator::get_base_seed();
+    let expected_clean_poison = (base_seed as u64) ^ 0xCAFE_BABE_1337_BEEF;
+    let cur_poison = POISON_SEED.load(Ordering::SeqCst);
+    let poison_clean = cur_poison == 0 || cur_poison == expected_clean_poison;
+
+    let state_bytes = [enc_base, vm_base, u8::from(poison_clean)];
+    let base_hmac =
+        crate::protector::verification::hmac_sha256(&state_bytes, &base_seed.to_le_bytes());
+    let mut msg = Vec::with_capacity(38);
+    msg.extend_from_slice(b"fdebug:antidebug-stream-key:v1");
+    if !poison_clean {
+        msg.extend_from_slice(&cur_poison.to_le_bytes());
+    }
+    crate::protector::verification::hmac_sha256(&base_hmac, &msg)
+}
+
+#[inline]
+fn antidebug_stream_nonce() -> [u8; 16] {
+    let h = crate::protector::verification::sha256(b"fdebug:antidebug-stream-nonce:v1");
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&h[..16]);
+    nonce
+}
+
+/// Encrypt data with SHA-256 CTR stream cipher bound to unpoisoned runtime integrity state.
 pub fn encrypt_data(plaintext: &[u8]) -> Vec<u8> {
     checkpoint_memory_integrity();
     checkpoint_integrity_self_hash(); // Trigger integrity check
 
-    let mut result = Vec::with_capacity(plaintext.len());
-    let encryption_key = compute_encryption_key(); // Will be corrupted if debugger detected
-    let vm_key = compute_vm_key(); // Will be corrupted if debugger detected
-
-    // Combine both keys to maximize corruption effect
-    let combined_key = encryption_key ^ vm_key;
-
-    for &byte in plaintext {
-        let encrypted_byte = byte ^ combined_key;
-        result.push(encrypted_byte);
-    }
-
-    result
+    let key = derive_antidebug_stream_key();
+    let nonce = antidebug_stream_nonce();
+    crate::protector::verification::sha256_ctr_xor(&key, &nonce, plaintext)
 }
 
-/// Example: Validate license with embedded timing anomaly check
-/// RISK 3 Mitigation: Silent corruption when debugger is detected
-/// ENHANCEMENT: Result may be corrupted if debugger was detected
-pub fn validate_license(license_key: &str) -> bool {
-    checkpoint_timing_anomaly();
-    checkpoint_integrity_self_hash(); // Trigger integrity check
-
-    // Validate key structure
-    let valid = license_key.len() == 32 && license_key.chars().all(|c| c.is_ascii_alphanumeric());
-
-    // Unmask DetectionVector::token bytes and verify both base keys independently (rejects single or symmetric corruption)
-    let token = get_current_token();
-    let enc_base = compute_encryption_key() ^ (token & 0xFF) as u8;
-    let vm_base = compute_vm_key() ^ ((token >> 8) & 0xFF) as u8;
-    let expected_clean_poison =
-        (crate::protector::seed_orchestrator::get_base_seed() as u64) ^ 0xCAFE_BABE_1337_BEEF;
-    let cur_poison = POISON_SEED.load(Ordering::SeqCst);
-    let poison_clean = cur_poison == 0 || cur_poison == expected_clean_poison;
-
-    valid
-        && enc_base == 0x42
-        && vm_base == 0x42
-        && verify_global_detection_vector_integrity()
-        && poison_clean
-        && get_suspicion_score() <= 50
-}
-
-/// Example: Decrypt sensitive data with embedded exception handling check
-/// RISK 3 Mitigation: Silent corruption when debugger is detected
-/// ENHANCEMENT: Data is silently corrupted if debugger was detected
+/// Decrypt data with SHA-256 CTR stream cipher bound to unpoisoned runtime integrity state.
 pub fn decrypt_data(ciphertext: &[u8]) -> Vec<u8> {
     checkpoint_exception_handling();
     checkpoint_integrity_self_hash(); // Trigger integrity check
 
-    let mut result = Vec::with_capacity(ciphertext.len());
-    let encryption_key = compute_encryption_key(); // Will be corrupted if debugger detected
-    let vm_key = compute_vm_key(); // Will be corrupted if debugger detected
-
-    // Combine both keys to maximize corruption effect
-    let combined_key = encryption_key ^ vm_key;
-
-    for &byte in ciphertext {
-        let decrypted = byte ^ combined_key; // Single XOR to decrypt (same as encrypt)
-        result.push(decrypted);
-    }
-
-    result
+    let key = derive_antidebug_stream_key();
+    let nonce = antidebug_stream_nonce();
+    crate::protector::verification::sha256_ctr_xor(&key, &nonce, ciphertext)
 }
 
 // ============================================================================
@@ -1689,18 +1799,17 @@ pub fn check_decoy_tampering() -> bool {
 
 /// One-time VEH protection initialization
 /// Should be called at application startup (in main)
+///
+/// Environment, hypervisor, driver, and timing anomaly checks are decoupled and
+/// opt-in (see `crate::protector::environment::EnvironmentPolicy`), so they are
+/// NOT invoked automatically here.
 pub fn initialize_veh_protection() {
     // Initialize the global state through the global_state module
     crate::protector::global_state::initialize_veh_protection();
 
-    // Initialize environmental detection
-    initialize_environment_detection();
-
-    // Call each checkpoint once during startup to "warm up" the system
+    // Warm up core memory, exception, and self-hash integrity checks only
     let _ = checkpoint_memory_integrity();
-    let _ = checkpoint_timing_anomaly();
     let _ = checkpoint_exception_handling();
-    let _ = checkpoint_hypervisor_detection();
     let _ = checkpoint_integrity_self_hash();
 
     // Initialize decoy system
@@ -2331,20 +2440,18 @@ pub fn is_driver_name_blacklisted(name: &str) -> bool {
         .any(|&blocked| name_lower == blocked)
 }
 
-/// Check loaded drivers against blacklist using dynamic API resolution (stealthy)
-pub fn check_drivers() -> bool {
+/// Read-only blacklisted driver check (never mutates suspicion shards or poison state).
+pub(crate) fn probe_blacklisted_drivers_readonly() -> bool {
     use std::ffi::{c_void, CStr};
     use windows::core::s;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
     unsafe {
-        // Load Psapi.dll dynamically with RAII FreeLibrary guard
         let Ok(psapi) = LoadLibraryA(s!("psapi.dll")) else {
             return false;
         };
         let _lib_guard = LibraryGuard(psapi);
 
-        // Get function pointers
         let Some(enum_drivers_addr) = GetProcAddress(psapi, s!("EnumDeviceDrivers")) else {
             return false;
         };
@@ -2353,7 +2460,6 @@ pub fn check_drivers() -> bool {
             return false;
         };
 
-        // Define function signatures
         type EnumDeviceDriversFn =
             unsafe extern "system" fn(*mut *mut c_void, u32, *mut u32) -> i32;
         type GetDeviceDriverBaseNameAFn =
@@ -2374,18 +2480,18 @@ pub fn check_drivers() -> bool {
             let driver_count = cb_needed as usize / std::mem::size_of::<*mut c_void>();
             let count = std::cmp::min(driver_count, drivers.len());
 
-            for &driver in &drivers[..count] {
+            for &driver in drivers.get(..count).unwrap_or(&[]) {
                 let mut buffer = [0u8; 256];
                 let len = get_driver_name(driver, buffer.as_mut_ptr(), buffer.len() as u32);
 
                 if len > 0 {
                     let slice_len = (len as usize).min(buffer.len());
-                    let name_res = CStr::from_bytes_until_nul(&buffer[..slice_len]);
-                    if let Ok(cstr) = name_res {
-                        if let Ok(name) = cstr.to_str() {
-                            if is_driver_name_blacklisted(name) {
-                                add_suspicion(DetectionSeverity::High);
-                                return true;
+                    if let Some(sub) = buffer.get(..slice_len) {
+                        if let Ok(cstr) = CStr::from_bytes_until_nul(sub) {
+                            if let Ok(name) = cstr.to_str() {
+                                if is_driver_name_blacklisted(name) {
+                                    return true;
+                                }
                             }
                         }
                     }
@@ -2396,8 +2502,8 @@ pub fn check_drivers() -> bool {
     false
 }
 
-/// Check for presence of known bad device objects
-pub fn check_device_drivers() -> bool {
+/// Read-only blacklisted device object check (never mutates suspicion shards or poison state).
+pub(crate) fn probe_blacklisted_devices_readonly() -> bool {
     use windows::core::PCSTR;
     use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows::Win32::Storage::FileSystem::{
@@ -2405,11 +2511,8 @@ pub fn check_device_drivers() -> bool {
         OPEN_EXISTING,
     };
 
-    let mut detected = false;
-
     unsafe {
         for &device in DEVICE_BLACKLIST {
-            // Null-terminate the string without panicking
             let Ok(device_cstr) = std::ffi::CString::new(device) else {
                 continue;
             };
@@ -2426,16 +2529,31 @@ pub fn check_device_drivers() -> bool {
 
             if let Ok(handle) = handle {
                 if handle != INVALID_HANDLE_VALUE {
-                    // Device exists and we could open it!
                     let _ = windows::Win32::Foundation::CloseHandle(handle);
-                    add_suspicion(DetectionSeverity::Critical); // Very high suspicion
-                    detected = true;
-                    break;
+                    return true;
                 }
             }
         }
     }
-    detected
+    false
+}
+
+/// Check loaded drivers against blacklist using dynamic API resolution (stealthy)
+pub fn check_drivers() -> bool {
+    if probe_blacklisted_drivers_readonly() {
+        add_suspicion(DetectionSeverity::High);
+        return true;
+    }
+    false
+}
+
+/// Check for presence of known bad device objects
+pub fn check_device_drivers() -> bool {
+    if probe_blacklisted_devices_readonly() {
+        add_suspicion(DetectionSeverity::Critical); // Very high suspicion
+        return true;
+    }
+    false
 }
 
 /// Check IDT (Interrupt Descriptor Table) for anomalies

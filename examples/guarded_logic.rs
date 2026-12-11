@@ -1,18 +1,28 @@
-use fuckDebug::protector::{setup_anti_debug, Corruptible, CoupledLogic};
+//! Example: Coupled Business Logic with Non-Cancelling Clean Process Tokens
+//!
+//! Run with: `cargo run --example guarded_logic`
+
+use fuckDebug::protector::{
+    expected_clean_token_for_process, get_dynamic_seed, get_suspicion_score, Corruptible,
+    CoupledLogic, Protector,
+};
 
 struct FinancialReport {
     revenue: f64,
     is_valid: bool,
+    digest_tag: [u8; 32],
 }
 
-// Triển khai Trait Corruptible để cho phép Silent Corruption
+// Implement `Corruptible` using `expected_clean_token_for_process()` rather than
+// fixed constants or ad-hoc modulo predicates.
 impl Corruptible for FinancialReport {
     fn corrupt_if_needed(self, token: u64) -> Self {
-        if token.is_multiple_of(7) {
-            // Token hỏng sẽ dẫn đến corruption
+        let score = get_suspicion_score();
+        if score > 100 || token != expected_clean_token_for_process() {
             FinancialReport {
-                revenue: self.revenue * 0.5, // Giảm 50% doanh thu một cách bí ẩn
+                revenue: self.revenue * 0.5,
                 is_valid: false,
+                digest_tag: [0u8; 32],
             }
         } else {
             self
@@ -21,20 +31,36 @@ impl Corruptible for FinancialReport {
 }
 
 fn main() {
-    let protector = setup_anti_debug!(12345);
+    let protector = Protector::new(get_dynamic_seed());
 
-    // Sử dụng run_coupled để bảo vệ logic tính toán tài chính
+    // Seal a protected computation parameter with authenticated encryption
+    let sealed_factor = protector.seal_authenticated(b"finance:rate:v1", b"1.125");
+
     let report = protector.run_coupled(|token| {
-        // Logic tính toán thực tế nhận vào một 'token' bảo mật
-        // Nếu môi trường sạch, token sẽ hợp lệ. Nếu có debugger, token là rác.
-        let base_revenue = 1000000.0;
+        let base_revenue = 1_000_000.0;
+        let factor = protector
+            .unseal_authenticated(&sealed_factor)
+            .ok()
+            .and_then(|b| std::str::from_utf8(&b).ok()?.parse::<f64>().ok())
+            .unwrap_or(0.0);
+
+        let token_ok = protector.is_clean_token(token);
+        let tag = fuckDebug::protector::verification::hmac_sha256(
+            &token.to_le_bytes(),
+            b"financial-report-v1",
+        );
 
         FinancialReport {
-            revenue: base_revenue + (token as f64 * 0.0001),
-            is_valid: true,
+            revenue: base_revenue * factor,
+            is_valid: token_ok,
+            digest_tag: tag,
         }
     });
 
-    println!("Report Revenue: {}", report.revenue);
+    println!("Report Revenue: {:.2}", report.revenue);
     println!("Report Legitimacy: {}", report.is_valid);
+    println!(
+        "Report Auth Tag Prefix: {:02X}{:02X}{:02X}{:02X}",
+        report.digest_tag[0], report.digest_tag[1], report.digest_tag[2], report.digest_tag[3]
+    );
 }

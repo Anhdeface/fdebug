@@ -1,47 +1,24 @@
-# fdebug - User-Mode Anti-Debug and Integrity Protection Engine
+# fdebug — Static-Hardened & User-Mode Anti-Analysis Engine
 
 ## Overview
 
-`fdebug` (Cargo package `fuckDebug` v0.3.0) is a user-mode software protection and integrity verification framework engineered for 64-bit Windows environments (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`). The framework implements defensive mechanisms across five concentric architectural layers, combining hardware-anchored entropy derivation, sharded PE image integrity verification, low-level exception handling (VEH), indirect system call dispatching, bytecode virtualization via TinyVM 2.0, and a decentralized atomic suspicion state machine.
+`fdebug` (Cargo package `fuckDebug` v0.3.0) is a pure-Rust, Windows x86_64 user-mode security and integrity verification framework. It combines **non-invertible cryptographic secret verification and authenticated payload sealing** (`verification.rs`), **decoupled opt-in environment assessment** (`environment.rs`), and a **five-layer dynamic runtime defense engine** (hardware-anchored entropy, 100%-`.text` sharded PE integrity, Master VEH, indirect syscalls, TinyVM 2.0 indirect-threaded execution, and a 128-shard fail-poison state machine).
 
-Rather than halting process execution with an abrupt crash or error dialogue when analysis tools are detected, `fdebug` employs a fail-poison architecture: detection events silently perturb internal transformation keys, execution tokens, and dynamic cryptographic seeds. Application execution continues, but downstream operations mathematically coupled to these tokens yield corrupted, unusable outputs without exposing discrete failure boundaries.
+Rather than relying on outer anti-debug checks to hide statically embedded secrets or exposing single-byte boolean decision points, `fdebug` enforces a **non-invertible cryptographic capability model**:
+
+1. Verification checks candidate inputs against one-way PBKDF2-HMAC-SHA256 `SecretCommitment` digests (`"fdebug:verify:v1"`).
+2. A valid candidate derives a separate `"fdebug:seal:v1"` `capability_key` inside a `VerifiedCapability`—**never stored anywhere in the binary**.
+3. Runtime `.text` shard integrity (`verify_all_shards_integrity()`), `TinyVM` digest execution (`verify_digest_via_vm`), and clean-state checks are **branchlessly coupled** into `capability_key` derivation so single-byte control-flow patches fail HMAC-SHA256 verification when unsealing protected payloads.
 
 ---
 
 ## Crate Identity and Cargo Import
 
-### Package Identity
-- Cargo Package Name: `fuckDebug`
-- Current Version: `0.3.0`
-- Target Platform: Windows x86_64 (`x86_64-pc-windows-msvc`, `x86_64-pc-windows-gnu`)
-- Edition: Rust 2021
-
-NOTE: The Rust compiler issues a non-fatal naming convention warning during compilation (`warning: crate fuckDebug should have a snake case name`) due to the mixed-case identifier declared in `Cargo.toml`.
-
-### Direct Import
-To reference the crate under its canonical package name:
-
-```toml
-# Cargo.toml
-[dependencies]
-fuckDebug = "0.3.0"
-```
-
-```rust
-use fuckDebug::protector::{
-    init_protector,
-    setup_anti_debug,
-    get_dynamic_seed,
-    get_suspicion_score,
-    Protector,
-    SecureVault,
-    ShieldedExecution,
-};
-use fuckDebug::guarded_value;
-```
+- **Cargo Package Name**: `fuckDebug` (`0.3.0`, Rust Edition 2021)
+- **Target Platform**: Windows x86_64 (`x86_64-pc-windows-msvc`, `x86_64-pc-windows-gnu`)
+- **External Crate Dependencies**: `windows = "0.51"` only (all cryptographic primitives—SHA-256, HMAC-SHA256, PBKDF2-HMAC-SHA256, CTR stream cipher, constant-time comparisons—are pure Rust `std`)
 
 ### Package Aliasing (Recommended)
-To reference the crate using standard lowercase conventions:
 
 ```toml
 # Cargo.toml
@@ -51,304 +28,225 @@ fdebug = { package = "fuckDebug", version = "0.3.0" }
 
 ```rust
 use fdebug::protector::{
-    init_protector,
-    setup_anti_debug,
-    get_dynamic_seed,
-    get_suspicion_score,
-    Protector,
-    SecureVault,
-    ShieldedExecution,
+    assess_environment, get_dynamic_seed, EnvironmentPolicy, Protector,
+    SecretCommitment, StaticSealedPayload, VerificationError,
 };
-use fdebug::guarded_value;
 ```
+
+*(You may also import directly as `fuckDebug::protector::...`; `rustc` emits a benign `non_snake_case` lint unless aliased to `fdebug`.)*
 
 ---
 
-## Protection Philosophy: Fail-Poison Paradigm
+## Static-First Attacker Threat Model
 
-Traditional anti-debugging mechanisms rely on a fail-stop architecture: once a debugger, hook, or environment modification is detected, the process terminates immediately via `ExitProcess`, `abort()`, or an intentional crash. This design exposes distinct control-flow patch points: an analyst can trace execution backward from the termination instruction, locate the conditional branch (`test`/`cmp` followed by `jz`/`jnz`), and invert or replace it with `NOP` instructions to permanently disable the check.
+Developers frequently assume reverse engineers start by attaching x64dbg or WinDbg. In practice, **competent analysts perform 100% static reverse engineering before ever running the binary**:
 
-`fdebug` adopts a fail-poison paradigm:
+1. **PE Section & String Enumeration**: Dumping `.rdata` and `.data` strings around user-facing banners, error messages, and diagnostic symbols to locate verification call sites via cross-references (`xrefs`).
+2. **Immediate Constant & Data Extraction**: Reading fixed masks, lookup tables, and 64-bit immediates directly from `.text` and `.rdata`. If an application checks `candidate ^ MASK == BLOB`, both `MASK` and `BLOB` are present in the binary, allowing instant offline recovery (`candidate = MASK ^ BLOB`).
+3. **Disassembly & Decision-Boundary Analysis**: Identifying naked linear comparisons that collapse into a single boolean register (`sete`, `jz`/`jnz`) and patching 1–2 bytes to force the success branch without knowing any secret.
+4. **Targeted Dynamic Follow-up**: Only after static mapping fails do analysts attach debuggers, hook APIs, or dump runtime memory.
 
-```
-Traditional Fail-Stop Model:
-  Detection Event ---> ExitProcess / Crash ---> Clear Patch Point for Reverse Engineers
+### The 6-Point Static-Analysis Checklist
 
-fdebug Fail-Poison Model:
-  Detection Event ---> Silent Key Mutation ---> Downstream Operations Produce Corrupted Results
-                                           ---> No Immediate Termination or Crash
-                                           ---> Reverse Engineer Cannot Locate Decision Boundary
-```
+Every protected binary built with `fdebug` should pass these six checks (derived from `Phan-tich-fdebug-crackme.pdf`):
 
-When a sensor detects analysis artifacts:
-1. **Silent State Accumulation**: Detection points are dispersed across 128 atomic shards (64 active, 64 decoy) and an irreversible MSB poison latch is set.
-2. **Key Corruption**: Cryptographic tokens, dynamic seeds, and virtual machine keys (`POISON_SEED`, `GLOBAL_ENCRYPTION_KEY`, `GLOBAL_VIRTUAL_MACHINE_KEY`) are mutated using non-involutory transformations.
-3. **Mathematical Coupling**: Downstream business logic, decryptors, and memory vaults derive intermediate results from these tokens. Execution proceeds normally, but produces invalid calculations, garbled strings, or corrupted records, preventing dynamic analysts from isolating the detection trigger through control-flow tracing.
-
----
-
-## Five-Layer Concentric Architecture
-
-The defense engine is structured into five concentric operational layers. Higher layers rely functionally and cryptographically on the invariants enforced by lower layers.
-
-```
-+-----------------------------------------------------------------------------------+
-| Layer 5: Distributed Global State & Silent Corruption                             |
-|   - 128 Atomic Shards (64 Active / 64 Decoy) with XOR Masking & Decoupled Rotation|
-|   - Dynamic 64-Bit Pair Map Evolution & SipHash-2-4 Cryptographic Integrity       |
-|   - Bounded Decoy Noise, Dispersed Scattering & Irreversible MSB Poison Latch     |
-+-----------------------------------------------------------------------------------+
-                                          |
-                                          v
-+-----------------------------------------------------------------------------------+
-| Layer 4: Polymorphic Virtual Execution (TinyVM 2.0)                               |
-|   - 256-Entry Indirect Threading Function Pointer Dispatch Table                  |
-|   - Dynamic Logic-to-Physical (LTP) Permutation with Poison-Reactive Chaos Trap   |
-|   - Rolling-Key Stream Cipher with Salt & Anti-Trace Cycle Watchdog               |
-+-----------------------------------------------------------------------------------+
-                                          |
-                                          v
-+-----------------------------------------------------------------------------------+
-| Layer 3: Memory Stealth, Master VEH & Indirect Syscalls                           |
-|   - 5-Phase Master Vectored Exception Handler (VEH) with 1232-Byte CONTEXT ABI    |
-|   - TEB Stack Bounds Validation (gs:[0x08]/0x10) & RtlVirtualUnwind Walking       |
-|   - Lock-Free Decoy Guard Pages (PAGE_GUARD) & Indirect Syscalls (0x40 Stack)     |
-|   - Lock-Free KUSER_SHARED_DATA Tick Counter Watchdog                             |
-+-----------------------------------------------------------------------------------+
-                                          |
-                                          v
-+-----------------------------------------------------------------------------------+
-| Layer 2: Seed Orchestration & Bijective Key Derivation                            |
-|   - Downward-Diffused Asymmetric 3-Pipeline ARX Shard Recomposition                 |
-|   - Pure Bijective KDF (fmix32) with Golden Ratio Offset (Eliminates f(0) = 0)    |
-|   - 4-Stage Non-Linear u8 Projection (Strict Avalanche Criterion, H ~ 7.998 bits) |
-|   - Lock-Free Atomic Cache with Monotonic Reseeding Epochs                        |
-+-----------------------------------------------------------------------------------+
-                                          |
-                                          v
-+-----------------------------------------------------------------------------------+
-| Layer 1: Hardware & PE Anchoring                                                  |
-|   - CPUID Processor Feature Fingerprinting (Leaves 0, 1, 0x80000000..0x80000004)  |
-|   - Serialized RDTSC Timing Fallback with Monotonic Forward Progression           |
-|   - Sharded PE .text Section Checksumming (1KB Blocks, .text$AAA Inert Anchor)    |
-|   - Early-Bird TLS Callback Execution (.CRT$XLB) Prior to Application Entry Point |
-+-----------------------------------------------------------------------------------+
-```
-
-### Layer Summary
-
-- **Layer 1: Hardware & PE Anchoring (`hardware_entropy.rs`, `pe_integrity.rs`, `anti_debug.rs`, `build.rs`)**
-  Derives execution entropy directly from hardware CPUID leaves and serialized RDTSC counters. Validates PE image integrity by dividing the `.text` section into 1KB blocks, computing sharded checksums verified against compile-time anchors. Hooks early process initialization via a dedicated TLS callback in the `.CRT$XLB` section to sample debug registers (`Dr0` to `Dr7`) and PEB flags (`BeingDebugged`, `NtGlobalFlag`) before `main()` executes.
-
-- **Layer 2: Seed Orchestration & Bijective Key Derivation (`seed_orchestrator.rs`)**
-  Recomposes entropy shards through a downward-diffused asymmetric 3-pipeline ARX function (`hardened_recompose`) designed to break linear XOR cancellation (`Delta ^ Delta = 0`) and algebraic MSB differential cancellations while preserving single-shard bijectivity. Feeds recomposed state into a pure bijective KDF (`fmix32` with a golden ratio offset `0x9E3779B9`) that eliminates zero fixed points (`f(0) != 0`). Projects 32-bit seeds into 8-bit virtual machine keys via a 4-stage non-linear ARX transformation satisfying the Strict Avalanche Criterion (SAC) with Shannon entropy $H \approx 7.998$ bits.
-
-- **Layer 3: Memory Stealth, Master VEH & Indirect Syscalls (`anti_dump.rs`, `enhanced_veh.rs`, `decoy_system.rs`)**
-  Installs a first-priority Vectored Exception Handler (`AddVectoredExceptionHandler(1, ...)`) implementing a 5-phase dispatch pipeline. Validates stack integrity against Thread Environment Block (TEB) limits (`gs:[0x08]` / `gs:[0x10]`) and requires at least two valid frames via `RtlVirtualUnwind`. Deploys lock-free decoy memory regions configured with `PAGE_GUARD` to trap memory dumpers. Executes memory protection transitions (`NtProtectVirtualMemory`) through indirect system calls with a 64-byte 16-byte aligned stack reservation. Employs a lock-free liveness watchdog reading `KUSER_SHARED_DATA` interrupt ticks to detect thread suspension.
-
-- **Layer 4: Polymorphic Virtual Execution (TinyVM 2.0) (`tiny_vm.rs`)**
-  Executes sensitive bytecode sequences without conditional branching statements via a 256-entry indirect function pointer dispatch table. Maps logical opcodes to physical handlers using a Fisher-Yates shuffled Logic-to-Physical (LTP) map. If execution state is corrupted or an unknown opcode is encountered, the VM diverts to a Chaos Trap that synthesizes degraded outputs. Employs a rolling-key XOR stream cipher with position-dependent salting and enforces an anti-trace cycle watchdog (`ANTI_TRACE_CYCLE_THRESHOLD = 2_000_000`) to detect single-stepping.
-
-- **Layer 5: Distributed Global State & Silent Corruption (`global_state.rs`)**
-  Stores threat telemetry across 128 atomic shards (`AtomicU32`) divided into 64 active shards and 64 decoy shards. Partitions shards dynamically using a 64-bit pair map derived from runtime entropy and a monotonic threat counter. Masks values via rotational shifts and random bitmasks, ensuring that an attacker zeroing process memory triggers an aggregate score exceeding 500, tripping a honeytrap score of `0xFFFFFFFF`. Serializes state integrity via SipHash-2-4 hashing with spin-wait CAS synchronization and latches poisoning irreversibly via an MSB bitwise OR.
+1. **No two-sided invertible comparisons**: Never place both operands of `XOR`, `+`, `-`, or linear `ROL`/`ROR` in binary code/data.
+2. **No recoverable secrets in `.rdata`/`.data`**: Store only one-way cryptographic commitments (`SecretCommitment`) and authenticated ciphertexts (`StaticSealedPayload` / `SealedPayload`).
+3. **Non-linear, protected verification path**: Do not isolate verification in a naked linear function while putting obfuscation only in decoy branches.
+4. **No single-byte boolean bypass**: Authorization must yield a cryptographic `VerifiedCapability` needed to derive subkeys or unseal authenticated payloads—not a `bool` gate guarding plaintext logic.
+5. **Targeted self-check coverage**: Hash 100% of `.text` shards (`verify_all_shards_integrity()`) and critical verification ranges (`verify_code_range_integrity()`), folding the integrity digest into capability derivation.
+6. **Dynamic protections coupled to the core**: Anti-debug, `TinyVM`, and `.text` integrity state participate directly in capability-key math while remaining cleanly separated from optional VM/CI checks.
 
 ---
 
-## Quickstart Guide
+## Defense Priority Order (3-Tier Model)
 
-### 1. Configure Dependencies
-Configure `Cargo.toml` with the package alias:
+When designing protected software, apply defenses strictly in this priority order:
 
-```toml
-[dependencies]
-fdebug = { package = "fuckDebug", version = "0.3.0" }
+### Tier 1 — Non-Invertible Secrets & Authenticated Sealing (First)
+- Use `SecretCommitment` with PBKDF2-HMAC-SHA256 (`derive_domain_key`) at **`iterations >= SecretCommitment::MIN_RECOMMENDED_ITERATIONS` (`10_000`)**—or `>= 100_000` for human-memorable passphrases—and **>= 128 bits of secret entropy** (e.g., >= 22 random alphanumeric characters or 32-character CSPRNG keys).
+- Enforce strict domain separation: `"fdebug:verify:v1"` computes `expected_digest` (safe to embed in `.rdata`), whereas `"fdebug:seal:v1"` derives the ephemeral `capability_key` inside `VerifiedCapability` (never stored in the binary).
+- Unseal protected data or derive operational keys only through `VerifiedCapability::unseal_authenticated`, `VerifiedCapability::unseal_static`, or `VerifiedCapability::derive_subkey`. Never store plaintext secrets or two-sided XOR/linear checks.
+
+### Tier 2 — Lifecycle, Binding & Algebraic Coupling (Second)
+- Enable `.text` shard integrity binding (`commitment.integrity_bound = true`, the default in `SecretCommitment::new`) so `verify_all_shards_integrity()` verifies 100% of `.text` shards during `Protector::verify_secret`.
+- Execute digest validation inside rolling-key encrypted `TinyVM` (`verify_digest_via_vm`) and fold `vm_mask | integrity_mask | clean_mask` **branchlessly** into `capability_key` derivation. Patching an `Err(...)` jump still leaves `capability_key` cryptographically corrupted, causing HMAC-SHA256 verification to reject tampered payloads.
+- Replace hardcoded constants with process-specific `expected_clean_token_for_process()` derived from immutable `BASE_SEED`.
+
+### Tier 3 — Obfuscation & Anti-Analysis (Third)
+- Anti-debug probes, Master VEH, decoy functions/guard pages, anti-dump header erasure, and deterministic stream obfuscation (`encrypt_data`/`decrypt_data`) add *dynamic* reverse-engineering friction.
+- **CRITICAL WARNING**: Outer anti-debug, anti-VM, and obfuscation layers **NEVER** protect statically recoverable secrets. If a secret can be computed from `.text`/`.rdata` constants, an analyst will recover it offline in minutes without ever triggering your dynamic defenses.
+
+---
+
+## Environment, VM, and CI Operational Trade-Offs (Opt-In Policy)
+
+`fdebug` strictly separates **credential verification** from **environment/VM/CI/timing detection**:
+
+- **`EnvironmentPolicy::default()` disables all VM, CI, driver, timing, and blocking checks (`false`)**. Standard VMs, cloud runners, Windows Hyper-V / VBS / WSL2 hosts, and CI pipelines (`CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `TF_BUILD`, `JENKINS_URL`, `BUILDKITE`, `CIRCLECI`, `TRAVIS`, `APPVEYOR`, `TEAMCITY_VERSION`) **never** fail credential verification by default.
+- **`assess_environment(policy)`** (and `protector.assess_environment()`) is pure read-only telemetry: it never mutates `SUSPICION_SHARDS`, `POISON_SEED`, or encryption/VM keys.
+- **`Protector::verify_secret(&candidate, &commitment)`** NEVER blocks on VM/CI/hypervisor indicators.
+- **`Protector::verify_secret_with_env_gate(&candidate, &commitment)`** checks `policy.block_on_anomaly && assess_environment().any_anomaly()` deterministically *before* credential verification, returning `Err(VerificationError::EnvironmentBlocked)` without ever conflating it with `Err(VerificationError::InvalidCredential)`.
+
+Enable `EnvironmentPolicy::strict_opt_in()` only for dedicated high-assurance deployments where you explicitly accept false-positive denials on cloud VMs, Hyper-V/WSL2 hosts, or CI runners.
+
+---
+
+## Quickstart: Secure Provisioning & Runtime Verification
+
+### Offline Provisioning (Build / Provisioning Tool — NOT Inside Protected Binary)
+
+Never call `SecretCommitment::from_secret` or `seal_with_secret` with a literal secret inside the protected binary itself. Instead, run an offline provisioning step to generate `const` commitment and ciphertext arrays, and embed only those constants in your protected binary:
+
+```rust
+// Offline provisioning helper (run during release/key provisioning, NOT in shipped binary):
+use fdebug::protector::{seal_with_secret, SecretCommitment};
+
+fn provision_offline() {
+    let secret = b"FDBG-DEMO-CAPA-9X7M-4K2P-8Q5W-3Z6J"; // >=128-bit CSPRNG secret
+    let salt = *b"crackme-salt-v04";
+    let context = *b"crackme-ctx--v04";
+    let nonce = *b"crackme-nonce-04";
+    let aad = b"fdebug:crackme:banner:v1";
+    let commitment = SecretCommitment::from_secret(
+        secret,
+        salt,
+        context,
+        SecretCommitment::MIN_RECOMMENDED_ITERATIONS,
+    );
+    let sealed = seal_with_secret(secret, &commitment, nonce, aad, b"Unlocked protected payload!");
+    println!("expected_digest = {:02X?}", commitment.expected_digest);
+    println!("ciphertext      = {:02X?}", sealed.ciphertext);
+    println!("tag             = {:02X?}", sealed.tag);
+}
 ```
 
-### 2. Implementation Example
-
-The following example demonstrates initializing the protection engine, storing sensitive values inside a memory vault, executing coupled transformations, and querying the atmospheric suspicion score:
+### Protected Binary Runtime Verification
 
 ```rust
 use fdebug::protector::{
-    init_protector,
-    setup_anti_debug,
-    get_dynamic_seed,
-    get_suspicion_score,
-    Protector,
-    SecureVault,
+    get_dynamic_seed, EnvironmentPolicy, Protector, SecretCommitment, StaticSealedPayload,
+    VerificationError,
 };
-use fdebug::guarded_value;
 
-fn main() {
-    // Step 1: Initialize the protection runtime.
-    // setup_anti_debug! executes init_protector() (arming VEH, decoy traps,
-    // and anti-dump routines) and constructs a Protector bound to dynamic entropy.
-    let seed = get_dynamic_seed();
-    let protector = setup_anti_debug!(seed);
+// Embedded precomputed constants ONLY (zero raw secret or XOR key in source/.rdata):
+const COMMITMENT: SecretCommitment = SecretCommitment::new(
+    *b"crackme-salt-v04",
+    *b"crackme-ctx--v04",
+    [/* 32-byte expected_digest from offline provisioning */ 0; 32],
+    SecretCommitment::MIN_RECOMMENDED_ITERATIONS,
+);
 
-    println!("[*] fdebug protection engine active (seed: 0x{:08X})", seed);
+const SEALED_BANNER: StaticSealedPayload<'static> = StaticSealedPayload {
+    nonce: b"crackme-nonce-04",
+    aad: b"fdebug:crackme:banner:v1",
+    ciphertext: &[/* sealed bytes from offline provisioning */],
+    tag: &[/* 32-byte HMAC-SHA256 tag */ 0; 32],
+};
 
-    // Step 2: Encapsulate sensitive credentials inside a SecureVault.
-    // Vault contents cannot be read directly; access requires providing a reference
-    // to the active Protector and an execution closure receiving the dynamic key.
-    let api_key = SecureVault::new(0xABCD_1234_u32);
-
-    api_key.unlock(&protector, |raw_val, key| {
-        // If an analysis tool or debugger is present, 'key' is mutated into an
-        // invalid token, causing derived computations to silently fail downstream.
-        let derived_token = (*raw_val as u64).wrapping_add(key);
-        println!("    Derived security token: 0x{:016X}", derived_token);
-    });
-
-    // Step 3: Inline value protection via guarded_value! macro.
-    // Expands to an enclosed SecureVault transaction returning (val, key).
-    let (data, key) = guarded_value!(1337u64, protector);
-    let final_result = data ^ key;
-    println!("    Guarded expression result: 0x{:X}", final_result);
-
-    // Step 4: Inspect process suspicion score.
-    // Evaluates aggregated threat telemetry across the 128 atomic shards.
-    let score = get_suspicion_score();
-    println!("[*] Current atmospheric suspicion score: {}", score);
-
-    if score >= 100 {
-        println!("[!] Detection threshold reached -- execution poisoned.");
+fn authorize_user(candidate: &[u8], strict_env: bool) {
+    let policy = if strict_env {
+        EnvironmentPolicy::strict_opt_in()
     } else {
-        println!("[+] Operational environment normal.");
+        EnvironmentPolicy::default()
+    };
+    let protector = Protector::new_with_policy(get_dynamic_seed(), policy);
+
+    match protector.verify_secret_with_env_gate(candidate, &COMMITMENT) {
+        Ok(capability) => match capability.unseal_static(&SEALED_BANNER) {
+            Ok(plaintext) => println!("[ACCESS GRANTED] {}", String::from_utf8_lossy(&plaintext)),
+            Err(err) => println!("[ACCESS DENIED] MAC verification failed: {:?}", err),
+        },
+        Err(VerificationError::EnvironmentBlocked) => {
+            println!("[ENVIRONMENT BLOCKED] Opt-in policy rejected VM/CI/timing environment.");
+        }
+        Err(err) => println!("[ACCESS DENIED] {:?}", err),
     }
 }
 ```
+
+### Running the Realigned `crackme` Example
+
+To run `examples/crackme.rs` (which embeds only precomputed `const` `SecretCommitment` and `StaticSealedPayload` bytes—never the raw key), supply the demo key documented here:
+
+```powershell
+cargo build --release --example crackme
+.\target\release\examples\crackme.exe FDBG-DEMO-CAPA-9X7M-4K2P-8Q5W-3Z6J
+# Optional opt-in environment blocking demo:
+.\target\release\examples\crackme.exe FDBG-DEMO-CAPA-9X7M-4K2P-8Q5W-3Z6J --strict-env
+```
+
+---
+
+## Deterministic Stream Obfuscation vs. Authenticated Sealing
+
+- **`Protector::encrypt_data` / `Protector::decrypt_data`** and **`anti_debug::encrypt_data` / `anti_debug::decrypt_data`** use `sha256_ctr_xor` with a **deterministic nonce** derived from domain constants and runtime integrity keys. Repeated calls under identical runtime state reuse the keystream and do **not** authenticate ciphertext. Use them only for length-preserving runtime obfuscation.
+- **`Protector::seal_authenticated` / `Protector::unseal_authenticated`** (per-call nonce + HMAC-SHA256 tag) and **`VerifiedCapability::unseal_authenticated` / `unseal_static`** provide IND-CPA + integrity protection bound to unpoisoned runtime state.
 
 ---
 
 ## Concurrency and Test Execution Constraints
 
-WARNING: All test suites, integration harnesses, and examples that initialize or evaluate `fdebug` MUST be executed in single-threaded test runners:
+All root and `verification_suite` test suites mutate shared process-wide atomics (`SUSPICION_SHARDS`, `POISON_SEED`, `GLOBAL_STATE_INITIALIZED`, `INTEGRITY_LOCK_OWNER`, `DECOY_REGIONS`, `DV_SEQ`). **Always execute tests single-threaded**:
 
 ```powershell
 cargo test -- --test-threads=1
-```
-
-Or for the verification harness:
-
-```powershell
 cargo test --manifest-path verification_suite/Cargo.toml --lib -- --test-threads=1
+cargo test --manifest-path verification_suite/Cargo.toml --test e2e_hardening_suite -- --test-threads=1
 ```
-
-Alternatively, configure the environment variable:
-
-```powershell
-$env:RUST_TEST_THREADS="1"
-cargo test
-```
-
-### Technical Rationale
-The protection engine relies on process-wide, mutable atomic singletons and global synchronization structures:
-- `POISON_SEED`: Global atomic seed mutated upon threat detection.
-- `GLOBAL_STATE_INITIALIZED`: Guard flag for the 128-shard suspicion table.
-- `SUSPICION_SHARDS`: 128 atomic integers (`AtomicU32`) shared across the entire address space.
-- `INTEGRITY_LOCK_OWNER`: Global thread-ID-owned spin-wait CAS lock serializing SipHash-2-4 checksum calculation.
-- `DECOY_REGIONS`: Global array of 8 atomic decoy memory slots registered with `PAGE_GUARD`.
-
-When cargo tests run in default parallel mode (multi-threaded), multiple test functions concurrently access, reset, and mutate these global atomics. This causes cross-test race conditions, torn SipHash validations, and false-positive threat score accumulations, resulting in spurious test failures. Single-threaded execution (`--test-threads=1`) ensures deterministic test isolation.
-
----
-
-## Threat Model and Operational Boundaries
-
-### Capabilities and Mitigations
-`fdebug` provides user-mode anti-analysis defenses designed to resist:
-- User-mode software debuggers (WinDbg user-mode, x64dbg, Visual Studio Debugger, IDA Pro debugger).
-- Automated disassembly and static extraction tools (IDA Pro, Ghidra, Binary Ninja) through TinyVM bytecode virtualization and instruction obfuscation.
-- PE image patching and code injection (checksum verification across 1KB `.text` sections).
-- User-mode API detours and inline hooking (prologue validation, indirect system calls for virtual memory protection).
-- Standard memory dumping utilities (Scylla, Dump-It, ProcDump) via decoy guard pages and user-mode PE header erasure.
-- Memory zeroing or tampering with suspicion state (128-shard active/decoy rotation and dynamic SipHash integrity verification).
-- Interactive single-stepping and instruction tracing via anti-trace cycle watchdogs and serialized RDTSC timing checks.
-
-### Operational Boundaries and Limitations
-`fdebug` operates strictly in user mode (Ring 3) on Windows x86_64. The following threat vectors reside outside the operational boundary of the framework:
-
-1. **Kernel-Mode Debugging and Rootkits (Ring 0)**:
-   Kernel drivers, kernel debuggers (e.g., WinDbg via KDNET), and rootkits operate with supervisor privileges. A kernel debugger can directly read or alter user-mode physical memory, manipulate page tables, or suppress exception delivery without triggering user-mode VEH handlers or PEB inspections.
-
-2. **Hardware-Assisted Hypervisors (Ring -1)**:
-   Virtual machine monitors (VMMs) utilizing Intel VT-x or AMD-V can intercept execution through Extended Page Tables (EPT) and VM-Exit events. A hypervisor can transparently single-step or freeze execution and forge timing counters, bypassing user-mode RDTSC checks.
-
-3. **Direct Memory Access (DMA) Attacks**:
-   Hardware devices capable of bus-mastering DMA over PCIe or Thunderbolt can directly read system memory without CPU intervention, bypassing all software-level integrity checks.
-
-4. **Virtualization Timing Jitter**:
-   On virtualized cloud infrastructure, heavily loaded hosts, or nested VMs, CPU scheduling jitter and hypervisor exits can cause RDTSC timing checks to exceed calibrated thresholds, leading to potential false-positive suspicion accumulation. Applications deployed in high-jitter environments should evaluate timing sensitivity accordingly.
-
-5. **Clean-Run Stealth State & Header Verification**:
-   The internal routine `verify_stealth_state()` validates that memory stealth has applied `erase_critical_headers()` obfuscation (preserving `0x00004550` while obfuscating `AddressOfEntryPoint` and `SizeOfImage`, captured in `STEALTH_BASELINE`) or performed a full DOS + 264-byte `IMAGE_NT_HEADERS64` wipe via `erase_pe_header()`, without triggering false-positive poisoning on pristine post-`init_protector()` runs. Refer to the [Architecture Specification](docs/architecture.md) and [Formal Verification & Defect Remediation Ledger](docs/formal_verification.md) for details.
 
 ---
 
 ## M1–M3 Hardening & Defect Audit Summary
 
-The codebase has undergone end-to-end formal verification and production hardening across all 10 `src/protector/` modules using dual-mode Verus SMT proofs (`8` modules) and live Bolero property-based fuzzing (`102` harnesses across `10` modules, `134` total `verification_suite --lib` tests, plus `142` opaque-box `e2e_hardening_suite` tests):
+The codebase has undergone end-to-end formal verification, production hardening, and static-analysis security realignment across all `src/protector/` modules using dual-mode Verus SMT proofs (`8` modules), live Bolero property-based fuzzing (`10` modules), and opaque-box `e2e_hardening_suite` checks:
 - **M1 (`F1`–`F4`)**: Safe `cpuid_helper` `rbx` preservation and non-zero fallback entropy; atomic CAS `INTEGRITY_TOKEN` evolution and PE header layout validation; universal `forall` ARX non-cancellation and immutable `BASE_SEED` coherence; `IntegrityLockGuard` serialization, pre-init TLS poison retention, and non-involutory MSB-latched poisoning.
 - **M2 (`F5`–`F8`)**: Unaligned-safe TinyVM memory reads, entry key snapshots, `op_call`/`op_ret` call stack, and score-decoupled semantics; overflow-free page alignment, seqlocked `DECOY_REGIONS`, unaligned-safe header obfuscation, and skew-safe KUSER liveness; full-`.text` VEH Phase 1, TEB stack bounds, and atomic DRx verification; 5-step x86-64 decoy prologue decoding.
-- **M3 (`F9`–`F11` & Challenger Remediation)**: `STEALTH_BASELINE`-reconciled `verify_stealth_state()` + full 264-byte `IMAGE_NT_HEADERS64` `erase_pe_header()` parity (`M3-CHAL-01`); `CANONICAL_CLEAN_TOKEN`-coupled `validate_license()` across `Protector` and `anti_debug`; overflow-free `u64` soft-corruption backoff, UTF-8 scalar-safe `String` corruption, `SecureResult::into_inner()` enforcement, and `i64` `ContextualCorruption`/`Corruptible` (`M3-CHAL-03`); full `Dr7 = 0` single-step sanitization (`M3-CHAL-02`), Hull-Dobell `DetectionVector` integrity, unpadded MAD timing, `"Microsoft Hv"` clean-host exemption, and zero clippy/fmt regressions.
-- **M4 Phase 2 Tier 5 Hardening (`GAP-1`–`GAP-12`)**: Lock-free `PENDING_VEH_SUSPICION` + `try_add_suspicion()` & `SYSTEM_LOAD_STATE.try_lock()` eliminating same-thread VEH spin-deadlocks; thread-ID-owned `INTEGRITY_LOCK_OWNER` & `DECOY_WRITE_LOCK_OWNER` with owner-checked release inside `safe_exit_stub()` prior to `ExitThread(0)` and non-blocking `try_add_suspicion(High)` in `decoy_system::add_tamper_suspicion()` (`GAP-8`); odd `DECOY_SEQ` parity repair (`seq.wrapping_add(1)`) inside `release_decoy_write_lock_if_owned_by_current_thread()` prior to clearing `DECOY_WRITE_LOCK_OWNER` (`GAP-9`); `#[unsafe(naked)]` `safe_exit_stub()` Windows x64 ABI stack realignment (`and rsp, -16; sub rsp, 0x20; call safe_exit_inner; ud2`) preventing `0xC0000005` in FLS/TLS SSE callbacks (`GAP-10`); lock-free seqlock + thread-ID-owned `DV_INITIALIZED` / `DV_TOKEN` / `DV_CHECKSUM` / `DV_LOCK_OWNER` / `DV_SEQ` replacing blocking `GLOBAL_DETECTION_VECTOR` `Mutex` with zero heap allocation under `DvWriteGuard` and owner-checked `DV_SEQ` parity repair inside `release_detection_vector_lock_if_owned_by_current_thread()` prior to `ExitThread(0)` (`GAP-11`); downward-diffused bijective `SeedOrchestrator::hardened_recompose` eliminating 100%-probability MSB differential cancellations across `(b ^ 0x8000_0000, h ^ 0x8000_0000, p)` and `(b, h ^ 0x8000_0000, p ^ 0x0004_0000)` with universal Verus non-cancellation/injectivity theorems and sound Release-green `prop_hardened_shard_recomposition_differential_non_cancellation` Bolero coverage (`GAP-12`); `Dr7.GD` (`0x2000`) + anomalous `(Dr7 & !0x400) != 0` detection and `poison_thread_context` `Dr0..3`/`Dr7`/`TF` sanitization; `erase_pe_header_at` & `get_size_of_image_in_pe` multi-region `VirtualQuery` + unaligned PE safety; prior-window `checkpoint_timing_anomaly` evaluation (`n = 5..=8`) & atomic CAS `GOLDEN_MARKER_HASH`; multi-region `VirtualQuery` memory validation in `tiny_vm`; `push imm32; ret` & `mov r64, imm64; call r64` detour detection in `decoy_system`; and case-insensitive `.md` enforcement (`0` new doc files).
+- **M3 (`F9`–`F11` & Challenger Remediation)**: `STEALTH_BASELINE`-reconciled `verify_stealth_state()` + full 264-byte `IMAGE_NT_HEADERS64` `erase_pe_header()` parity (`M3-CHAL-01`); overflow-free `u64` soft-corruption backoff, UTF-8 scalar-safe `String` corruption, `SecureResult::into_inner()` enforcement, and `i64` `ContextualCorruption`/`Corruptible` (`M3-CHAL-03`); full `Dr7 = 0` single-step sanitization (`M3-CHAL-02`), Hull-Dobell `DetectionVector` integrity, unpadded MAD timing, `"Microsoft Hv"` clean-host exemption, and zero clippy/fmt regressions.
+- **M4 Phase 2 Tier 5 Hardening (`GAP-1`–`GAP-12`)**: Lock-free `PENDING_VEH_SUSPICION` + `try_add_suspicion()` & `SYSTEM_LOAD_STATE.try_lock()`; thread-ID-owned `INTEGRITY_LOCK_OWNER`, `DECOY_WRITE_LOCK_OWNER`, and `DV_LOCK_OWNER` with odd-seqlock parity repair in `safe_exit_stub()` prior to `ExitThread(0)` (`GAP-8`, `GAP-9`, `GAP-11`); `#[unsafe(naked)]` `safe_exit_stub()` Windows x64 ABI stack realignment (`GAP-10`); downward-diffused bijective `SeedOrchestrator::hardened_recompose` (`GAP-12`); `Dr7.GD` (`0x2000`) & anomalous `Dr7` detection; multi-region `VirtualQuery` validation; prior-window timing evaluation; and `push imm32; ret` / `mov r64, imm64; call r64` detour detection.
+- **Security Realignment (R1–R4)**: Removed invertible `validate_license` and compile-time `CANONICAL_CLEAN_TOKEN` cancellation; introduced `verification.rs` (`SecretCommitment`, PBKDF2-HMAC-SHA256, domain-separated `"fdebug:verify:v1"` vs `"fdebug:seal:v1"`, `VerifiedCapability`, `SealedPayload`/`StaticSealedPayload`, branchless algebraic capability-key coupling), `environment.rs` (opt-in-off `EnvironmentPolicy`, read-only `assess_environment`, expanded `is_ci_environment`), `verify_all_shards_integrity()` 100%-`.text` coverage, `sha256_ctr_xor` stream upgrades, `DIAGNOSTIC_MODE` release default `false`, `[profile.release]` panic-abort/symbol-stripping, hashed decoy probes, and static-safe `examples/crackme.rs` offline provisioning.
 
-For the full defect tables, remediation options evaluated, legacy pre-fix test divergences, and verification outputs, see [Formal Verification & Defect Remediation Ledger](docs/formal_verification.md).
+For full defect tables, remediation options evaluated, and verification outputs, see [Formal Verification & Defect Remediation Ledger](docs/formal_verification.md).
 
 ---
 
 ## Documentation Index
 
-The `fdebug` documentation suite is organized into five modular technical specifications under the `docs/` directory:
-
 | Document | Primary Scope |
 |---|---|
-| [Architecture Specification](docs/architecture.md) | Exhaustive 5-layer concentric model specification, mathematical derivations, memory layouts (1232-byte CONTEXT, 128 shards), and operational invariants. |
-| [API Reference](docs/api_reference.md) | Authoritative reference for all public Rust exports, including `Protector`, `SecureVault`, `ShieldedExecution`, `setup_anti_debug!`, and `guarded_value!`. |
-| [Integration Guide](docs/integration_guide.md) | Architectural design patterns (Shield, Sentinel, Checksum), real-world implementation samples, and VM opcode extension guidance. |
-| [Build Guide](docs/build_guide.md) | Build script customization (`build.rs`), build-time entropy injection (`FDEBUG_BUILD_SECRET`), toolchain prerequisites, and compilation profiles. |
-| [Formal Verification](docs/formal_verification.md) | Mathematical proof framework, Verus deductive SMT theorems, Bolero property fuzzing harnesses, consolidated M1–M3 defect audit & remediation options, and post-hardening verification results. |
+| [Architecture Specification](docs/architecture.md) | Threat model, 3-tier defense priority, 5-layer runtime engine, non-invertible verification & capability coupling, and opt-in environment policy. |
+| [API Reference](docs/api_reference.md) | Authoritative reference for `verification`, `environment`, `Protector`, `SecretCommitment`, `VerifiedCapability`, `SealedPayload`, `SecureVault`, and macros. |
+| [Integration Guide](docs/integration_guide.md) | Offline provisioning workflow, secure verification patterns, environment/CI trade-offs, examples walkthrough, and test concurrency rules. |
+| [Build Guide](docs/build_guide.md) | Release profile hardening (`panic = "abort"`, `strip = "symbols"`), `DIAGNOSTIC_MODE`, `build.rs` entropy injection, and toolchain setup. |
+| [Formal Verification](docs/formal_verification.md) | Verus deductive SMT theorems, Bolero property harnesses, consolidated M1–M3 & R1–R4 defect audit, and verification results. |
 
 ---
 
 ## Repository Structure
 
-```
+```text
 fdebug/
-|-- Cargo.toml                    # Crate definition (fuckDebug v0.3.0)
+|-- Cargo.toml                    # Crate definition (fuckDebug v0.3.0) + [profile.release] hardening
 |-- build.rs                      # Build-time random seed derivation (Shard 1)
 |-- src/
 |   |-- lib.rs                    # Library root export (pub mod protector)
-|   |-- main.rs                   # Entry point demonstration binary
+|   |-- main.rs                   # Entry point demonstrating SecretCommitment + EnvironmentPolicy
 |   `-- protector/
-|       |-- mod.rs                # Protector, SecureVault, CoupledLogic abstractions
+|       |-- mod.rs                # Protector, SecureVault, CoupledLogic, expected_clean_token_for_process
+|       |-- verification.rs       # SHA-256, HMAC-SHA256, PBKDF2, SecretCommitment, VerifiedCapability
+|       |-- environment.rs        # Decoupled opt-in EnvironmentPolicy & read-only EnvironmentAssessment
 |       |-- seed_orchestrator.rs  # Layer 2: 3-pipeline ARX & pure bijective KDF
 |       |-- hardware_entropy.rs   # Layer 1: CPUID hardware fingerprinting & RDTSC
-|       |-- pe_integrity.rs       # Layer 1: Sharded PE section checksumming
-|       |-- anti_debug.rs         # Layer 1/3: Multi-vector sensors & TLS callback
-|       |-- anti_dump.rs          # Layer 3: Decoy guard pages & indirect syscalls
+|       |-- pe_integrity.rs       # Layer 1: Sharded PE .text checksumming (verify_all_shards_integrity)
+|       |-- anti_debug.rs         # Layer 1/3: Sensors, TLS callback, CTR stream cipher
+|       |-- anti_dump.rs          # Layer 3: Opaque guard pages & indirect syscalls
 |       |-- enhanced_veh.rs       # Layer 3: 5-phase master VEH & stack unwinding
 |       |-- tiny_vm.rs            # Layer 4: Indirect-threaded virtual machine 2.0
-|       |-- global_state.rs       # Layer 5: 128-shard active/decoy suspicion state
-|       `-- decoy_system.rs       # Layer 3: Honeypot functions & canary prologues
-|-- docs/                         # Canonical technical documentation suite
-|   |-- architecture.md           # Concentric 5-layer architectural specification
-|   |-- api_reference.md          # Public API, trait, struct, and macro catalogue
-|   |-- integration_guide.md      # Integration patterns and practical implementation
-|   |-- build_guide.md            # Build system prerequisites and entropy customization
-|   `-- formal_verification.md    # Formal SMT proofs, fuzzing, M1-M3 audit & defect ledger
-|-- examples/                     # Practical integration examples
-|   |-- basic_protection.rs       # Basic initialization and status inspection
-|   |-- guarded_logic.rs          # Corruptible financial calculation pattern
-|   |-- stealth_system.rs         # Memory stealth and indirect syscall sample
-|   `-- custom_vm_op.rs           # VM opcode extension design notes
-`-- verification_suite/           # Standalone verification and test harnesses
-    |-- Cargo.toml                # Verification crate dependencies
-    |-- run_verification.ps1      # PowerShell verification execution script
-    |-- run_verification.bat      # Windows batch verification script
-    |-- src/                      # Verus deductive proofs and Bolero harnesses
-    `-- tests/                    # Integration test binaries and defect regressions
+|       |-- global_state.rs       # Layer 5: 128-shard state & release-default DIAGNOSTIC_MODE=false
+|       `-- decoy_system.rs       # Layer 3: Hashed honeypot functions & canary prologues
+|-- docs/                         # Canonical technical documentation suite (5 files)
+|-- examples/                     # Secure integration examples (incl. realigned crackme.rs)
+`-- verification_suite/           # Standalone Verus + Bolero verification harnesses & E2E tests
 ```
 
 ---

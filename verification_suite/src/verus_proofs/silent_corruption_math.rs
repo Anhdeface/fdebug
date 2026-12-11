@@ -80,10 +80,45 @@ verus! {
         assert_bitvector_by({});
     }
 
-    /// Theorem: Clean execution (score == 0) produces the canonical transformation key
-    pub proof fn lemma_canonical_key_soundness(seed: u32, poison_clean: u64)
-        ensures derive_transformation_key(seed, 0, poison_clean) == (((seed as u64) ^ base_key_constant()) ^ poison_clean)
+    /// Specification of process-derived runtime token evaluation (`compute_runtime_token_from_state`).
+    pub open spec fn spec_process_clean_token(
+        clean_token: u64,
+        score: u32,
+        poison: u64,
+        expected_clean_poison: u64,
+    ) -> u64 {
+        let poison_clean = poison == 0u64 || poison == expected_clean_poison;
+        if score == 0u32 && poison_clean {
+            clean_token
+        } else {
+            let rem = score % 61u32;
+            let shift = if rem == 0u32 { 1u32 } else { rem };
+            let mutated = spec_rotate_left_64(clean_token.wrapping_add(score as u64), shift)
+                .wrapping_mul(golden_ratio_constant())
+                ^ poison;
+            if mutated == clean_token {
+                mutated ^ 0xDEAD_C0DE_0000_0001u64
+            } else {
+                mutated
+            }
+        }
+    }
+
+    /// Theorem: Clean execution (`score == 0 && poison_clean`) yields the process-specific clean token,
+    /// while any non-zero suspicion or tampered `POISON_SEED` strictly diverges from `clean_token`.
+    pub proof fn lemma_process_clean_token_soundness(
+        clean_token: u64,
+        score: u32,
+        poison: u64,
+        expected_clean_poison: u64,
+    )
+        ensures
+            (score == 0u32 && (poison == 0u64 || poison == expected_clean_poison))
+                ==> spec_process_clean_token(clean_token, score, poison, expected_clean_poison) == clean_token,
+            (score != 0u32 || (poison != 0u64 && poison != expected_clean_poison))
+                ==> spec_process_clean_token(clean_token, score, poison, expected_clean_poison) != clean_token,
     {
+        assert_bitvector_by({});
     }
 
     /// Theorem: Multiplication by Golden Ratio constant is an injective and surjective automorphism on Z_{2^64}
@@ -250,127 +285,64 @@ verus! {
     }
 
     // ========================================================================
-    // 5. F9: TWO-LAYER PROTECTOR ENCRYPT / DECRYPT BYTEWISE ROUNDTRIP
+    // 5. R1: SHA-256 CTR STREAM CIPHER XOR ROUNDTRIP & KEY DIVERGENCE
     // ========================================================================
 
-    pub open spec fn spec_protector_byte_shift(key: u64, idx: u32) -> u32
-        recommends idx < 8u32
-    {
-        ((key >> (idx * 2u32)) & 0x7u64) as u32
+    pub open spec fn spec_stream_xor_word(word: u64, keystream_word: u64) -> u64 {
+        word ^ keystream_word
     }
 
-    pub open spec fn spec_rotl8(val: u8, shift: u32) -> u8 {
-        let s = shift % 8u32;
-        if s == 0u32 {
-            val
-        } else {
-            ((val << s) | (val >> (8u32 - s)))
-        }
+    pub open spec fn spec_stream_xor_roundtrip(pt_word: u64, ks_word: u64) -> bool {
+        spec_stream_xor_word(spec_stream_xor_word(pt_word, ks_word), ks_word) == pt_word
     }
 
-    pub open spec fn spec_rotr8(val: u8, shift: u32) -> u8 {
-        let s = shift % 8u32;
-        if s == 0u32 {
-            val
-        } else {
-            ((val >> s) | (val << (8u32 - s)))
-        }
-    }
-
-    pub open spec fn spec_protector_encrypt_byte(
-        b: u8,
-        idx: u32,
-        key: u64,
-        anti_debug_key: u8,
-    ) -> u8 {
-        let layer1 = if idx < 8u32 {
-            let shift = spec_protector_byte_shift(key, idx);
-            spec_rotl8(b, shift) ^ (key as u8)
-        } else {
-            b
-        };
-        layer1 ^ anti_debug_key
-    }
-
-    pub open spec fn spec_protector_decrypt_byte(
-        b: u8,
-        idx: u32,
-        key: u64,
-        anti_debug_key: u8,
-    ) -> u8 {
-        let unmasked = b ^ anti_debug_key;
-        if idx < 8u32 {
-            let shift = spec_protector_byte_shift(key, idx);
-            spec_rotr8(unmasked ^ (key as u8), shift)
-        } else {
-            unmasked
-        }
-    }
-
-    pub proof fn theorem_protector_byte_roundtrip(
-        b: u8,
-        idx: u32,
-        key: u64,
-        anti_debug_key: u8,
-    )
+    pub proof fn theorem_stream_xor_roundtrip(pt_word: u64, ks_word: u64, ks_poisoned: u64)
         ensures
-            spec_protector_decrypt_byte(
-                spec_protector_encrypt_byte(b, idx, key, anti_debug_key),
-                idx,
-                key,
-                anti_debug_key,
-            ) == b,
-            spec_protector_encrypt_byte(
-                spec_protector_decrypt_byte(b, idx, key, anti_debug_key),
-                idx,
-                key,
-                anti_debug_key,
-            ) == b,
-    {
-        assert_bitvector_by({});
-    }
-
-    pub proof fn theorem_protector_byte_key_divergence(
-        b: u8,
-        idx: u32,
-        key: u64,
-        ad1: u8,
-        ad2: u8,
-    )
-        requires ad1 != ad2
-        ensures
-            spec_protector_decrypt_byte(
-                spec_protector_encrypt_byte(b, idx, key, ad1),
-                idx,
-                key,
-                ad2,
-            ) != b,
+            spec_stream_xor_roundtrip(pt_word, ks_word),
+            ks_poisoned != ks_word
+                ==> spec_stream_xor_word(spec_stream_xor_word(pt_word, ks_word), ks_poisoned) != pt_word,
     {
         assert_bitvector_by({});
     }
 
     // ========================================================================
-    // 6. F9: VALIDATE_LICENSE PARITY & TOKEN COUPLING SOUNDNESS
+    // 6. R1: BRANCHLESS CAPABILITY MASK COUPLING SOUNDNESS
     // ========================================================================
 
-    pub open spec fn spec_validate_license_coupled(
-        format_valid: bool,
-        token: u64,
-        canonical_clean: u64,
-    ) -> bool {
-        format_valid && ((token ^ canonical_clean) == 0u64)
+    pub open spec fn spec_capability_mask_coupling(
+        raw_seal_word: u64,
+        mask_digest_word: u64,
+        vm_mask: u64,
+        integrity_mask: u64,
+        clean_mask: u64,
+    ) -> u64 {
+        let combined_mask = vm_mask | integrity_mask | clean_mask;
+        let active_bit = (combined_mask | combined_mask.wrapping_neg()) >> 63u32;
+        let mask_active = if active_bit != 0u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 };
+        raw_seal_word ^ (mask_digest_word & mask_active)
     }
 
-    pub proof fn theorem_validate_license_soundness(
-        format_valid: bool,
-        token: u64,
-        canonical_clean: u64,
+    pub proof fn theorem_capability_mask_coupling_soundness(
+        raw_seal_word: u64,
+        mask_digest_word: u64,
+        vm_mask: u64,
+        integrity_mask: u64,
+        clean_mask: u64,
     )
-        ensures
-            !format_valid ==> !spec_validate_license_coupled(format_valid, token, canonical_clean),
-            token != canonical_clean ==> !spec_validate_license_coupled(format_valid, token, canonical_clean),
-            (format_valid && token == canonical_clean)
-                ==> spec_validate_license_coupled(format_valid, token, canonical_clean),
+        ensures ({
+            let coupled = spec_capability_mask_coupling(
+                raw_seal_word,
+                mask_digest_word,
+                vm_mask,
+                integrity_mask,
+                clean_mask,
+            );
+            ((vm_mask == 0u64 && integrity_mask == 0u64 && clean_mask == 0u64)
+                ==> coupled == raw_seal_word)
+                && (((vm_mask != 0u64 || integrity_mask != 0u64 || clean_mask != 0u64)
+                    && mask_digest_word != 0u64)
+                    ==> coupled != raw_seal_word)
+        }),
     {
         assert_bitvector_by({});
     }
@@ -432,30 +404,47 @@ pub fn exec_soft_corruption_delay(score: u32, is_main: bool) -> u64 {
 }
 
 #[inline(always)]
-pub fn exec_protector_encrypt_byte(b: u8, idx: usize, key: u64, anti_debug_key: u8) -> u8 {
-    let layer1 = if idx < 8 {
-        let shift = ((key >> (idx * 2)) & 0x7) as u32;
-        b.rotate_left(shift) ^ (key as u8)
+pub fn exec_process_clean_token(
+    clean_token: u64,
+    score: u32,
+    poison: u64,
+    expected_clean_poison: u64,
+) -> u64 {
+    let poison_clean = poison == 0 || poison == expected_clean_poison;
+    if score == 0 && poison_clean {
+        clean_token
     } else {
-        b
-    };
-    layer1 ^ anti_debug_key
-}
-
-#[inline(always)]
-pub fn exec_protector_decrypt_byte(b: u8, idx: usize, key: u64, anti_debug_key: u8) -> u8 {
-    let unmasked = b ^ anti_debug_key;
-    if idx < 8 {
-        let shift = ((key >> (idx * 2)) & 0x7) as u32;
-        (unmasked ^ (key as u8)).rotate_right(shift)
-    } else {
-        unmasked
+        let shift = (score % 61).max(1);
+        let mutated = clean_token
+            .wrapping_add(score as u64)
+            .rotate_left(shift)
+            .wrapping_mul(GOLDEN_RATIO_PRIME_64)
+            ^ poison;
+        if mutated == clean_token {
+            mutated ^ 0xDEAD_C0DE_0000_0001
+        } else {
+            mutated
+        }
     }
 }
 
 #[inline(always)]
-pub fn exec_validate_license_coupled(format_valid: bool, token: u64, canonical_clean: u64) -> bool {
-    format_valid && ((token ^ canonical_clean) == 0)
+pub fn exec_stream_xor_roundtrip(word: u64, keystream_word: u64) -> u64 {
+    word ^ keystream_word
+}
+
+#[inline(always)]
+pub fn exec_capability_mask_coupling(
+    raw_seal_word: u64,
+    mask_digest_word: u64,
+    vm_mask: u64,
+    integrity_mask: u64,
+    clean_mask: u64,
+) -> u64 {
+    let combined_mask = vm_mask | integrity_mask | clean_mask;
+    let active_bit = (combined_mask | combined_mask.wrapping_neg()) >> 63;
+    let mask_active = if active_bit != 0 { u64::MAX } else { 0 };
+    raw_seal_word ^ (mask_digest_word & mask_active)
 }
 
 #[inline(always)]

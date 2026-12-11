@@ -14,10 +14,19 @@ mod hardware_entropy;
 #[cfg(target_os = "windows")]
 pub mod pe_integrity;
 
+pub mod environment;
 pub mod seed_orchestrator;
+pub mod verification;
 
 // Re-export seed reconstruction functions for all platforms
 pub use crate::protector::seed_orchestrator::{get_dynamic_seed, get_dynamic_seed_u8};
+pub use environment::{
+    assess_environment, is_ci_environment, EnvironmentAssessment, EnvironmentPolicy,
+};
+pub use verification::{
+    seal_with_secret, SealedPayload, SecretCommitment, StaticSealedPayload, VerificationError,
+    VerifiedCapability,
+};
 
 #[cfg(target_os = "windows")]
 pub mod anti_debug;
@@ -243,16 +252,132 @@ pub fn init_protector() {}
 // HIDDEN PE HEADER VERIFICATION MOVED TO PROTECTOR IMPL
 // ============================================================================
 
+/// Derives the process-specific clean execution token from immutable `BASE_SEED`
+/// via non-cancelling ARX + SplitMix64 mixing. Invariant across `reseed_with_token`
+/// and free of any compile-time constant cancellation.
+pub fn expected_clean_token_for_process() -> u64 {
+    let base_seed = seed_orchestrator::get_base_seed();
+    let k = seed_orchestrator::SeedOrchestrator::pure_bijective_kdf(base_seed);
+    let folded = seed_orchestrator::SeedOrchestrator::arx_fold_token64(
+        (k as u64) | ((base_seed as u64) << 32),
+        seed_orchestrator::DOMAIN_INTEGRITY,
+    );
+    let mut x = ((folded as u64) << 32) | (k as u64);
+    x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    if x == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        x
+    }
+}
+
+pub(crate) fn compute_runtime_token_from_state(score: u32, poison: u64) -> u64 {
+    let base_seed = seed_orchestrator::get_base_seed();
+    let expected_clean_poison = (base_seed as u64) ^ 0xCAFE_BABE_1337_BEEF;
+    let poison_clean = poison == 0 || poison == expected_clean_poison;
+    let clean_token = expected_clean_token_for_process();
+    if score == 0 && poison_clean {
+        clean_token
+    } else {
+        let shift = (score % 61).max(1);
+        let mutated = clean_token
+            .wrapping_add(score as u64)
+            .rotate_left(shift)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ poison;
+        if mutated == clean_token {
+            mutated ^ 0xDEAD_C0DE_0000_0001
+        } else {
+            mutated
+        }
+    }
+}
+
+#[inline]
+fn protector_stream_nonce() -> [u8; 16] {
+    let h = verification::sha256(b"fdebug:protector-stream-nonce:v1");
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&h[..16]);
+    nonce
+}
+
+#[inline]
+fn next_fresh_seal_nonce() -> [u8; 16] {
+    static NONCE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let cpu_ent = {
+        #[cfg(target_os = "windows")]
+        {
+            anti_debug::get_cpu_entropy() as u64
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            get_cpu_entropy() as u64
+        }
+    };
+    let time_ent = {
+        #[cfg(target_os = "windows")]
+        {
+            unsafe { anti_dump::read_kuser_time_lock_free(0x7FFE0014) }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0)
+        }
+    };
+    let mut material = [0u8; 24];
+    material[..8].copy_from_slice(&cpu_ent.to_le_bytes());
+    material[8..16].copy_from_slice(&time_ent.to_le_bytes());
+    material[16..24].copy_from_slice(&seq.to_le_bytes());
+    let digest = verification::sha256(&material);
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&digest[..16]);
+    nonce
+}
+
 #[cfg(not(target_os = "windows"))]
 pub struct Protector {
     _seed: u32,
+    policy: EnvironmentPolicy,
 }
 
 #[cfg(not(target_os = "windows"))]
 impl Protector {
     pub fn new(seed: u32) -> Self {
+        Self::new_with_policy(seed, EnvironmentPolicy::default())
+    }
+
+    pub fn new_with_policy(seed: u32, policy: EnvironmentPolicy) -> Self {
         init_protector();
-        Protector { _seed: seed }
+        Protector {
+            _seed: seed,
+            policy,
+        }
+    }
+
+    pub fn policy(&self) -> EnvironmentPolicy {
+        self.policy
+    }
+
+    pub fn assess_environment(&self) -> EnvironmentAssessment {
+        environment::assess_environment(self.policy)
+    }
+
+    pub fn expected_clean_token(&self) -> u64 {
+        expected_clean_token_for_process()
+    }
+
+    pub fn is_clean_token(&self, token: u64) -> bool {
+        verification::constant_time_eq(
+            &token.to_le_bytes(),
+            &expected_clean_token_for_process().to_le_bytes(),
+        )
     }
 
     /// Guarded execution function that combines security checks with business logic
@@ -261,10 +386,7 @@ impl Protector {
     where
         F: FnOnce(u64) -> T,
     {
-        // On non-Windows, always generate a valid token since there's no debugging detection
-        let token = self._seed as u64 ^ 0x12345678; // Valid token based on seed
-
-        // Execute the operation with the security token
+        let token = expected_clean_token_for_process();
         operation(token)
     }
 
@@ -280,24 +402,90 @@ impl Protector {
         }
     }
 
+    fn derive_stream_key(&self, transformation_key: u64, domain: &[u8]) -> [u8; 32] {
+        let mut msg = [0u8; 18];
+        msg[..8].copy_from_slice(&transformation_key.to_le_bytes());
+        msg[8..16].copy_from_slice(&(seed_orchestrator::get_base_seed() as u64).to_le_bytes());
+        msg[16] = 0x42;
+        msg[17] = 0x42;
+        verification::hmac_sha256(&msg, domain)
+    }
+
     pub fn encrypt_data(&self, plaintext: &[u8]) -> Vec<u8> {
-        // On non-Windows, return data unchanged
-        // Use guarded execution for consistency
-        self.run_guarded(|_token| plaintext.to_vec())
+        self.run_secure(&SecureVault::new(plaintext), |data, key| {
+            let stream_key = self.derive_stream_key(key, b"fdebug:protector-stream-key:v1");
+            let nonce = protector_stream_nonce();
+            verification::sha256_ctr_xor(&stream_key, &nonce, data)
+        })
     }
 
     pub fn decrypt_data(&self, ciphertext: &[u8]) -> Vec<u8> {
-        // On non-Windows, return data unchanged
-        // Use guarded execution for consistency
-        self.run_guarded(|_token| ciphertext.to_vec())
+        self.run_secure(&SecureVault::new(ciphertext), |data, key| {
+            let stream_key = self.derive_stream_key(key, b"fdebug:protector-stream-key:v1");
+            let nonce = protector_stream_nonce();
+            verification::sha256_ctr_xor(&stream_key, &nonce, data)
+        })
     }
 
-    pub fn validate_license(&self, license_key: &str) -> bool {
-        // On non-Windows, return true for valid format
-        // Use guarded execution for consistency
-        self.run_guarded(|_token| {
-            license_key.len() == 32 && license_key.chars().all(|c| c.is_ascii_alphanumeric())
+    pub fn seal_authenticated(&self, aad: &[u8], plaintext: &[u8]) -> SealedPayload {
+        self.run_secure(&SecureVault::new(plaintext), |data, key| {
+            let seal_key = self.derive_stream_key(key, b"fdebug:protector-auth-seal:v1");
+            let nonce = next_fresh_seal_nonce();
+            let ciphertext = verification::sha256_ctr_xor(&seal_key, &nonce, data);
+            let tag = verification::compute_aead_tag(&seal_key, &nonce, aad, &ciphertext);
+            SealedPayload {
+                nonce,
+                aad: aad.to_vec(),
+                ciphertext,
+                tag,
+            }
         })
+    }
+
+    pub fn unseal_authenticated(
+        &self,
+        sealed: &SealedPayload,
+    ) -> Result<Vec<u8>, VerificationError> {
+        self.run_secure(&SecureVault::new(sealed), |payload, key| {
+            let seal_key = self.derive_stream_key(key, b"fdebug:protector-auth-seal:v1");
+            let expected_tag = verification::compute_aead_tag(
+                &seal_key,
+                &payload.nonce,
+                &payload.aad,
+                &payload.ciphertext,
+            );
+            if !verification::constant_time_eq_32(&expected_tag, &payload.tag) {
+                return Err(VerificationError::InvalidCredential);
+            }
+            Ok(verification::sha256_ctr_xor(
+                &seal_key,
+                &payload.nonce,
+                &payload.ciphertext,
+            ))
+        })
+    }
+
+    pub fn verify_secret(
+        &self,
+        candidate: &[u8],
+        commitment: &SecretCommitment,
+    ) -> Result<VerifiedCapability, VerificationError> {
+        verification::verify_commitment_coupled(
+            candidate,
+            commitment,
+            self.policy.enable_timing_checks,
+        )
+    }
+
+    pub fn verify_secret_with_env_gate(
+        &self,
+        candidate: &[u8],
+        commitment: &SecretCommitment,
+    ) -> Result<VerifiedCapability, VerificationError> {
+        if self.policy.block_on_anomaly && self.assess_environment().any_anomaly() {
+            return Err(VerificationError::EnvironmentBlocked);
+        }
+        self.verify_secret(candidate, commitment)
     }
 }
 
@@ -307,7 +495,7 @@ impl<T> ShieldedExecution<T> for Protector {
     where
         F: FnOnce(&T, u64) -> R,
     {
-        std::hint::black_box(f(&vault.inner, CANONICAL_CLEAN_TOKEN))
+        std::hint::black_box(f(&vault.inner, expected_clean_token_for_process()))
     }
 }
 
@@ -320,7 +508,7 @@ where
     where
         F: FnOnce(u64) -> T,
     {
-        let default_token = CANONICAL_CLEAN_TOKEN;
+        let default_token = expected_clean_token_for_process();
         let result = operation(default_token);
         result.corrupt_if_needed(default_token)
     }
@@ -329,11 +517,16 @@ where
 #[cfg(target_os = "windows")]
 pub struct Protector {
     _seed: u32,
+    policy: EnvironmentPolicy,
 }
 
 #[cfg(target_os = "windows")]
 impl Protector {
     pub fn new(seed: u32) -> Self {
+        Self::new_with_policy(seed, EnvironmentPolicy::default())
+    }
+
+    pub fn new_with_policy(seed: u32, policy: EnvironmentPolicy) -> Self {
         // Ensure core protection is initialized (VEH, Traps, etc.)
         init_protector();
 
@@ -347,8 +540,31 @@ impl Protector {
             anti_debug::initialize_veh_protection();
         });
 
-        Protector { _seed: seed }
+        Protector {
+            _seed: seed,
+            policy,
+        }
     }
+
+    pub fn policy(&self) -> EnvironmentPolicy {
+        self.policy
+    }
+
+    pub fn assess_environment(&self) -> EnvironmentAssessment {
+        environment::assess_environment(self.policy)
+    }
+
+    pub fn expected_clean_token(&self) -> u64 {
+        expected_clean_token_for_process()
+    }
+
+    pub fn is_clean_token(&self, token: u64) -> bool {
+        verification::constant_time_eq(
+            &token.to_le_bytes(),
+            &expected_clean_token_for_process().to_le_bytes(),
+        )
+    }
+
     // github.com/anhdeface
     // Silent Heartbeat: Triggers suspicion if regular execution flow is interrupted
     fn heartbeat(&self) {
@@ -357,8 +573,10 @@ impl Protector {
 
         let count = CALL_COUNT.fetch_add(1, Ordering::SeqCst);
         if count.is_multiple_of(10) {
-            // Periodic deep check during heartbeats
-            anti_debug::checkpoint_timing_anomaly();
+            if self.policy.enable_timing_checks {
+                // Opt-in timing check during heartbeats
+                anti_debug::checkpoint_timing_anomaly();
+            }
 
             // Monitor decoy functions for patching
             decoy_system::watchdog_check_decoys();
@@ -366,50 +584,106 @@ impl Protector {
             // Refresh watchdog timestamp to prevent heartbeat starvation (FLAW-05)
             pe_integrity::heartbeat_check(count as u32);
 
-            // DIRECT SYSCALL WATCHDOG (Liveness Check)
-            // Checks if the thread was suspended by a debugger
-            unsafe {
-                anti_dump::check_system_liveness_via_kuser();
+            if self.policy.enable_timing_checks {
+                // Opt-in direct syscall liveness check
+                unsafe {
+                    anti_dump::check_system_liveness_via_kuser();
+                }
             }
         }
     }
 
+    fn derive_stream_key(&self, transformation_key: u64, domain: &[u8]) -> [u8; 32] {
+        let mut msg = [0u8; 18];
+        msg[..8].copy_from_slice(&transformation_key.to_le_bytes());
+        msg[8..16].copy_from_slice(&(seed_orchestrator::get_base_seed() as u64).to_le_bytes());
+        msg[16] = anti_debug::compute_encryption_key();
+        msg[17] = anti_debug::compute_vm_key();
+        verification::hmac_sha256(&msg, domain)
+    }
+
     pub fn encrypt_data(&self, plaintext: &[u8]) -> Vec<u8> {
-        // Enforce secure execution for encryption
-        self.run_secure(&SecureVault::new(plaintext.to_vec()), |data, key| {
-            let mut result = data.clone();
-            if !result.is_empty() {
-                for i in 0..std::cmp::min(8, result.len()) {
-                    let shift = ((key >> (i * 2)) & 0x7) as u32;
-                    result[i] = result[i].rotate_left(shift) ^ (key as u8);
-                }
-            }
-            anti_debug::encrypt_data(&result)
+        self.run_secure(&SecureVault::new(plaintext), |data, key| {
+            let stream_key = self.derive_stream_key(key, b"fdebug:protector-stream-key:v1");
+            let nonce = protector_stream_nonce();
+            verification::sha256_ctr_xor(&stream_key, &nonce, data)
         })
     }
 
     pub fn decrypt_data(&self, ciphertext: &[u8]) -> Vec<u8> {
-        // Enforce secure execution for decryption
-        self.run_secure(&SecureVault::new(ciphertext.to_vec()), |data, key| {
-            let mut result = anti_debug::decrypt_data(data);
-            if !result.is_empty() {
-                for i in 0..std::cmp::min(8, result.len()) {
-                    let shift = ((key >> (i * 2)) & 0x7) as u32;
-                    result[i] = (result[i] ^ (key as u8)).rotate_right(shift);
-                }
-            }
-            result
+        self.run_secure(&SecureVault::new(ciphertext), |data, key| {
+            let stream_key = self.derive_stream_key(key, b"fdebug:protector-stream-key:v1");
+            let nonce = protector_stream_nonce();
+            verification::sha256_ctr_xor(&stream_key, &nonce, data)
         })
     }
 
-    pub fn validate_license(&self, license_key: &str) -> bool {
-        // Enforce secure execution for license validation
-        self.run_secure(&SecureVault::new(license_key), |key, token| {
-            let base_result = anti_debug::validate_license(key);
-            // Couple base_result mathematically with exact canonical clean token
-            let token_clean = (token ^ CANONICAL_CLEAN_TOKEN) == 0;
-            base_result && token_clean
+    pub fn seal_authenticated(&self, aad: &[u8], plaintext: &[u8]) -> SealedPayload {
+        self.run_secure(&SecureVault::new(plaintext), |data, key| {
+            let seal_key = self.derive_stream_key(key, b"fdebug:protector-auth-seal:v1");
+            let nonce = next_fresh_seal_nonce();
+            let ciphertext = verification::sha256_ctr_xor(&seal_key, &nonce, data);
+            let tag = verification::compute_aead_tag(&seal_key, &nonce, aad, &ciphertext);
+            SealedPayload {
+                nonce,
+                aad: aad.to_vec(),
+                ciphertext,
+                tag,
+            }
         })
+    }
+
+    pub fn unseal_authenticated(
+        &self,
+        sealed: &SealedPayload,
+    ) -> Result<Vec<u8>, VerificationError> {
+        self.run_secure(&SecureVault::new(sealed), |payload, key| {
+            let seal_key = self.derive_stream_key(key, b"fdebug:protector-auth-seal:v1");
+            let expected_tag = verification::compute_aead_tag(
+                &seal_key,
+                &payload.nonce,
+                &payload.aad,
+                &payload.ciphertext,
+            );
+            if !verification::constant_time_eq_32(&expected_tag, &payload.tag) {
+                if tiny_vm::is_environment_poisoned() || global_state::get_suspicion_score() > 0 {
+                    return Err(VerificationError::RuntimeStatePoisoned);
+                }
+                return Err(VerificationError::InvalidCredential);
+            }
+            Ok(verification::sha256_ctr_xor(
+                &seal_key,
+                &payload.nonce,
+                &payload.ciphertext,
+            ))
+        })
+    }
+
+    /// Non-invertible secret verification coupled to TinyVM, PE `.text` shard integrity,
+    /// and runtime clean-state checks. Never triggers VM/CI/hypervisor blocking.
+    pub fn verify_secret(
+        &self,
+        candidate: &[u8],
+        commitment: &SecretCommitment,
+    ) -> Result<VerifiedCapability, VerificationError> {
+        verification::verify_commitment_coupled(
+            candidate,
+            commitment,
+            self.policy.enable_timing_checks,
+        )
+    }
+
+    /// Opt-in environment-gated secret verification. Evaluates `EnvironmentBlocked`
+    /// deterministically before credential verification when `policy.block_on_anomaly` is `true`.
+    pub fn verify_secret_with_env_gate(
+        &self,
+        candidate: &[u8],
+        commitment: &SecretCommitment,
+    ) -> Result<VerifiedCapability, VerificationError> {
+        if self.policy.block_on_anomaly && self.assess_environment().any_anomaly() {
+            return Err(VerificationError::EnvironmentBlocked);
+        }
+        self.verify_secret(candidate, commitment)
     }
 
     pub fn get_detection_details(&self) -> global_state::DetectionDetails {
@@ -546,22 +820,7 @@ impl<T> ShieldedExecution<T> for Protector {
         // This key is strictly dependent on the environment being clean.
         let score = global_state::get_suspicion_score();
         let poison = global_state::POISON_SEED.load(Ordering::SeqCst);
-
-        // Theoretical base key derived from runtime-reconstructed seed
-        let mut transformation_key =
-            (seed_orchestrator::get_dynamic_seed() as u64) ^ 0x61C8864680B583EB;
-
-        // Mathematical corruption: If score > 0, the key is structurally altered.
-        // We use wrapping arithmetic and non-linear rotations to ensure silent failure.
-        if score > 0 {
-            transformation_key = transformation_key
-                .wrapping_add(score as u64)
-                .rotate_left(score % 61)
-                .wrapping_mul(0x9E3779B97F4A7C15); // Golden ratio constant for mixing
-        }
-
-        // Apply Poison Seed contamination (modified by early-bird TLS callback if debugged)
-        transformation_key ^= poison;
+        let transformation_key = compute_runtime_token_from_state(score, poison);
 
         // Force compiler to keep the check via black_box
         std::hint::black_box(f(&vault.inner, transformation_key))
@@ -821,10 +1080,6 @@ where
     }
 }
 
-/// Canonical clean transformation key derived from clean dynamic seed and unpoisoned environment:
-/// Key = (DYNAMIC_SEED ^ 0x61C8864680B583EB) ^ (DYNAMIC_SEED ^ 0xCAFEBABE1337BEEF) = 0xAB363CF893823D04
-pub const CANONICAL_CLEAN_TOKEN: u64 = 0xAB363CF893823D04;
-
 /// Trait for types that can be silently corrupted based on protector state
 pub trait Corruptible {
     fn corrupt_if_needed(self, token: u64) -> Self;
@@ -861,7 +1116,7 @@ impl Corruptible for String {
         apply_soft_corruption(score);
 
         // Apply Hard Corruption if score > 100 or token indicates tampering/corruption
-        if score > 100 || (token ^ CANONICAL_CLEAN_TOKEN) != 0 {
+        if score > 100 || token != expected_clean_token_for_process() {
             corrupt_string_at_selector(self, token)
         } else {
             self // Return unmodified if no hard corruption needed
@@ -877,11 +1132,13 @@ impl Corruptible for Vec<u8> {
         apply_soft_corruption(score);
 
         // Apply Hard Corruption
-        if score > 100 || (token ^ CANONICAL_CLEAN_TOKEN) != 0 {
+        if score > 100 || token != expected_clean_token_for_process() {
             let mut vec = self;
             if !vec.is_empty() {
                 let idx = (token % vec.len() as u64) as usize;
-                vec[idx] = vec[idx].wrapping_add(1); // Flip a bit
+                if let Some(slot) = vec.get_mut(idx) {
+                    *slot = slot.wrapping_add(1); // Flip a bit
+                }
             }
             vec
         } else {
@@ -898,7 +1155,7 @@ impl Corruptible for bool {
         apply_soft_corruption(score);
 
         // Apply Hard Corruption
-        if score > 100 || (token ^ CANONICAL_CLEAN_TOKEN) != 0 {
+        if score > 100 || token != expected_clean_token_for_process() {
             !self // Flip the boolean value
         } else {
             self
@@ -914,7 +1171,7 @@ impl Corruptible for u32 {
         apply_soft_corruption(score);
 
         // Apply Hard Corruption
-        if score > 100 || (token ^ CANONICAL_CLEAN_TOKEN) != 0 {
+        if score > 100 || token != expected_clean_token_for_process() {
             let delta = if (token as u32) == 0 { 1 } else { token as u32 };
             self.wrapping_add(delta) // Add some entropy from token
         } else {
@@ -931,7 +1188,7 @@ impl Corruptible for i64 {
         apply_soft_corruption(score);
 
         // Apply Hard Corruption
-        if score > 100 || (token ^ CANONICAL_CLEAN_TOKEN) != 0 {
+        if score > 100 || token != expected_clean_token_for_process() {
             let delta = if (token as i64) == 0 { 1 } else { token as i64 };
             self.wrapping_add(delta)
         } else {
@@ -948,7 +1205,7 @@ impl Corruptible for f64 {
         apply_soft_corruption(score);
 
         // Apply Hard Corruption
-        if score > 100 || (token ^ CANONICAL_CLEAN_TOKEN) != 0 {
+        if score > 100 || token != expected_clean_token_for_process() {
             self * (1.0 + (token as f64 * 0.0001)) // Small multiplication factor
         } else {
             self
@@ -1007,5 +1264,67 @@ mod tests {
         let details = protector.get_detection_details();
         // Score is either within bounded normal range [0, 500] or honeytrap u32::MAX
         assert!(details.score <= 500 || details.score == u32::MAX);
+    }
+
+    #[test]
+    fn test_clean_token_invariant_and_stream_roundtrip() {
+        let protector = Protector::new(12345);
+        assert_eq!(protector.policy(), EnvironmentPolicy::default());
+        assert_eq!(
+            protector.expected_clean_token(),
+            expected_clean_token_for_process()
+        );
+        assert!(protector.is_clean_token(expected_clean_token_for_process()));
+        assert!(!protector.is_clean_token(expected_clean_token_for_process() ^ 1));
+
+        let pt = b"Confidential telemetry payload 0123456789";
+        let ct = protector.encrypt_data(pt);
+        assert_eq!(ct.len(), pt.len());
+        assert_ne!(ct, pt);
+        assert_eq!(protector.decrypt_data(&ct), pt);
+
+        let sealed = protector.seal_authenticated(b"aad:v1", pt);
+        let unsealed = protector.unseal_authenticated(&sealed);
+        assert_eq!(unsealed.as_deref(), Ok(pt.as_slice()));
+    }
+
+    #[test]
+    fn test_verify_secret_and_opt_in_ci_policy() {
+        let prev_ci = std::env::var("CI").ok();
+        std::env::set_var("CI", "true");
+
+        let protector = Protector::new(999);
+        let salt = *b"mod-test-salt-01";
+        let ctx = *b"mod-test-ctx--01";
+        let secret = b"high-entropy-secret-demo-32chars";
+        let commitment = SecretCommitment::from_secret(secret, salt, ctx, 32);
+        let sealed = seal_with_secret(secret, &commitment, *b"nonce-1234567890", b"aad", b"ok");
+
+        // Default policy does NOT block CI/VM
+        let cap_res = protector.verify_secret_with_env_gate(secret, &commitment);
+        assert!(cap_res.is_ok());
+        if let Ok(cap) = cap_res {
+            assert_eq!(
+                cap.unseal_authenticated(&sealed).as_deref(),
+                Ok(b"ok".as_slice())
+            );
+        }
+
+        // Strict opt-in blocks CI before credential check
+        let strict = Protector::new_with_policy(999, EnvironmentPolicy::strict_opt_in());
+        assert!(matches!(
+            strict.verify_secret_with_env_gate(b"wrong-key", &commitment),
+            Err(VerificationError::EnvironmentBlocked)
+        ));
+        // verify_secret itself still never blocks on CI
+        assert!(matches!(
+            strict.verify_secret(b"wrong-key", &commitment),
+            Err(VerificationError::InvalidCredential)
+        ));
+
+        match prev_ci {
+            Some(v) => std::env::set_var("CI", v),
+            None => std::env::remove_var("CI"),
+        }
     }
 }

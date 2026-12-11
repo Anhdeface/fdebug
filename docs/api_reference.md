@@ -10,588 +10,261 @@ Authoritative technical reference for the public application programming interfa
 - **Cargo Package Name**: `fuckDebug`
 - **Current Version**: `0.3.0`
 - **Rust Edition**: `2021`
-- **Target Platform**: Windows x86_64 (`target_os = "windows"`, `target_arch = "x86_64"`)
-- **Compiler Note**: The Rust compiler issues a standard style warning (`warning: crate fuckDebug should have a snake case name`) during compilation due to the PascalCase/CamelCase package name in `Cargo.toml`.
+- **Primary Target Platform**: Windows x86_64 (`target_os = "windows"`, `target_arch = "x86_64"`) with portable non-Windows compilation support for `verification`, `environment`, and `Protector` verification flows.
+- **External Dependencies**: `windows = "0.51"` only (zero external cryptographic crates).
 
 ### 1.2 Cargo Manifest Import
 
-#### Direct Import
-```toml
-[dependencies]
-fuckDebug = "0.3.0"
-# Or path-based:
-# fuckDebug = { path = "../fuckDebug" }
-```
-
-Source code import:
-```rust
-use fuckDebug::protector::{
-    setup_anti_debug,
-    get_dynamic_seed,
-    get_suspicion_score,
-    Protector,
-    SecureVault,
-    ShieldedExecution,
-    CoupledLogic,
-    Corruptible,
-};
-```
-
-#### Package Aliasing (Recommended for Conventional Monikers)
-If project naming guidelines favor `fdebug`, Cargo allows package-level renaming:
+#### Package Aliasing (Recommended)
 ```toml
 [dependencies]
 fdebug = { package = "fuckDebug", version = "0.3.0" }
-# Or path-based:
-# fdebug = { package = "fuckDebug", path = "../fuckDebug" }
 ```
 
-Source code import with aliasing:
 ```rust
 use fdebug::protector::{
-    setup_anti_debug,
-    get_dynamic_seed,
-    get_suspicion_score,
-    Protector,
-    SecureVault,
-    ShieldedExecution,
-    CoupledLogic,
-    Corruptible,
+    assess_environment, expected_clean_token_for_process, get_dynamic_seed, get_suspicion_score,
+    is_ci_environment, seal_with_secret, setup_anti_debug, EnvironmentAssessment,
+    EnvironmentPolicy, Protector, SealedPayload, SecretCommitment, SecureVault,
+    StaticSealedPayload, VerificationError, VerifiedCapability,
 };
 ```
+
+*(Direct import via `fuckDebug = "0.3.0"` is equally supported; `rustc` emits a benign `non_snake_case` lint unless aliased.)*
 
 ---
 
 ## 2. Module Hierarchy and Visibility
 
-The library entry point `src/lib.rs` exports a single top-level public module:
-```rust
-pub mod protector;
-```
+The library root (`src/lib.rs`) exports `pub mod protector;`. Within `fuckDebug::protector`:
 
-Within `fuckDebug::protector`, public items originate from several functional layers:
-- **`protector` (root)**: Primary facade structs (`Protector`, `SecureVault`, `SecureResult`), execution traits (`ShieldedExecution`, `CoupledLogic`), corruption traits (`Corruptible`, `ContextualCorruption`), canonical constants (`CANONICAL_CLEAN_TOKEN`), and macros (`setup_anti_debug!`, `guarded_value!`).
-- **`seed_orchestrator`**: Entropy reconstruction, ARX recomposition, bijective key derivation, atomic seed caching, and epoch tracking.
-- **`global_state`**: Decentralized 128-shard threat score tracking (64 Active / 64 Decoy), SipHash-2-4 integrity validation, poison latch management, and detection checkpoint reporting.
-- **`anti_dump`**: Guard-page decoy honeytraps, indirect syscall resolution (`NtProtectVirtualMemory`), PE header obfuscation, and `KUSER_SHARED_DATA` liveness monitoring.
-- **`pe_integrity`**: Sharded 1KB PE section checksumming and inert text anchors.
-
-NOTE: Virtual machine internals (`tiny_vm`) and low-level detection heuristics (`anti_debug`) are internal to the protection engine. While `src/protector/mod.rs` contains `pub use tiny_vm::*;` and `pub use anti_debug::*;`, the underlying items in those files are declared without `pub` visibility, rendering them private to the crate.
-
----
-
-## 3. Macros
-
-### 3.1 `setup_anti_debug!`
-
-Constructs and initializes a `Protector` instance while enforcing the execution of all subsystem initialization routines before returning the handle.
-
-#### Signature
-```rust
-#[macro_export]
-macro_rules! setup_anti_debug {
-    ($seed:expr) => { ... };
-}
-```
-
-#### Parameters
-- `$seed:expr`: An expression evaluating to `u32`. Typically derived from `fuckDebug::protector::get_dynamic_seed()`.
-
-#### Return Value
-- Returns an initialized instance of `fuckDebug::protector::Protector`.
-
-#### Expansion Sequence
-1. On Windows targets, executes `fuckDebug::protector::init_protector()`.
-2. Calls `fuckDebug::protector::Protector::new($seed)`.
-
-#### Operational Side-Effects
-- Forces computation and caching of the PE `.text` shard table (`pe_integrity::heartbeat_check(0)`).
-- Registers the 5-phase Master Vectored Exception Handler (`enhanced_veh::init_master_veh()`).
-- Captures baseline function prologue checksums for decoy routines (`decoy_system::init_decoy_system()`).
-- Deploys 4 guard-page memory decoy allocations (`anti_dump::init_anti_dump()`).
-- Resolves the System Service Number (SSN) and trampoline address for indirect syscall execution of `NtProtectVirtualMemory`.
-- Overwrites `AddressOfEntryPoint` and `SizeOfImage` in the PE Optional Header.
-- Initializes all 128 global suspicion shards with per-shard masks and sets `GLOBAL_STATE_INITIALIZED` to `true`.
-- Sets `POISON_SEED` to `(seed as u64) ^ 0xCAFEBABE1337BEEF`.
-
-#### Thread Safety & Panic Behavior
-- Thread-safe: Subsystem initializations are guarded by `std::sync::Once` and `AtomicBool` CAS loops.
-- Panic-safe: Does not panic under standard Windows user-mode environments.
+- **`protector` (root, `mod.rs`)**: `Protector`, `SecureVault`, `SecureResult`, traits (`ShieldedExecution`, `CoupledLogic`, `Corruptible`, `ContextualCorruption`), `expected_clean_token_for_process()`, `evaluate_stealth_header_state()`, macros (`setup_anti_debug!`, `guarded_value!`), and re-exports from `verification` and `environment`.
+- **`verification` (`pub mod verification`)**: Non-invertible cryptographic primitives (`sha256`, `hmac_sha256`, `derive_domain_key`, `constant_time_eq`, `constant_time_eq_32`), `SecretCommitment`, `VerifiedCapability`, `SealedPayload`, `StaticSealedPayload`, `seal_with_secret`, and `VerificationError`.
+- **`environment` (`pub mod environment`)**: Decoupled, opt-in environment/VM/CI/driver/timing policy (`EnvironmentPolicy`, `EnvironmentAssessment`, `assess_environment`, `is_ci_environment`).
+- **`seed_orchestrator`**: Asymmetric 3-pipeline ARX shard recomposition (`hardened_recompose`), fixed-point-free bijective KDF (`pure_bijective_kdf` / `inv_pure_bijective_kdf`), non-linear 8-bit projection, and immutable `BASE_SEED` helpers.
+- **`pe_integrity`** *(Windows)*: Sharded 1KB `.text` section checksumming (`heartbeat_check`, `verify_code_range_integrity`, `verify_all_shards_integrity`, `get_text_va_bounds`, `is_shard_table_initialized`).
+- **`global_state`** *(Windows)*: 128-shard suspicion telemetry (`SUSPICION_SHARDS`), `DIAGNOSTIC_MODE` (`cfg!(debug_assertions)`), `set_diagnostic_mode()`, lock-free `try_add_suspicion()`, and thread-owned `IntegrityLockGuard`.
+- **`anti_dump`** *(Windows)*: Opaque PRNG guard-page decoys, indirect `NtProtectVirtualMemory` syscalls, surgical PE header obfuscation, and `KUSER_SHARED_DATA` liveness monitoring.
+- **`anti_debug`** *(Windows)*: Hardware/PEB/timing/driver sensors, `.CRT$XLB` TLS callback, `sha256_ctr_xor`-backed `encrypt_data`/`decrypt_data`, and seqlocked `DetectionVector`. *(Note: `validate_license` and `CANONICAL_CLEAN_TOKEN` were intentionally removed as unsafe invertible primitives.)*
+- **`tiny_vm`** *(Windows)*: 256-entry indirect-threaded VM (`vm_execute`, `vm_execute_with_keys`, `vm_execute_with_options`), Mode H rolling-key cipher, `DIAGNOSTIC_MODE`-gated `get_opcode_name`/`get_error_message`, and `SecureBuffer<N>`.
+- **`decoy_system`** *(Windows)*: Compile-time FNV-1a hashed decoy probes (`const_fnv1a_bytes`, `detect_decoy_tampering_by_hash`) and x86-64 prologue tamper scanner.
+- **`enhanced_veh`** *(Windows)*: 5-phase Master VEH, TEB/unwind validation, and `#[unsafe(naked)]` `safe_exit_stub()`.
 
 ---
 
-### 3.2 `guarded_value!`
+## 3. Cryptographic Verification & Capability Sealing (`verification.rs`)
 
-Wraps an expression in a temporary `SecureVault` and executes a shielded closure to extract both the value and its environment-coupled transformation key.
+### 3.1 Cryptographic Functions
 
-#### Signature
-```rust
-#[macro_export]
-macro_rules! guarded_value {
-    ($val:expr, $protector:expr) => { ... };
-}
-```
+#### `pub fn sha256(data: &[u8]) -> [u8; 32]`
+FIPS 180-4 SHA-256 digest over an arbitrary byte slice.
 
-#### Parameters
-- `$val:expr`: The value to wrap and protect. Must implement `Copy` or `Clone`.
-- `$protector:expr`: Reference to an initialized `Protector` instance (`&Protector`).
+#### `pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32]`
+RFC 2104 HMAC-SHA256 message authentication code with volatile scrubbing of intermediate key blocks and pads.
 
-#### Return Value
-- Returns a tuple `(T, u64)`, where `T` is the copied/cloned value and `u64` is the runtime `transformation_key`.
+#### `pub fn derive_domain_key(salt: &[u8], domain: &[u8], secret: &[u8], iterations: u32) -> [u8; 32]`
+RFC 2898 PBKDF2-HMAC-SHA256 with explicit domain separation (`iterations.max(1)` rounds):
+- `U_1 = HMAC(secret, salt || domain || 1u32.to_be_bytes())`
+- `U_j = HMAC(secret, U_{j-1})`, XOR-accumulated into `T = U_1 ^ ... ^ U_c`.
+- **Entropy & Iteration Guidance**: Use `iterations >= SecretCommitment::MIN_RECOMMENDED_ITERATIONS` (`10_000`, or `>= 100_000` for human-memorable passphrases) and `>= 128`-bit random secrets (e.g., `>= 22` random alphanumeric characters or 32-character CSPRNG keys).
 
-#### Operational Side-Effects
-- Triggers a protector heartbeat pulse.
-- Evaluates stealth state: if PE headers are not obfuscated, triggers immediate poison latch activation.
-- Mathematically derives `transformation_key` by combining dynamic seed, threat score, and `POISON_SEED`.
+#### `pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool`
+Branchless full-slice `black_box` XOR-OR equality (returns `false` immediately if `a.len() != b.len()`).
 
-#### Thread Safety & Panic Behavior
-- Thread-safe: Accesses only atomic state and immutable references.
-- Panic-safe: Does not panic.
+#### `pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool`
+Constant-time 32-byte digest equality without short-circuit branching.
 
----
+### 3.2 `SecretCommitment`
 
-## 4. Structs
-
-### 4.1 `Protector`
-
-Central coordination structure managing runtime security verification, cryptographic operations, and shielded execution.
-
-```rust
-pub struct Protector {
-    _seed: u32,
-}
-```
-
-#### Constructors
-
-##### `pub fn new(seed: u32) -> Self`
-Instantiates the protector engine directly.
-- **Parameters**: `seed: u32` - Master entropy seed.
-- **Returns**: Initialized `Protector` struct.
-- **Side-Effects**: Executes `init_protector()` and initializes detection globals and VEH vectors via `std::sync::Once`.
-- **NOTE**: Prefer using `setup_anti_debug!(seed)` over manual `Protector::new(seed)` to ensure correct initialization order across build profiles.
-
-#### Public Methods
-
-##### `pub fn run_secure<F, R>(&self, vault: &SecureVault<T>, f: F) -> R where F: FnOnce(&T, u64) -> R`
-(Provided via implementation of trait `ShieldedExecution<T>`.)
-- **Parameters**:
-  - `vault: &SecureVault<T>`: Reference to the vaulted data container.
-  - `f: F`: Closure receiving `(&T, u64)` and returning `R`.
-- **Returns**: Value of type `R` returned by closure `f`.
-- **Key Derivation Formula**:
-  - Base key: `key_0 = (seed_orchestrator::get_dynamic_seed() as u64) ^ 0x61C8864680B583EB`.
-  - Threat perturbation: If `score > 0`:
-    `key_1 = key_0.wrapping_add(score as u64).rotate_left((score % 61) as u32).wrapping_mul(0x9E3779B97F4A7C15)`.
-  - Poison latch: `transformation_key = key_1 ^ POISON_SEED.load(Ordering::SeqCst)`.
-- **Side-Effects**:
-  - Increments global invocation counter. Every 10 calls, performs deep checks (timing anomaly detection, decoy watchdog, PE integrity heartbeat, `KUSER_SHARED_DATA` liveness audit).
-  - Verifies PE header stealth state via `verify_stealth_state()`: accepts matching `STEALTH_BASELINE` post-`erase_critical_headers()` obfuscation (preserving `0x00004550`), full DOS + 264-byte `IMAGE_NT_HEADERS64` erasure via `erase_pe_header()`, or valid pre-init PE headers, while calling `global_state::poison_encryption_on_dump_attempt()` on header tampering or partial zeroing.
-- **Thread Safety**: Fully thread-safe. Multiple threads can invoke `run_secure` concurrently.
-
-##### `pub fn run_coupled<F>(&self, operation: F) -> T where F: FnOnce(u64) -> T, T: Corruptible`
-(Provided via implementation of trait `CoupledLogic<T>`.)
-- **Parameters**:
-  - `operation: F`: Closure receiving dynamic `token: u64` and returning a struct or scalar of type `T`.
-- **Returns**: Value of type `T`, mutated via `result.corrupt_if_needed(token)` if the environment is untrusted.
-- **Operational Details**: Wraps execution in `run_secure`, executes internal memory integrity checkpoint, and applies soft corruption (delays) and hard corruption (data mutation).
-
-##### `pub fn encrypt_data(&self, plaintext: &[u8]) -> Vec<u8>`
-Encrypts arbitrary byte slices using dynamic runtime keying.
-- **Parameters**: `plaintext: &[u8]` - Slice of bytes to encrypt.
-- **Returns**: `Vec<u8>` containing encrypted ciphertext.
-- **Mechanism**: Executes within `run_secure`. Rotates and XORs the first up to 8 bytes using bits derived from `transformation_key`, then delegates to internal multi-vector block cipher.
-
-##### `pub fn decrypt_data(&self, ciphertext: &[u8]) -> Vec<u8>`
-Decrypts ciphertext previously produced by `encrypt_data`.
-- **Parameters**: `ciphertext: &[u8]` - Slice of encrypted bytes.
-- **Returns**: `Vec<u8>` containing decrypted plaintext.
-- **Operational Requirement**: If threat score is non-zero or `POISON_SEED` has been contaminated, `transformation_key` diverges from its canonical value, resulting in plausible but corrupted output bytes rather than an explicit error.
-
-##### `pub fn validate_license(&self, license_key: &str) -> bool`
-Validates license strings while mathematically binding the result to runtime security integrity.
-- **Parameters**: `license_key: &str` - Candidate license key string.
-- **Returns**: `bool` - `true` if valid and uncorrupted; `false` if invalid, poisoned, or debugged.
-- **Coupling Mechanism**: Computes `base_result && ((token ^ CANONICAL_CLEAN_TOKEN) == 0)`, where `base_result` (`anti_debug::validate_license`) validates the 32-character ASCII alphanumeric format, unmasks `DetectionVector::token` bytes to verify uncorrupted `GLOBAL_ENCRYPTION_KEY`/`GLOBAL_VIRTUAL_MACHINE_KEY` (`0x42`), verifies `DetectionVector` keyed integrity and `POISON_SEED` clean baseline, and requires `get_suspicion_score() <= 50`.
-
-##### `pub fn get_detection_details(&self) -> DetectionDetails`
-Queries current diagnostic state across individual detection vectors.
-- **Returns**: `DetectionDetails` structure containing current threat score and boolean flags.
-
----
-
-### 4.2 `SecureVault<T>`
-
-Container for sensitive in-memory data structures. Prevents passive plaintext inspection by requiring verification through `Protector` to access payload contents.
-
-```rust
-pub struct SecureVault<T> {
-    inner: T,
-}
-```
-
-#### Constructors
-
-##### `pub fn new(value: T) -> Self`
-Wraps an arbitrary value inside the vault container.
-- **Parameters**: `value: T` - Data to encapsulate.
-- **Returns**: `SecureVault<T>`.
-
-#### Methods
-
-##### `pub fn unlock<F, R>(&self, protector: &Protector, f: F) -> R where F: FnOnce(&T, u64) -> R`
-Unlocks the vaulted value by delegating to `protector.run_secure(self, f)`.
-- **Parameters**:
-  - `protector: &Protector`: Reference to the active protector instance.
-  - `f: F`: Closure that consumes a reference to the inner value and the 64-bit `transformation_key`.
-- **Returns**: Output `R` produced by closure `f`.
-
----
-
-### 4.3 `SecureResult<T>`
-
-Wrapper for operation results that applies contextual corruption if threat thresholds are exceeded.
-
-```rust
-#[derive(Debug, Clone)]
-pub struct SecureResult<T> {
-    value: T,
-    is_corrupted: bool,
-}
-```
-
-#### Constructors
-
-##### `pub fn new(value: T) -> Self`
-Constructs a new `SecureResult`.
-- **Parameters**: `value: T` - Result payload.
-- **Behavior**: Queries `get_suspicion_score()`. Sets `is_corrupted = true` if score exceeds 50.
-
-#### Methods
-
-##### `pub fn into_inner(self) -> T where T: ContextualCorruption`
-Consumes the wrapper and returns the inner value.
-- **Returns**: `T`. If `is_corrupted` is true, returns `self.value.corrupt_if_needed()`; otherwise returns `self.value` unmodified.
-
-##### `pub fn into_inner_specialized(self) -> T where T: ContextualCorruption`
-Specialized extraction for types implementing `ContextualCorruption`.
-- **Returns**: If corrupted, returns `self.value.corrupt_if_needed()`; otherwise returns `self.value` unmodified.
-
-##### `pub fn into_inner_unsafe(self) -> T`
-Bypasses contextual corruption checks and returns `self.value` directly.
-- **Returns**: Raw `T` payload regardless of `is_corrupted` state.
-
----
-
-### 4.4 `DetectionDetails`
-
-Diagnostic structure exposing individual detection vector states.
-
-```rust
-#[derive(Debug, Clone, Copy)]
-pub struct DetectionDetails {
-    pub is_debugged: bool,       // true if suspicion score > 50
-    pub score: u32,              // Reconstructed threat score (0..500, or 0xFFFFFFFF)
-    pub peb_check: bool,         // true if score > 20
-    pub rdtsc_check: bool,       // true if score > 30
-    pub heap_check: bool,        // true if score > 40
-    pub hypervisor_check: bool,  // true if score > 60
-    pub integrity_check: bool,   // true if score > 80
-}
-```
-
-- **Thread Safety**: Immutable snapshot. Safe to pass across threads (`Send`, `Sync`, `Copy`).
-
----
-
-### 4.5 `SeedOrchestrator`
-
-Unit struct exposing public mathematical and cryptographic routines for entropy aggregation, key derivation, and cache management.
-
-```rust
-pub struct SeedOrchestrator;
-```
-
-#### Static Methods
-
-##### `pub fn reconstruct() -> u32`
-Retrieves the 32-bit master dynamic seed.
-- **Returns**: `u32` (strictly non-zero).
-- **Performance**: Cached evaluation completes in ~1-3 nanoseconds via lock-free atomic `Acquire` load. Cold evaluation takes ~50-100 microseconds.
-
-##### `pub fn hardened_recompose(b: u32, h: u32, p: u32) -> u32`
-Combines build seed `b`, hardware entropy `h`, and PE section hash `p` via downward-diffused 3-pipeline ARX recomposition (`GAP-12`):
-$$s_{1a} = ((b \lll 1) + \text{0x61C88647}) \pmod{2^{32}}, \quad s_1 = ((s_{1a} \oplus ((s_{1a} \gg 15) \ll 1)) \times \text{0xC2B2AE35}) \pmod{2^{32}}$$
-$$s_{2a} = ((h \oplus \text{0x85EBCA6B}) \times \text{0x9E3779B9}) \pmod{2^{32}}, \quad s_2 = ((s_{2a} \oplus ((s_{2a} \gg 16) \ll 1)) \times \text{0xC2B2AE35}) \pmod{2^{32}}$$
-$$p_0 = p \oplus (p \gg 1), \quad s_{3a} = ((p_0 \lll 14) + \text{0xC2B2AE35}) \pmod{2^{32}}, \quad s_3 = ((s_{3a} \oplus ((s_{3a} >> 15) \ll 1)) \times \text{0x61C88647}) \pmod{2^{32}}$$
-$$\text{combined} = ((s_1 \oplus s_2) + s_3) \pmod{2^{32}}, \quad \text{recomposed} = \text{combined} \oplus (\text{combined} \gg 16)$$
-- **Properties**: Strictly bijective in each individual shard $(b, h, p)$, breaks linear XOR cancellation ($\text{recompose}(b, h \oplus \text{0x5A5A5A5A}, p \oplus \text{0x5A5A5A5A}) \neq \text{recompose}(b, h, p)$) and algebraic MSB cancellations ($(b \oplus \text{0x80000000}, h \oplus \text{0x80000000}, p)$ and $(b, h \oplus \text{0x80000000}, p \oplus \text{0x00040000})$), and resists zero-sum collapse ($\text{recompose}(0, 0, 0) = \text{0x76C324A8} \neq 0$).
-
-##### `pub fn pure_bijective_kdf(x: u32) -> u32`
-Applies fixed-point-free bijective permutation:
-$$\text{KDF}(x) = \text{fmix32}(x \oplus \text{0x9E3779B9})$$
-- **Properties**: Strictly invertible on $\mathbb{Z}_{2^{32}}$. Eliminates origin fixed point ($f(0) = \text{0x92CA2F0E} \neq 0$).
-
-##### `pub fn inv_pure_bijective_kdf(y: u32) -> u32`
-Exact two-sided mathematical inverse of `pure_bijective_kdf`:
-$$\text{inv\_KDF}(y) = \text{inv\_fmix32}(y) \oplus \text{0x9E3779B9}$$
-- **Invariant**: $\text{inv\_pure\_bijective\_kdf}(\text{pure\_bijective\_kdf}(x)) == x$.
-
-##### `pub fn project_u8_hardened(seed: u32) -> u8`
-Projects 32-bit seed onto an 8-bit domain through non-linear folding and multiplication. Destroys the 24-bit linear nullspace present in simple XOR folding.
-
-##### `pub fn arx_fold_token64(token: u64, domain_sep: u32) -> u32`
-Asymmetric dual-stream ARX folding from 64-bit token to 32-bit word with domain separation. Prevents cancellation when high and low halves are symmetric (`token = (w << 32) | w`).
-
-##### `pub fn evaluate_dynamic_seed(threat_score: u32, poison_token: u64) -> u32`
-Couples threat score and poison token into base seed using ARX mixing without mutex contention.
-
-##### `pub fn reseed_with_token(dynamic_token: u64) -> u32`
-Updates cached seed atomically using `dynamic_token` and increments the re-seeding epoch counter.
-
-##### `pub fn invalidate_cache()`
-Resets cached dynamic seed to 0, forcing re-evaluation upon subsequent access, and increments the epoch counter.
-
-##### `pub fn get_epoch() -> u64`
-Returns the current monotonic re-seeding epoch counter (`AtomicU64`).
-
----
-
-## 5. Traits
-
-### 5.1 `ShieldedExecution<T>`
-
-Contract for executing security-shielded operations with access to vaulted data and dynamic transformation keys.
-
-```rust
-pub trait ShieldedExecution<T> {
-    fn run_secure<F, R>(&self, vault: &SecureVault<T>, f: F) -> R
-    where
-        F: FnOnce(&T, u64) -> R;
-}
-```
-
-- **Implementors**: `Protector`
-- **Postconditions**: Validates stealth state, updates heartbeat count, and supplies dynamic `transformation_key`.
-
----
-
-### 5.2 `CoupledLogic<T>`
-
-Contract for running operations where business logic output is structurally bound to environmental integrity.
-
-```rust
-pub trait CoupledLogic<T> {
-    fn run_coupled<F>(&self, operation: F) -> T
-    where
-        F: FnOnce(u64) -> T;
-}
-```
-
-- **Implementors**: `Protector` (where `T: Corruptible`)
-- **Postconditions**: Passes security token to `operation`, then invokes `corrupt_if_needed(token)` on the result.
-
----
-
-### 5.3 `Corruptible`
-
-Trait defining silent mutation behaviors when an invalid or poisoned token is supplied.
-
-```rust
-pub trait Corruptible {
-    fn corrupt_if_needed(self, token: u64) -> Self;
-}
-```
-
-#### Native Standard Library Implementations
-
-| Type | Soft Corruption (Delay) | Hard Corruption Trigger | Corruption Logic |
-|---|---|---|---|
-| `String` | $(score - 50)^2$ ms in `u64` (capped at `50ms` on `"main"`, `500ms` on other threads) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Mutates Unicode scalar at char index $token \pmod{chars.len()}$. Digits shift $+1 \pmod{10}$, lowercase/uppercase $+1 \pmod{26}$, other ASCII XOR `0x20`, non-ASCII scalars flip bit 0 (`cp ^ 1`). |
-| `Vec<u8>` | $(score - 50)^2$ ms in `u64` (capped at `50ms` on `"main"`, `500ms` on other threads) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Increments byte at index $token \pmod{len}$ via `wrapping_add(1)`. |
-| `bool` | $(score - 50)^2$ ms in `u64` (capped at `50ms` on `"main"`, `500ms` on other threads) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Inverts boolean value: `!self`. |
-| `u32` | $(score - 50)^2$ ms in `u64` (capped at `50ms` on `"main"`, `500ms` on other threads) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Adds non-zero lower 32 bits (`if (token as u32) == 0 { 1 } else { token as u32 }`) via `wrapping_add`. |
-| `i64` | $(score - 50)^2$ ms in `u64` (capped at `50ms` on `"main"`, `500ms` on other threads) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Adds non-zero signed 64-bit delta (`if (token as i64) == 0 { 1 } else { token as i64 }`) via `wrapping_add`. |
-| `f64` | $(score - 50)^2$ ms in `u64` (capped at `50ms` on `"main"`, `500ms` on other threads) | $score > 100$ or $(token \oplus \text{CANONICAL}) \neq 0$ | Multiplies by drift factor: `self * (1.0 + (token as f64 * 0.0001))`. |
-
----
-
-### 5.4 `ContextualCorruption`
-
-Simplified corruption trait operating without an explicit token parameter, utilized by `SecureResult`.
-
-```rust
-pub trait ContextualCorruption {
-    fn corrupt_if_needed(self) -> Self;
-}
-```
-
-- **Implementations**:
-  - `f64`: Multiplies by `0.99`.
-  - `String`: Mutates Unicode scalar at `(cpu_entropy % chars.len())` character index (UTF-8 boundary safe; non-ASCII scalars flip bit 0 via `cp ^ 1`).
-  - `Vec<u8>`: Flips bit at `(cpu_entropy % len)` index via `wrapping_add(1)`.
-  - `bool`: Inverts boolean (`!self`).
-  - `u32`: Adds non-zero `get_cpu_entropy()` (`1` fallback if `0`) via `wrapping_add`.
-  - `i64`: Adds non-zero `get_cpu_entropy() as i64` (`1` fallback if `0`) via `wrapping_add`.
-
----
-
-## 6. Enums
-
-### 6.1 `DetectionSeverity`
-
-Represents discrete severity tiers for detection events within the distributed state machine.
+Non-invertible cryptographic commitment to an authorization secret. Verification digests use domain `"fdebug:verify:v1" || context`.
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DetectionSeverity {
-    Low = 10,
-    Medium = 30,
-    High = 60,
-    Critical = 100,
+pub struct SecretCommitment {
+    pub salt: [u8; 16],
+    pub context: [u8; 16],
+    pub expected_digest: [u8; 32],
+    pub iterations: u32,
+    pub integrity_bound: bool,
 }
 ```
 
-#### Methods
-- `pub fn score(&self) -> u32`: Returns underlying integer point weight (`10`, `30`, `60`, or `100`).
+- `pub const MIN_RECOMMENDED_ITERATIONS: u32 = 10_000;`
+- `pub const fn new(salt: [u8; 16], context: [u8; 16], expected_digest: [u8; 32], iterations: u32) -> Self` — Constructs a commitment from precomputed public bytes with `integrity_bound: true`.
+- `pub const fn with_integrity_bound(mut self, bound: bool) -> Self` — Controls whether `verify_all_shards_integrity()` is enforced and folded into verification.
+- `pub fn from_secret(secret: &[u8], salt: [u8; 16], context: [u8; 16], iterations: u32) -> Self` — **Offline/test provisioning helper only**. Never call `from_secret` with a literal secret in protected release binaries; embed precomputed `const` `SecretCommitment::new(...)` bytes instead.
+- `pub fn compute_candidate_digest(&self, candidate: &[u8]) -> [u8; 32]` — Computes the `"fdebug:verify:v1"` PBKDF2-HMAC-SHA256 digest for `candidate`.
+
+### 3.3 `SealedPayload`, `StaticSealedPayload`, and `seal_with_secret`
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedPayload {
+    pub nonce: [u8; 16],
+    pub aad: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub tag: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StaticSealedPayload<'a> {
+    pub nonce: &'a [u8; 16],
+    pub aad: &'a [u8],
+    pub ciphertext: &'a [u8],
+    pub tag: &'a [u8; 32],
+}
+```
+
+- `pub fn seal_with_secret(secret: &[u8], commitment: &SecretCommitment, nonce: [u8; 16], aad: &[u8], plaintext: &[u8]) -> SealedPayload` — Offline/test provisioning helper that derives `seal_key` under `"fdebug:seal:v1\0\0" || context`, encrypts via `sha256_ctr_xor`, and authenticates `(nonce || aad.len().to_le_bytes() || aad || ciphertext)` with `hmac_sha256`.
+
+### 3.4 `VerifiedCapability` & `VerificationError`
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationError {
+    InvalidCredential,
+    IntegrityTampered,
+    RuntimeStatePoisoned,
+    EnvironmentBlocked,
+}
+```
+
+`VerifiedCapability` is a linear, non-`Copy`, non-`Clone`, non-`Default` token whose internal `capability_key: [u8; 32]` is zeroized on `Drop` via `write_volatile`, `compiler_fence(SeqCst)`, and an x86_64 memory barrier:
+- `pub fn derive_subkey(&self, label: &[u8]) -> [u8; 32]` — Derives `HMAC-SHA256(capability_key, "fdebug:subkey:v1:" || context || label)`.
+- `pub fn unseal_authenticated(&self, sealed: &SealedPayload) -> Result<Vec<u8>, VerificationError>` — Constant-time HMAC-SHA256 tag check + CTR decryption.
+- `pub fn unseal_static(&self, sealed: &StaticSealedPayload<'_>) -> Result<Vec<u8>, VerificationError>` — Constant-time HMAC-SHA256 tag check + CTR decryption over `const`-embedded `StaticSealedPayload`.
+- `pub fn context_tag(&self) -> [u8; 16]` — Returns the 16-byte commitment context.
+- `pub fn integrity_binding(&self) -> u64` — Returns the folded 64-bit `.text` shard digest (when `integrity_bound == true` on Windows) or deterministic software domain binding.
 
 ---
 
-## 7. Constants
+## 4. Decoupled Opt-In Environment Assessment (`environment.rs`)
 
-### 7.1 `CANONICAL_CLEAN_TOKEN`
+### 4.1 `EnvironmentPolicy`
+
 ```rust
-pub const CANONICAL_CLEAN_TOKEN: u64 = 0xAB363CF893823D04;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EnvironmentPolicy {
+    pub enable_vm_detection: bool,
+    pub enable_ci_detection: bool,
+    pub enable_driver_blacklist: bool,
+    pub enable_timing_checks: bool,
+    pub block_on_anomaly: bool,
+}
 ```
-Expected value of `transformation_key` under unpoisoned conditions ($score = 0$ and uncorrupted `POISON_SEED`). Derived as:
-$$\text{Key} = (\text{SEED} \oplus \text{0x61C8864680B583EB}) \oplus (\text{SEED} \oplus \text{0xCAFEBABE1337BEEF})$$
-$$\text{Key} = \text{0x61C8864680B583EB} \oplus \text{0xCAFEBABE1337BEEF} = \text{0xAB363CF893823D04}$$
 
-### 7.2 Cryptographic and Recomposition Constants
-- `MURMUR3_C1: u32 = 0x85EBCA6B`
-- `MURMUR3_C2: u32 = 0xC2B2AE35`
-- `MURMUR3_C1_INV: u32 = 0xA5CB9243`
-- `MURMUR3_C2_INV: u32 = 0x7ED1B41D`
-- `GOLDEN_RATIO_32: u32 = 0x9E3779B9`
-- `FIBONACCI_HASH_32: u32 = 0x61C88647`
-- `DOMAIN_POISON: u32 = 0xA5CB9243`
-- `DOMAIN_INTEGRITY: u32 = 0x7ED1B41D`
-- `DOMAIN_THREAT: u32 = 0x61C88647`
-- `GOLDEN_INTEGRITY_TOKEN: u64 = 0xDEADBEEFCAFEBABE`
-- `EXPECTED_POISON_MASK: u64 = 0xCAFEBABE1337BEEF`
+- `EnvironmentPolicy::default()`: All 5 flags `false`. Standard VMs, Hyper-V/WSL2 hosts, cloud instances, and CI runners pass cleanly.
+- `EnvironmentPolicy::advisory()`: Enables all 4 detection categories (`true`) with `block_on_anomaly: false`.
+- `EnvironmentPolicy::strict_opt_in()`: Enables all 4 detection categories and sets `block_on_anomaly: true`.
+
+### 4.2 `EnvironmentAssessment`, `assess_environment`, and `is_ci_environment`
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EnvironmentAssessment {
+    pub is_vm: bool,
+    pub is_cloud_hypervisor: bool,
+    pub is_ci: bool,
+    pub vm_drivers_detected: bool,
+    pub timing_anomaly: bool,
+    pub hypervisor_vendor_detected: bool,
+}
+```
+
+- `EnvironmentAssessment::any_anomaly(&self) -> bool` — Returns `true` if any policy-enabled indicator triggered.
+- `pub fn is_ci_environment() -> bool` — Checks `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `TF_BUILD`, `JENKINS_URL`, `BUILDKITE`, `CIRCLECI`, `TRAVIS`, `APPVEYOR`, and `TEAMCITY_VERSION` (ignoring empty, `"false"`, and `"0"` values).
+- `pub fn assess_environment(policy: EnvironmentPolicy) -> EnvironmentAssessment` — Pure read-only assessment gated by `policy`. Never mutates `SUSPICION_SHARDS`, `POISON_SEED`, `GLOBAL_ENCRYPTION_KEY`, or `GLOBAL_VIRTUAL_MACHINE_KEY`.
 
 ---
 
-## 8. Core Functions
+## 5. Macros
 
-### 8.1 `init_protector()`
-```rust
-#[cfg(target_os = "windows")]
-pub fn init_protector();
-```
-- **Description**: Consolidates subsystem initialization across PE integrity, Master VEH, Decoy prolog baseline, and Anti-Dump traps.
-- **Idempotency**: Guarded by `std::sync::Once`; safe to invoke repeatedly.
+### 5.1 `setup_anti_debug!`
+Calls `init_protector()` on Windows and constructs `Protector::new($seed)` (which uses `EnvironmentPolicy::default()`).
 
-### 8.2 `init_anti_dump() -> bool`
-```rust
-pub fn init_anti_dump() -> bool;
-```
-- **Description**: Configures indirect syscall stubs, deploys 4 guard-page decoy allocations, and applies surgical PE optional header obfuscation (`AddressOfEntryPoint`, `SizeOfImage`).
-- **Returns**: `true` on successful initialization; `false` if module handle resolution fails.
+### 5.2 `guarded_value!`
+`guarded_value!($val, $protector)` executes `$protector.run_secure(...)`, returning `($val, transformation_key)`.
 
-### 8.3 `get_dynamic_seed() -> u32`
-```rust
-pub fn get_dynamic_seed() -> u32;
-```
-- **Description**: Retrieves cached 32-bit dynamic master seed. Reconstructs lazily from build entropy, CPUID fingerprint, and PE `.text` section hash.
+---
 
-### 8.4 `get_dynamic_seed_u8() -> u8`
-```rust
-pub fn get_dynamic_seed_u8() -> u8;
-```
-- **Description**: Legacy 4-byte XOR fold projection of the 32-bit dynamic seed (`b0 ^ b1 ^ b2 ^ b3`).
+## 6. Core Facade Structs & Traits (`mod.rs`)
 
-### 8.5 `get_hardened_seed_u8() -> u8`
-```rust
-pub fn get_hardened_seed_u8() -> u8;
-```
-- **Description**: High-entropy non-linear ARX 8-bit projection of the dynamic seed ($H \approx 7.998$ bits).
+### 6.1 `Protector`
 
-### 8.6 `get_suspicion_score() -> u32`
-```rust
-pub fn get_suspicion_score() -> u32;
-```
-- **Description**: Applies lazy time-based decay (5 points per 300 seconds elapsed), sums the 64 Active shards (ignoring Decoy shards), and returns total threat score.
-- **Honeytrap Behavior**: If reconstructed score exceeds 500, returns `0xFFFFFFFF` to signal deliberate tampering.
+#### Constructors
+- `pub fn new(seed: u32) -> Self` — Initializes runtime protections and sets `EnvironmentPolicy::default()` (opt-in VM/CI/timing checks **OFF**).
+- `pub fn new_with_policy(seed: u32, policy: EnvironmentPolicy) -> Self` — Initializes runtime protections and stores `policy`.
 
-### 8.7 `get_combined_score() -> u64`
-```rust
-pub fn get_combined_score() -> u64;
-```
-- **Description**: Non-linearly mixes threat score and `POISON_SEED` into a 64-bit composite security score.
+#### Policy, Environment & Clean Token Methods
+- `pub fn policy(&self) -> EnvironmentPolicy`
+- `pub fn assess_environment(&self) -> EnvironmentAssessment`
+- `pub fn expected_clean_token(&self) -> u64` — Delegates to `expected_clean_token_for_process()`.
+- `pub fn is_clean_token(&self, token: u64) -> bool` — Constant-time equality against `expected_clean_token_for_process()`.
 
-### 8.8 `add_suspicion(severity: DetectionSeverity)`
-```rust
-pub fn add_suspicion(severity: DetectionSeverity);
-```
-- **Description**: Splits `severity.score()` into 3 pseudo-random integer parts ($p_1 + p_2 + p_3 = \text{score}$) and atomically updates 3 random Active shards. Generates 3 noise values and updates 3 Decoy shards. Recalculates SipHash-2-4 integrity hash.
-- **Build Mode Adjustment**: In debug builds (`detect_build_mode() == "debug"`), scores are reduced by 50% (minimum 1) to accommodate debugger tracing during development.
+#### Cryptographic Verification & Sealing Methods
+- `pub fn verify_secret(&self, candidate: &[u8], commitment: &SecretCommitment) -> Result<VerifiedCapability, VerificationError>`
+  Executes `verify_commitment_coupled(candidate, commitment, self.policy.enable_timing_checks)` coupling `.text` shard integrity, `TinyVM` digest validation, and runtime clean-state checks branchlessly into `capability_key`. Never blocks on VM/CI indicators.
+- `pub fn verify_secret_with_env_gate(&self, candidate: &[u8], commitment: &SecretCommitment) -> Result<VerifiedCapability, VerificationError>`
+  Evaluates `if self.policy.block_on_anomaly && self.assess_environment().any_anomaly() { return Err(VerificationError::EnvironmentBlocked); }` first, then delegates to `self.verify_secret(candidate, commitment)`. Never conflates `InvalidCredential` with `EnvironmentBlocked`.
+- `pub fn seal_authenticated(&self, aad: &[u8], plaintext: &[u8]) -> SealedPayload`
+  Generates a fresh per-call 16-byte nonce from CPU entropy + `KUSER_SHARED_DATA` time + atomic counter and seals with `sha256_ctr_xor` + `hmac_sha256` bound to clean `run_secure` state.
+- `pub fn unseal_authenticated(&self, sealed: &SealedPayload) -> Result<Vec<u8>, VerificationError>`
+  Verifies the HMAC-SHA256 tag in constant time and decrypts; distinguishes `RuntimeStatePoisoned` from `InvalidCredential` if tampering occurred.
 
-### 8.9 `add_suspicion_at(severity: DetectionSeverity, checkpoint_id: u8)`
-```rust
-pub fn add_suspicion_at(severity: DetectionSeverity, checkpoint_id: u8);
-```
-- **Description**: Increments diagnostic counter `TRIGGERED_CHECKPOINTS[checkpoint_id]` by `severity.score()`, then executes `add_suspicion(severity)`.
+#### Deterministic Stream Obfuscation (`encrypt_data` / `decrypt_data`)
+- `pub fn encrypt_data(&self, plaintext: &[u8]) -> Vec<u8>`
+- `pub fn decrypt_data(&self, ciphertext: &[u8]) -> Vec<u8>`
+  Length-preserving `sha256_ctr_xor` stream cipher keyed by `hmac_sha256` over `(transformation_key, BASE_SEED, encryption_key, vm_key)` with a deterministic domain nonce (`sha256(b"fdebug:protector-stream-nonce:v1")[..16]`).
+  **Security Trade-off**: Deterministic keystream—repeated calls under identical state reuse the keystream and are **unauthenticated**. Callers requiring IND-CPA + integrity must use `seal_authenticated` / `unseal_authenticated` or `VerifiedCapability`.
 
-### 8.10 `recalculate_global_integrity()`
-```rust
-pub fn recalculate_global_integrity();
-```
-- **Description**: Computes SipHash-2-4 over all 128 suspicion shards and stores the result into `GLOBAL_INTEGRITY_HASH`.
+#### Execution & Diagnostic Methods
+- `run_secure` (via `ShieldedExecution<T>`): Validates stealth state (`STEALTH_BASELINE`), runs `heartbeat()` (timing checks gated on `self.policy.enable_timing_checks`), and supplies `compute_runtime_token_from_state(score, poison)`.
+- `run_coupled` (via `CoupledLogic<T>`): Runs `operation(token)` and applies `Corruptible::corrupt_if_needed(token)`.
+- `pub fn get_detection_details(&self) -> DetectionDetails`
 
-### 8.11 `initialize_veh_protection()`
-```rust
-pub fn initialize_veh_protection();
-```
-- **Description**: Initializes all 128 shards to their masked baseline representations, resets decay timestamp, seeds `POISON_SEED`, and sets `GLOBAL_STATE_INITIALIZED` to `true`.
+### 6.2 `SecureVault<T>` & `SecureResult<T>`
+- `SecureVault::new(value: T)` / `vault.unlock(&protector, |val, key| ...)`
+- `SecureResult::new(value: T)` / `into_inner()` / `into_inner_specialized()` / `into_inner_unsafe()` (requires `T: ContextualCorruption` on `into_inner()`).
 
-### 8.12 `check_system_liveness_via_kuser()`
-```rust
-pub unsafe fn check_system_liveness_via_kuser();
-```
-- **Description**: Compares current time read from `KUSER_SHARED_DATA` (`0x7FFE0014`) against `LAST_VM_HEARTBEAT`.
-- **Safety**: Unsafe function requiring caller validation. Performs volatile memory reads at fixed Windows user-mode address `0x7FFE0014`.
-- **Side-Effects**: If delta exceeds threshold (50,000,000 units / 5 seconds, or 10 seconds under system load), triggers silent poisoning via `trigger_silent_poisoning()`. Skips evaluation during the initial 10-second startup warm-up period.
+### 6.3 Traits (`ShieldedExecution`, `CoupledLogic`, `Corruptible`, `ContextualCorruption`)
+- `Corruptible` (`String`, `Vec<u8>`, `bool`, `u32`, `i64`, `f64`): Triggers soft corruption delay (`compute_soft_corruption_delay_ms`) for `score >= 50` and hard corruption when `score > 100 || token != expected_clean_token_for_process()`.
+- `ContextualCorruption` (`f64`, `String`, `Vec<u8>`, `bool`, `u32`, `i64`): Triggers when `SecureResult::new` observes `score > 50`.
 
-### 8.13 `register_decoy_region(base: usize, size: usize) -> bool`
-```rust
-pub fn register_decoy_region(base: usize, size: usize) -> bool;
-```
-- **Description**: Atomically registers a decoy memory region into the 8-slot global tracking table (`DECOY_REGIONS`).
-- **Returns**: `true` if registered; `false` if parameters are 0 or table is full.
+---
 
-### 8.14 `clear_decoy_regions()`
-```rust
-pub fn clear_decoy_regions();
-```
-- **Description**: Clears all registered slots in `DECOY_REGIONS`. Used for test harness cleanup.
+## 7. Process Clean Token & Diagnostic Functions
 
-### 8.15 `parse_ssn_from_stub(stub: &[u8]) -> Option<u32>`
-```rust
-pub fn parse_ssn_from_stub(stub: &[u8]) -> Option<u32>;
-```
-- **Description**: Scans x64 NTDLL export stub for prefix `[0x4C, 0x8B, 0xD1, 0xB8]` (`mov r10, rcx; mov eax, imm32`). Validates $0 < \text{ssn} < 0x1000$.
-- **Returns**: `Some(ssn)` if clean; `None` if hooked or malformed.
+- `pub fn expected_clean_token_for_process() -> u64` — Derives the non-zero, process-specific clean token from immutable `BASE_SEED` via `pure_bijective_kdf`, `arx_fold_token64`, and SplitMix64. Invariant across `reseed_with_token()` and `invalidate_cache()`.
+- `pub fn evaluate_stealth_header_state(...) -> bool` — Pure verification helper reconciling `STEALTH_BASELINE`, full 264-byte `erase_pe_header()`, and valid pre-init headers.
+- `pub static DIAGNOSTIC_MODE: AtomicBool` — Defaults to `cfg!(debug_assertions)` (`false` in release builds). Controlled via `pub fn set_diagnostic_mode(enabled: bool)`.
 
-### 8.16 `read_kuser_time_lock_free(base_addr: usize) -> u64`
-```rust
-pub unsafe fn read_kuser_time_lock_free(base_addr: usize) -> u64;
-```
-- **Description**: Performs lock-free reading of 64-bit timestamp from `KSYSTEM_TIME` structure in `KUSER_SHARED_DATA`. Repeats until `High1Time == High2Time` to prevent torn 32-bit rollovers.
+---
+
+## 8. Layer-Specific Public APIs
+
+### 8.1 `pe_integrity`
+- `pub unsafe fn init_shard_table() -> bool` / `pub fn is_shard_table_initialized() -> bool`
+- `pub fn get_text_va_bounds() -> Option<(usize, usize)>` / `pub fn get_text_section_bounds() -> Option<(u32, u32)>`
+- `pub fn heartbeat_check(seed: u32) -> u64` — Verifies one `.text` shard per call and updates `INTEGRITY_TOKEN`.
+- `pub fn verify_code_range_integrity(start_addr: usize, len: usize) -> Option<u64>` — Verifies all `.text` shards overlapping `[start_addr, start_addr + len)`.
+- `pub fn verify_all_shards_integrity() -> Option<u64>` — Verifies 100% of `.text` shards in `SHARD_TABLE` (or returns deterministic software binding on non-Windows).
+
+### 8.2 `seed_orchestrator`
+- `reconstruct() -> u32`, `hardened_recompose(b, h, p) -> u32`, `pure_bijective_kdf(x) -> u32`, `inv_pure_bijective_kdf(y) -> u32`, `project_u8_hardened(seed) -> u8`, `arx_fold_token64(token, domain_sep) -> u32`, `evaluate_dynamic_seed(threat_score, poison_token) -> u32`, `reseed_with_token(dynamic_token) -> u32`, `invalidate_cache()`, `get_epoch() -> u64`, `get_base_seed() -> u32`.
+
+### 8.3 `global_state` & `anti_debug`
+- `DetectionSeverity` (`Low = 10`, `Medium = 30`, `High = 60`, `Critical = 100`), `DetectionDetails`
+- `get_suspicion_score() -> u32`, `get_combined_score() -> u64`, `add_suspicion(severity)`, `try_add_suspicion(severity) -> bool`, `add_suspicion_at(severity, id)`, `recalculate_global_integrity()`, `validate_global_integrity() -> bool`, `initialize_veh_protection()` (warm-ups core integrity/VEH only; does not auto-run VM/CI/timing/driver checks).
+- `anti_debug::encrypt_data(plaintext)` / `anti_debug::decrypt_data(ciphertext)` — Upgraded to `sha256_ctr_xor` with deterministic domain nonce and poison-divergent keying.
+- `anti_debug::checkpoint_integrity_self_hash() -> bool` — Verifies both marker bounds and `verify_code_range_integrity`.
+
+### 8.4 `anti_dump`, `tiny_vm`, and `decoy_system`
+- `anti_dump`: `init_anti_dump() -> bool`, `register_decoy_region(base, size) -> bool`, `clear_decoy_regions()`, `read_decoy_regions_snapshot()`, `parse_ssn_from_stub(stub) -> Option<u32>`, `unsafe fn read_kuser_time_lock_free(base_addr) -> u64`, `unsafe fn check_system_liveness_via_kuser()`, `page_align_region(addr, size)`.
+- `tiny_vm`: `vm_execute(bc, enc, ctx) -> u64`, `vm_execute_with_keys(...) -> u64`, `vm_execute_with_options(..., enforce_anti_trace: bool) -> u64`, `get_opcode_name(op)` / `get_error_message(err)` (empty in release unless `DIAGNOSTIC_MODE` is enabled).
+- `decoy_system`: `const_fnv1a_bytes(bytes) -> u32`, `detect_decoy_tampering_by_hash(fn_hash: u32)`, `detect_decoy_tampering(function_name: &str)`, `is_decoy_payload_tampered(payload: &[u8]) -> bool`.
 
 ---
 
 ## 9. Thread Safety and Concurrency Contracts
 
-1. **Lock-Free Atomic State**: All shared counters, suspicion shards, decoy tracking slots, and poison flags are implemented using standard `std::sync::atomic` primitives (`AtomicU32`, `AtomicU64`, `AtomicBool`, `AtomicPtr`, `AtomicUsize`) with explicit `Ordering::SeqCst`, `Ordering::Acquire`, or `Ordering::Release`.
-2. **Process-Wide Singleton Hazard**: Because global state (`SUSPICION_SHARDS`, `POISON_SEED`, `GLOBAL_STATE_INITIALIZED`) is shared across all threads within the process, multi-threaded test runners (such as default `cargo test`) will experience cross-test interference. All integration tests and verification harnesses must be executed with single-thread constraints (`--test-threads=1`).
+All shared telemetry and lock structures (`SUSPICION_SHARDS`, `INTEGRITY_LOCK_OWNER`, `DECOY_WRITE_LOCK_OWNER`, `DECOY_SEQ`, `DV_LOCK_OWNER`, `DV_SEQ`, `POISON_SEED`) are process-wide statics. Production code is thread-safe (and deadlock-free under VEH `ExitThread(0)`), while test suites mutating global state **must** run with `--test-threads=1`.

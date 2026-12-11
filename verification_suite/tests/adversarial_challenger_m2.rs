@@ -32,7 +32,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use verification_suite::protector::{
-    global_state, pe_integrity, Corruptible, CANONICAL_CLEAN_TOKEN,
+    expected_clean_token_for_process, global_state, pe_integrity, seal_with_secret, verification,
+    Corruptible, EnvironmentPolicy, Protector, SecretCommitment, StaticSealedPayload,
+    VerificationError,
 };
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -340,8 +342,9 @@ fn test_adversarial_task1_live_shard_differential_non_cancellation() {
         (60u32, 61u32, 0xFFFF_0000_AAAA_5555u64),
     ];
 
+    let clean_token = expected_clean_token_for_process();
     for (s1, s2, d1) in test_seeds {
-        pe_integrity::INTEGRITY_TOKEN.store(CANONICAL_CLEAN_TOKEN, Ordering::Relaxed);
+        pe_integrity::INTEGRITY_TOKEN.store(clean_token, Ordering::Relaxed);
         let tok1_clean = pe_integrity::heartbeat_check(s1);
         let tok2_clean = pe_integrity::heartbeat_check(s2);
 
@@ -373,8 +376,9 @@ fn test_adversarial_task1_live_shard_differential_non_cancellation() {
 fn test_adversarial_task2_consecutive_mismatches_never_cycle_back() {
     let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
-    // Test starting from canonical clean token
-    let mut tok = CANONICAL_CLEAN_TOKEN;
+    // Test starting from process clean token
+    let clean_token = expected_clean_token_for_process();
+    let mut tok = clean_token;
     let mut history = HashSet::new();
     history.insert(tok);
 
@@ -382,10 +386,10 @@ fn test_adversarial_task2_consecutive_mismatches_never_cycle_back() {
     for step in 1..=k_steps {
         tok = evolve_mismatch_ref(tok);
 
-        // Security Invariant 1: Token MUST NOT equal CANONICAL_CLEAN_TOKEN at any step k >= 1
+        // Security Invariant 1: Token MUST NOT equal clean token at any step k >= 1
         assert_ne!(
-            tok, CANONICAL_CLEAN_TOKEN,
-            "CRITICAL VULNERABILITY: Token cycled back to CANONICAL_CLEAN_TOKEN at mismatch step {}!",
+            tok, clean_token,
+            "CRITICAL VULNERABILITY: Token cycled back to clean token at mismatch step {}!",
             step
         );
 
@@ -419,10 +423,11 @@ fn test_adversarial_task2_fixed_points_and_involutions_search() {
     let mut fixed_point_count = 0;
     let mut involution_count = 0;
 
+    let clean_token = expected_clean_token_for_process();
     // Check specific boundary tokens
     let special_tokens = [
         0u64,
-        CANONICAL_CLEAN_TOKEN,
+        clean_token,
         0xDEAD_DEAD_DEAD_DEADu64,
         0xBAAD_F00D_CAFE_BABEu64,
         0xFFFF_FFFF_FFFF_FFFFu64,
@@ -491,9 +496,10 @@ fn test_adversarial_task2_interleaved_match_mismatch_schedules() {
 
     let dummy_hash = 0x1234_5678u32;
 
+    let clean_token = expected_clean_token_for_process();
     for (idx, sched) in schedules.iter().enumerate() {
-        let mut clean_tok = CANONICAL_CLEAN_TOKEN;
-        let mut test_tok = CANONICAL_CLEAN_TOKEN;
+        let mut clean_tok = clean_token;
+        let mut test_tok = clean_token;
 
         for &is_match in sched {
             // Clean trajectory always matches
@@ -507,10 +513,10 @@ fn test_adversarial_task2_interleaved_match_mismatch_schedules() {
             }
         }
 
-        // Must not equal canonical clean token
+        // Must not equal clean token
         assert_ne!(
-            test_tok, CANONICAL_CLEAN_TOKEN,
-            "Schedule {} restored token to CANONICAL_CLEAN_TOKEN!",
+            test_tok, clean_token,
+            "Schedule {} restored token to clean token!",
             idx
         );
         // Must not equal clean trajectory
@@ -565,19 +571,20 @@ fn test_adversarial_task2_live_pe_memory_50_consecutive_mismatches() {
         old_protect,
     };
 
-    pe_integrity::INTEGRITY_TOKEN.store(CANONICAL_CLEAN_TOKEN, Ordering::Relaxed);
+    let clean_token = expected_clean_token_for_process();
+    pe_integrity::INTEGRITY_TOKEN.store(clean_token, Ordering::Relaxed);
     global_state::POISON_SEED.store(0, Ordering::Relaxed);
 
     let mut seen_tokens = HashSet::new();
-    seen_tokens.insert(CANONICAL_CLEAN_TOKEN);
+    seen_tokens.insert(clean_token);
 
     for step in 1..=50 {
         let tok = pe_integrity::heartbeat_check(0);
         let poison = global_state::POISON_SEED.load(Ordering::Relaxed);
 
         assert_ne!(
-            tok, CANONICAL_CLEAN_TOKEN,
-            "Step {} unexpectedly matched CANONICAL_CLEAN_TOKEN!",
+            tok, clean_token,
+            "Step {} unexpectedly matched clean token!",
             step
         );
         assert!(
@@ -605,13 +612,13 @@ fn test_adversarial_task2_live_pe_memory_50_consecutive_mismatches() {
 // ============================================================================
 
 /// Test 3.1: Clean State Preservation Across Extreme Boundaries
-/// Verifies that when token == CANONICAL_CLEAN_TOKEN and score == 0, ALL types
+/// Verifies that when token == expected_clean_token_for_process() and score == 0, ALL types
 /// (String, Vec<u8>, bool, u32, f64) preserve their inputs 100% without mutation,
 /// including pathological float values (subnormals, infinities) and giant collections.
 #[test]
 fn test_adversarial_task3_corruptible_clean_preservation_exhaustive() {
     let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let clean_token = CANONICAL_CLEAN_TOKEN;
+    let clean_token = expected_clean_token_for_process();
 
     // 1. Boolean preservation
     assert_eq!(true.corrupt_if_needed(clean_token), true);
@@ -690,7 +697,7 @@ fn test_adversarial_task3_corruptible_clean_preservation_exhaustive() {
 }
 
 /// Test 3.2: Adversarial Characterization of Corruptible Under Poisoned Tokens
-/// Rigorously analyzes and confirms the behavior of all 5 types when token != CANONICAL_CLEAN_TOKEN.
+/// Rigorously analyzes and confirms the behavior of all 5 types when token != expected_clean_token_for_process().
 /// Uncovers and validates mathematical edge cases:
 /// 1. f64: 0.0 * factor == 0.0 (zero is immune to multiplicative corruption).
 /// 2. u32: When token as u32 == 0, self.wrapping_add(0) == self (lower-32-bit zero boundary).
@@ -730,41 +737,30 @@ fn test_adversarial_task3_poisoned_corruptible_mathematical_edge_cases() {
         "ASCII String failed to corrupt under poisoned token!"
     );
 
-    // Edge Case Discovery 1: UTF-8 character length vs byte length boundary
-    // In String::corrupt_if_needed:
-    //   let idx = (token % s.len() as u64) as usize; // byte length
-    //   let mut chars: Vec<char> = s.chars().collect(); // char count
-    // If s contains 4-byte characters (like '🦀'), s.len() == 4, but chars.len() == 1.
-    // When token % 4 in {1, 2, 3}, idx >= chars.len(), so chars.get_mut(idx) is None!
+    // Fixed UTF-8 character-count indexing: s.chars().count() == 1, so token % 1 == 0 -> mutates cleanly
     let crab_str = "🦀".to_string();
     assert_eq!(crab_str.len(), 4);
     assert_eq!(crab_str.chars().count(), 1);
 
-    // With token = 1, idx = 1 % 4 = 1 >= chars.len() (1) -> String returns unmutated!
-    let token_crab_bypass = 1u64;
-    let crab_result = crab_str.clone().corrupt_if_needed(token_crab_bypass);
-    assert_eq!(
+    let token_crab_1 = 1u64;
+    let crab_result = crab_str.clone().corrupt_if_needed(token_crab_1);
+    assert_ne!(
         crab_result, crab_str,
-        "EMPIRICAL FINDING: Multi-byte UTF-8 string returns unmutated when token % byte_len >= char_count!"
+        "UTF-8 String::corrupt_if_needed must mutate multi-byte chars via char count indexing!"
     );
 
-    // With token = 4 (or 0), idx = 0 < 1 -> String IS mutated!
     let token_crab_corrupt = 4u64;
     let crab_mutated = crab_str.clone().corrupt_if_needed(token_crab_corrupt);
     assert_ne!(crab_mutated, crab_str, "String with idx = 0 must mutate!");
 
-    // Edge Case Discovery 2: u32 lower-32-bit zero vulnerability
-    // In u32::corrupt_if_needed:
-    //   self.wrapping_add(token as u32)
-    // If token has lower 32 bits == 0 (e.g. 0xDEAD_BEEF_0000_0000), token as u32 == 0.
-    // Then val.wrapping_add(0) == val -> u32 is NOT corrupted!
+    // Fixed u32 lower-32-bit zero fallback: delta falls back to 1 when (token as u32) == 0
     let token_lower_zero = 0xDEAD_BEEF_0000_0000u64;
-    assert_ne!(token_lower_zero, CANONICAL_CLEAN_TOKEN);
+    assert_ne!(token_lower_zero, expected_clean_token_for_process());
     let original_u32 = 42u32;
     let res_u32_lower_zero = original_u32.corrupt_if_needed(token_lower_zero);
-    assert_eq!(
+    assert_ne!(
         res_u32_lower_zero, original_u32,
-        "EMPIRICAL FINDING: u32 returns unmutated when poisoned token has lower 32 bits == 0!"
+        "u32::corrupt_if_needed must still mutate via delta=1 when lower 32 bits == 0!"
     );
 
     // However, for typical poisoned tokens where lower 32 bits != 0, u32 IS corrupted:
@@ -794,7 +790,7 @@ fn test_adversarial_task3_poisoned_corruptible_mathematical_edge_cases() {
     assert!(nan_f64.corrupt_if_needed(poisoned_token).is_nan());
 
     // Non-zero normal floats ARE corrupted:
-    let normal_f64 = 3.14159f64;
+    let normal_f64 = 3.125f64;
     let res_f64 = normal_f64.corrupt_if_needed(poisoned_token);
     assert_ne!(
         res_f64, normal_f64,
@@ -831,4 +827,204 @@ fn test_adversarial_task4_trapdoor_state_escape() {
             "Mismatch output remained 0xDEAD_DEAD_DEAD_DEAD!"
         );
     }
+}
+
+// ============================================================================
+// 5. TASK 5: R1 & R2 SECURITY REALIGNMENT ACCEPTANCE TESTS
+// ============================================================================
+
+struct EnvVarRestoreGuard(Vec<(&'static str, Option<String>)>);
+
+impl EnvVarRestoreGuard {
+    fn set(pairs: &[(&'static str, &str)]) -> Self {
+        let mut saved = Vec::with_capacity(pairs.len());
+        for &(k, v) in pairs {
+            saved.push((k, std::env::var(k).ok()));
+            std::env::set_var(k, v);
+        }
+        Self(saved)
+    }
+}
+
+impl Drop for EnvVarRestoreGuard {
+    fn drop(&mut self) {
+        for (k, prev) in self.0.drain(..) {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
+struct AdvGlobalStateGuard {
+    orig_init: bool,
+    orig_poison: u64,
+    orig_enc: u8,
+    orig_vm: u8,
+    orig_integrity: u64,
+    orig_decay: u64,
+    orig_pre_init: u32,
+    orig_pending_veh: u32,
+    orig_diagnostic: bool,
+    orig_sip0: u64,
+    orig_sip1: u64,
+    orig_sip2: u64,
+    orig_sip3: u64,
+    orig_shards: Vec<u32>,
+}
+
+impl AdvGlobalStateGuard {
+    fn capture() -> Self {
+        Self {
+            orig_init: global_state::GLOBAL_STATE_INITIALIZED.load(Ordering::SeqCst),
+            orig_poison: global_state::POISON_SEED.load(Ordering::SeqCst),
+            orig_enc: global_state::GLOBAL_ENCRYPTION_KEY.load(Ordering::SeqCst),
+            orig_vm: global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst),
+            orig_integrity: global_state::GLOBAL_INTEGRITY_HASH.load(Ordering::SeqCst),
+            orig_decay: global_state::GLOBAL_LAST_DECAY_TIME.load(Ordering::SeqCst),
+            orig_pre_init: global_state::PRE_INIT_SUSPICION.load(Ordering::SeqCst),
+            orig_pending_veh: global_state::PENDING_VEH_SUSPICION.load(Ordering::SeqCst),
+            orig_diagnostic: global_state::DIAGNOSTIC_MODE.load(Ordering::SeqCst),
+            orig_sip0: global_state::GLOBAL_SIPHASH_V0.load(Ordering::SeqCst),
+            orig_sip1: global_state::GLOBAL_SIPHASH_V1.load(Ordering::SeqCst),
+            orig_sip2: global_state::GLOBAL_SIPHASH_V2.load(Ordering::SeqCst),
+            orig_sip3: global_state::GLOBAL_SIPHASH_V3.load(Ordering::SeqCst),
+            orig_shards: global_state::SUSPICION_SHARDS
+                .iter()
+                .map(|s| s.load(Ordering::SeqCst))
+                .collect(),
+        }
+    }
+
+    fn reset_clean() {
+        global_state::GLOBAL_STATE_INITIALIZED.store(false, Ordering::SeqCst);
+        global_state::PRE_INIT_SUSPICION.store(0, Ordering::SeqCst);
+        global_state::PENDING_VEH_SUSPICION.store(0, Ordering::SeqCst);
+        global_state::POISON_SEED.store(0, Ordering::SeqCst);
+        global_state::GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
+        global_state::GLOBAL_VIRTUAL_MACHINE_KEY.store(0x42, Ordering::SeqCst);
+        global_state::initialize_veh_protection();
+    }
+}
+
+impl Drop for AdvGlobalStateGuard {
+    fn drop(&mut self) {
+        for (i, &v) in self.orig_shards.iter().enumerate() {
+            global_state::SUSPICION_SHARDS[i].store(v, Ordering::SeqCst);
+        }
+        global_state::GLOBAL_LAST_DECAY_TIME.store(self.orig_decay, Ordering::SeqCst);
+        global_state::GLOBAL_INTEGRITY_HASH.store(self.orig_integrity, Ordering::SeqCst);
+        global_state::POISON_SEED.store(self.orig_poison, Ordering::SeqCst);
+        global_state::GLOBAL_ENCRYPTION_KEY.store(self.orig_enc, Ordering::SeqCst);
+        global_state::GLOBAL_VIRTUAL_MACHINE_KEY.store(self.orig_vm, Ordering::SeqCst);
+        global_state::PRE_INIT_SUSPICION.store(self.orig_pre_init, Ordering::SeqCst);
+        global_state::PENDING_VEH_SUSPICION.store(self.orig_pending_veh, Ordering::SeqCst);
+        global_state::DIAGNOSTIC_MODE.store(self.orig_diagnostic, Ordering::SeqCst);
+        global_state::GLOBAL_SIPHASH_V0.store(self.orig_sip0, Ordering::SeqCst);
+        global_state::GLOBAL_SIPHASH_V1.store(self.orig_sip1, Ordering::SeqCst);
+        global_state::GLOBAL_SIPHASH_V2.store(self.orig_sip2, Ordering::SeqCst);
+        global_state::GLOBAL_SIPHASH_V3.store(self.orig_sip3, Ordering::SeqCst);
+        global_state::GLOBAL_STATE_INITIALIZED.store(self.orig_init, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn test_adversarial_r1_domain_separation_and_capability_mask_tampering() {
+    let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = AdvGlobalStateGuard::capture();
+
+    let protector = Protector::new(0x5150_1337);
+    AdvGlobalStateGuard::reset_clean();
+
+    // 1. PBKDF2 derive_domain_key domain separation & iteration-count sensitivity
+    let salt = *b"r1-adv-salt-0001";
+    let ctx = *b"r1-adv-ctx--0001";
+    let demo_secret = b"FDBG-DEMO-CAPA-9X7M-4K2P-8Q5W-3Z6J";
+    let k_verify_1 = verification::derive_domain_key(&salt, b"fdebug:verify:v1", demo_secret, 1);
+    let k_verify_10 = verification::derive_domain_key(&salt, b"fdebug:verify:v1", demo_secret, 10);
+    let k_seal_10 = verification::derive_domain_key(&salt, b"fdebug:seal:v1\0\0", demo_secret, 10);
+    assert_ne!(k_verify_1, k_verify_10);
+    assert_ne!(k_verify_10, k_seal_10);
+
+    // 2. Non-invertible SecretCommitment + StaticSealedPayload unsealing
+    let commitment = SecretCommitment::from_secret(demo_secret, salt, ctx, 64);
+    let sealed = seal_with_secret(
+        demo_secret,
+        &commitment,
+        *b"r1-adv-nonce-001",
+        b"crackme-banner-aad",
+        b"[ACCESS GRANTED] Capability unsealed",
+    );
+    let static_view = StaticSealedPayload {
+        nonce: &sealed.nonce,
+        aad: &sealed.aad,
+        ciphertext: &sealed.ciphertext,
+        tag: &sealed.tag,
+    };
+
+    let cap = protector
+        .verify_secret(demo_secret, &commitment)
+        .expect("demo secret should verify cleanly");
+    assert_eq!(
+        cap.unseal_static(&static_view).as_deref(),
+        Ok(b"[ACCESS GRANTED] Capability unsealed".as_slice())
+    );
+    assert_ne!(cap.integrity_binding(), 0);
+
+    // 3. Full `.text` shard integrity & code range coverage
+    #[cfg(target_os = "windows")]
+    {
+        assert!(pe_integrity::verify_all_shards_integrity().is_some());
+        assert!(pe_integrity::verify_code_range_integrity(0x1000, 64).is_none());
+    }
+
+    // 4. Wrong secret & tampered state fail verification
+    assert!(matches!(
+        protector.verify_secret(b"FDBG-WRONG-KEY-0000-0000-0000-0000", &commitment),
+        Err(VerificationError::InvalidCredential)
+    ));
+    global_state::POISON_SEED.store(0x8000_0000_DEAD_BEEF, Ordering::SeqCst);
+    assert!(matches!(
+        protector.verify_secret(demo_secret, &commitment),
+        Err(VerificationError::RuntimeStatePoisoned)
+    ));
+}
+
+#[test]
+fn test_adversarial_r2_opt_in_ci_vm_env_isolation() {
+    let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = AdvGlobalStateGuard::capture();
+    let _env_guard = EnvVarRestoreGuard::set(&[
+        ("CI", "true"),
+        ("GITHUB_ACTIONS", "true"),
+        ("TF_BUILD", "1"),
+    ]);
+
+    let protector = Protector::new(0x2026_0001);
+    AdvGlobalStateGuard::reset_clean();
+
+    let secret = b"FDBG-DEMO-CAPA-9X7M-4K2P-8Q5W-3Z6J";
+    let commitment =
+        SecretCommitment::from_secret(secret, *b"r2-adv-salt-0001", *b"r2-adv-ctx--0001", 16);
+
+    // Default policy succeeds cleanly in CI without elevating suspicion
+    let cap = protector
+        .verify_secret_with_env_gate(secret, &commitment)
+        .expect("default policy must not block CI");
+    assert_eq!(global_state::get_suspicion_score(), 0);
+    drop(cap);
+
+    // Strict opt-in policy returns EnvironmentBlocked deterministically before InvalidCredential
+    let strict = Protector::new_with_policy(0x2026_0001, EnvironmentPolicy::strict_opt_in());
+    assert!(strict.assess_environment().is_ci);
+    assert_eq!(global_state::get_suspicion_score(), 0);
+    assert!(matches!(
+        strict.verify_secret_with_env_gate(b"invalid-secret", &commitment),
+        Err(VerificationError::EnvironmentBlocked)
+    ));
+    assert!(matches!(
+        strict.verify_secret(b"invalid-secret", &commitment),
+        Err(VerificationError::InvalidCredential)
+    ));
 }

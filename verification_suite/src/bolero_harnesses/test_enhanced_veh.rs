@@ -762,7 +762,7 @@ fn prop_enhanced_veh_full_text_phase1_and_synthetic_single_step() {
                     assert!(!hdr_ok);
                 }
 
-                // Populate shard table so pe_integrity::get_text_section_bounds() returns the tail anchor
+                // Populate shard table so pe_integrity::get_text_section_bounds() returns 100% of .text
                 unsafe {
                     crate::protector::pe_integrity::init_shard_table();
                 }
@@ -771,9 +771,20 @@ fn prop_enhanced_veh_full_text_phase1_and_synthetic_single_step() {
 
                 let (full_rva, full_size) = unsafe { get_full_text_section_bounds(base) }
                     .expect("full .text bounds must resolve");
-                let (anchor_rva, anchor_size) =
+                let (shard_rva, shard_size) =
                     crate::protector::pe_integrity::get_text_section_bounds()
-                        .expect("anchor .text bounds must resolve");
+                        .expect("shard .text bounds must resolve");
+                assert_eq!(shard_rva, full_rva);
+                assert_eq!(shard_size, full_size);
+
+                let (anchor_rva, anchor_size) =
+                    crate::protector::pe_integrity::adjust_text_bounds_with_anchor(
+                        full_rva,
+                        full_size,
+                        base as usize,
+                        crate::protector::pe_integrity::INERT_TEXT_ANCHOR.as_ptr() as usize,
+                    )
+                    .expect("anchor .text bounds must resolve");
                 assert!(full_rva <= anchor_rva);
                 assert_eq!(full_rva + full_size, anchor_rva + anchor_size);
 

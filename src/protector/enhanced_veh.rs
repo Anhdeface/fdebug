@@ -255,7 +255,7 @@ pub unsafe fn resolve_pe_text_bounds_from_base(base_addr: *const u8) -> Option<(
             if sec.name == *b".text\0\0\0" {
                 return Some((sec.virtual_address, sec.virtual_size));
             }
-            if fallback_text.is_none() && &sec.name[0..5] == b".text" {
+            if fallback_text.is_none() && sec.name.get(..5) == Some(b".text".as_slice()) {
                 fallback_text = Some((sec.virtual_address, sec.virtual_size));
             }
         }
@@ -292,10 +292,17 @@ pub unsafe fn get_full_text_section_bounds(base_addr: *const u8) -> Option<(u32,
 /// **MASTER INITIALIZATION**: Register the one and only VEH handler.
 /// This should be called exactly once during protector startup.
 pub fn init_master_veh() {
-    use std::sync::Once;
-    static INIT: Once = Once::new();
+    use std::sync::atomic::AtomicU8;
+    static INIT_STATE: AtomicU8 = AtomicU8::new(0);
 
-    INIT.call_once(|| {
+    if INIT_STATE.load(Ordering::Acquire) == 2 {
+        return;
+    }
+
+    if INIT_STATE
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
         unsafe {
             let base = GetModuleHandleW(ptr::null());
             if !base.is_null() {
@@ -304,7 +311,12 @@ pub fn init_master_veh() {
             // Register as FIRST handler (1) to pre-empt everything else
             AddVectoredExceptionHandler(1, Some(master_veh_handler));
         }
-    });
+        INIT_STATE.store(2, Ordering::Release);
+    } else {
+        while INIT_STATE.load(Ordering::Acquire) != 2 {
+            std::hint::spin_loop();
+        }
+    }
 }
 
 /// Reference evaluation of VEH Phase 1 entry filtering with guard page exception preservation (FLAW-04)
@@ -746,12 +758,17 @@ pub unsafe fn verify_drx_integrity(context: &CONTEXT) -> bool {
     let k = 0x55u8;
 
     let push_byte = |bc: &mut [u8; 240], cursor: &mut usize, b: u8| {
-        bc[*cursor] = b;
-        *cursor += 1;
+        if let Some(slot) = bc.get_mut(*cursor) {
+            *slot = b;
+            *cursor += 1;
+        }
     };
     let push_u64 = |bc: &mut [u8; 240], cursor: &mut usize, v: u64| {
-        bc[*cursor..*cursor + 8].copy_from_slice(&v.to_le_bytes());
-        *cursor += 8;
+        let end = cursor.saturating_add(8);
+        if let Some(slice) = bc.get_mut(*cursor..end) {
+            slice.copy_from_slice(&v.to_le_bytes());
+            *cursor = end;
+        }
     };
     let push_eq = |bc: &mut [u8; 240], cursor: &mut usize, a: u64, b: u64| {
         push_byte(bc, cursor, VmOp::op_load_imm());

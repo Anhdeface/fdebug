@@ -30,7 +30,7 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
-use verification_suite::protector::{global_state, pe_integrity, CANONICAL_CLEAN_TOKEN};
+use verification_suite::protector::{global_state, pe_integrity};
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
 
