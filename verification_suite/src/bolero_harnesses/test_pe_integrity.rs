@@ -99,6 +99,50 @@ pub struct SectionShardingInput {
     pub seed: u32,
 }
 
+/// Locate a byte offset **inside shard 0** of the live `.text` section that is
+/// safe to tamper with.
+///
+/// `heartbeat_check(0)` re-hashes only shard 0 (the first `SHARD_SIZE` bytes of
+/// `.text`), so a live tamper must land there. Targeting `text_rva + 0` is *not*
+/// safe: the first byte of the section belongs to whichever function the linker
+/// happened to place first, so flipping it corrupts live code and the process
+/// dies with `STATUS_ACCESS_VIOLATION` (0xC0000005) before any assertion runs.
+/// That is exactly what happened when the string-obfuscation work shifted the
+/// code layout - the test passed only by accident of the previous layout.
+///
+/// This helper scans shard 0 for a compiler-emitted inter-function alignment
+/// fill run (`INT3` = 0xCC, then NUL) which by construction is never part of an
+/// instruction stream, and returns an offset in the middle of it.
+#[cfg(target_os = "windows")]
+unsafe fn find_safe_tamper_offset(text_ptr: *const u8, shard_len: usize) -> Option<usize> {
+    const MIN_FILL_RUN: usize = 8;
+    if shard_len < MIN_FILL_RUN {
+        return None;
+    }
+    let slice = std::slice::from_raw_parts(text_ptr, shard_len);
+
+    // Prefer INT3 padding: the compiler emits it purely as alignment filler
+    // between functions, so it can never be reached by the instruction pointer.
+    for fill in [0xCCu8, 0x00u8] {
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        for (i, &b) in slice.iter().enumerate() {
+            if b == fill {
+                if run_len == 0 {
+                    run_start = i;
+                }
+                run_len += 1;
+                if run_len >= MIN_FILL_RUN {
+                    return Some(run_start + run_len / 2);
+                }
+            } else {
+                run_len = 0;
+            }
+        }
+    }
+    None
+}
+
 /// Feature 22: Bolero PE Integrity 1KB Section Sharding Bounds Algebra
 /// Invariants:
 /// 1. Bounds safety: 0 < chunk_size <= 1024, offset + chunk_size <= text_size.
@@ -291,11 +335,24 @@ fn prop_live_heartbeat_mismatch_branch_non_involution_and_poison() {
     let _state_guard = PeIntegrityStateGuard::acquire();
     let _ = heartbeat_check(0);
 
-    let (text_rva, _) = get_text_section_bounds().expect("PE .text bounds must be initialized");
+    let (text_rva, text_size) =
+        get_text_section_bounds().expect("PE .text bounds must be initialized");
     let base = unsafe { GetModuleHandleW(std::ptr::null()) };
     assert!(!base.is_null(), "GetModuleHandleW returned null");
+    let text_ptr = unsafe { base.add(text_rva as usize) };
 
-    let target_ptr = unsafe { base.add(text_rva as usize) };
+    // Tamper inside shard 0 (the shard `heartbeat_check(0)` re-hashes) but ONLY
+    // in compiler alignment filler, never in live instruction bytes - see
+    // `find_safe_tamper_offset`.
+    const SHARD_SIZE: usize = 1024;
+    let shard_len = std::cmp::min(SHARD_SIZE, text_size as usize);
+    let safe_off = unsafe { find_safe_tamper_offset(text_ptr, shard_len) }
+        .expect("shard 0 must contain an alignment fill run to tamper with");
+    assert!(
+        safe_off < SHARD_SIZE,
+        "safe tamper offset {safe_off} must stay inside shard 0"
+    );
+    let target_ptr = unsafe { text_ptr.add(safe_off) };
     let mut old_protect = 0u32;
     let ok = unsafe {
         VirtualProtect(

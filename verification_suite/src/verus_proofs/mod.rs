@@ -26,6 +26,7 @@ pub mod public_key_material_proofs;
 pub mod seed_orchestration;
 pub mod silent_corruption_math;
 pub mod stealth_veh_invariants;
+pub mod string_obfuscation_proofs;
 pub mod tiny_vm_semantics;
 
 pub use anti_debug_invariants::*;
@@ -36,4 +37,5 @@ pub use public_key_material_proofs::*;
 pub use seed_orchestration::*;
 pub use silent_corruption_math::*;
 pub use stealth_veh_invariants::*;
+pub use string_obfuscation_proofs::*;
 pub use tiny_vm_semantics::*;

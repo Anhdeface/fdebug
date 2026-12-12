@@ -107,7 +107,12 @@ fn main() {
     println!("\n[*] Process environment suspicion: {}", score);
 
     if score >= 100 {
-        println!("[!] DATA INTEGRITY COMPROMISED - Execution poisoned by debugger");
+        // Obfuscated so the verdict text never lands in `.rdata`; a static
+        // analyst scanning the binary cannot read the failure message.
+        let msg = fuckDebug::dynamic_str!(
+            "[!] DATA INTEGRITY COMPROMISED - Execution poisoned by debugger"
+        );
+        println!("{}", String::from_utf8_lossy(&msg));
 
         #[cfg(all(debug_assertions, target_os = "windows"))]
         {
@@ -122,6 +127,7 @@ fn main() {
             }
         }
     } else {
-        println!("[+] Operational environment safe.");
+        let msg = fuckDebug::dynamic_str!("[+] Operational environment safe.");
+        println!("{}", String::from_utf8_lossy(&msg));
     }
 }

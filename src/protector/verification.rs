@@ -23,8 +23,30 @@ use crate::protector::seed_orchestrator;
 #[cfg(target_os = "windows")]
 use crate::protector::{anti_debug, global_state, pe_integrity, tiny_vm};
 
-const VERIFY_DOMAIN_PREFIX: &[u8; 16] = b"fdebug:verify:v1";
-const SEAL_DOMAIN_PREFIX: &[u8; 16] = b"fdebug:seal:v1\0\0";
+/// Verify-domain separator, decoded from its obfuscated form at first use.
+///
+/// The literal exists in the binary only as position-dependent keystream
+/// ciphertext (see `tiny_vm::string_keystream_byte`), so a static analyst cannot
+/// recover it with `strings` or a hex scan.
+#[inline(never)]
+fn verify_domain_prefix() -> [u8; 16] {
+    let buf = crate::dynamic_str!("fdebug:verify:v1");
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&buf);
+    out
+}
+
+/// Seal-domain separator, decoded from its obfuscated form at first use.
+///
+/// `SEAL_DOMAIN_PREFIX` was a 16-byte buffer holding the 14-byte tag plus two
+/// trailing NULs; the zero padding is reproduced here explicitly.
+#[inline(never)]
+fn seal_domain_prefix() -> [u8; 16] {
+    let buf = crate::dynamic_str!("fdebug:seal:v1");
+    let mut out = [0u8; 16];
+    out[..14].copy_from_slice(&buf);
+    out
+}
 
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -352,14 +374,14 @@ impl SecretCommitment {
     /// Protected release binaries should embed precomputed `const` `SecretCommitment` bytes
     /// rather than calling `from_secret` with a literal secret at runtime.
     pub fn from_secret(secret: &[u8], salt: [u8; 16], context: [u8; 16], iterations: u32) -> Self {
-        let domain = build_domain_tag(VERIFY_DOMAIN_PREFIX, &context);
+        let domain = build_domain_tag(&verify_domain_prefix(), &context);
         let expected_digest = derive_domain_key(&salt, &domain, secret, iterations);
         Self::new(salt, context, expected_digest, iterations)
     }
 
     /// Computes the verification digest for a runtime `candidate` secret.
     pub fn compute_candidate_digest(&self, candidate: &[u8]) -> [u8; 32] {
-        let domain = build_domain_tag(VERIFY_DOMAIN_PREFIX, &self.context);
+        let domain = build_domain_tag(&verify_domain_prefix(), &self.context);
         derive_domain_key(&self.salt, &domain, candidate, self.iterations)
     }
 }
@@ -391,7 +413,7 @@ pub fn seal_with_secret(
     aad: &[u8],
     plaintext: &[u8],
 ) -> SealedPayload {
-    let seal_domain = build_domain_tag(SEAL_DOMAIN_PREFIX, &commitment.context);
+    let seal_domain = build_domain_tag(&seal_domain_prefix(), &commitment.context);
     let mut seal_key = derive_domain_key(
         &commitment.salt,
         &seal_domain,
@@ -736,7 +758,7 @@ pub(crate) fn verify_commitment_coupled(
         enable_timing_checks,
     );
 
-    let seal_domain = build_domain_tag(SEAL_DOMAIN_PREFIX, &commitment.context);
+    let seal_domain = build_domain_tag(&seal_domain_prefix(), &commitment.context);
     let mut raw_seal_key = derive_domain_key(
         &commitment.salt,
         &seal_domain,
@@ -783,6 +805,18 @@ pub(crate) fn verify_commitment_coupled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The obfuscated domain accessors must produce byte-identical values to the
+    /// plaintext constants they replaced, otherwise every existing sealed payload
+    /// and every precomputed `SecretCommitment` would silently break.
+    #[test]
+    fn test_obfuscated_domain_prefixes_are_byte_identical() {
+        assert_eq!(&verify_domain_prefix(), b"fdebug:verify:v1");
+        // The seal prefix is a 16-byte zero-padded buffer: 14 chars + 2 zeros.
+        let mut expected = [0u8; 16];
+        expected[..14].copy_from_slice(b"fdebug:seal:v1");
+        assert_eq!(&seal_domain_prefix(), &expected);
+    }
 
     fn hex_decode_32(hex: &str) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -911,7 +945,7 @@ mod tests {
         let fake_cap = VerifiedCapability {
             capability_key: derive_domain_key(
                 &salt,
-                &build_domain_tag(SEAL_DOMAIN_PREFIX, &ctx),
+                &build_domain_tag(&seal_domain_prefix(), &ctx),
                 wrong_secret,
                 32,
             ),

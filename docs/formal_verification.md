@@ -1,6 +1,6 @@
 # Formal Verification & Defect Remediation Ledger
 
-This document provides the formal mathematical specification, deductive proof models, property-based testing framework, and historical defect remediation ledger for `fuckDebug` (version 0.3.1).
+This document provides the formal mathematical specification, deductive proof models, property-based testing framework, and historical defect remediation ledger for `fuckDebug` (version 0.3.2).
 
 Related documentation:
 - [Architecture Specification](architecture.md)
@@ -24,9 +24,9 @@ The verification infrastructure for `fuckDebug` is implemented within the `verif
 |     Verus Formal Deductive    |             |   Bolero Property-Based       |
 |          SMT Proofs           |             |       Fuzzing Suite           |
 +-------------------------------+             +-------------------------------+
-| * Bitvector arithmetic        |             | * 134 Library tests(102 Bolero|
-|   modulo 2^32 and 2^64        |             |   harnesses, 23 Verus, 9 shim)|
-| * Z3 SMT solver verification  |             | * 152 E2E Hardening tests     |
+| * Bitvector arithmetic        |             | * 158 Library tests(114 Bolero|
+|   modulo 2^32 and 2^64        |             |   harnesses, 31 Verus, 13 shim)|
+| * Z3 SMT solver verification  |             | * 146 E2E Hardening tests     |
 | * Zero unverified axioms      |             | * Dynamic boundary fuzzing    |
 | * Zero proof admissions       |             | * Metamorphic testing         |
 +-------------------------------+             +-------------------------------+
@@ -225,7 +225,7 @@ $$\text{plain} = (\text{raw} \oplus K_t \oplus \text{token} \oplus \text{salt}) 
 
 ## 3. Bolero Property-Based Fuzzing Suite
 
-The verification sub-workspace includes 134 `--lib` verification tests in `verification_suite/src/lib.rs` (102 tests across all 10 Bolero harness modules, 23 Verus `mod tests` runtime cross-checks alongside live Bolero `exec_*` companion checks across all 8 Verus modules, and 9 module shim equivalence tests), plus 152 opaque-box `bolero::check!` tests in `verification_suite/tests/e2e_hardening_suite.rs`.
+The verification sub-workspace includes 158 `--lib` verification tests in `verification_suite/src/lib.rs` (114 tests across all 12 Bolero harness modules, 31 Verus `mod tests` runtime cross-checks alongside live Bolero `exec_*` companion checks across all 10 Verus modules, and 13 module shim equivalence tests), plus 146 opaque-box `bolero::check!` tests in `verification_suite/tests/e2e_hardening_suite.rs`.
 
 ### 3.1 Harness Census by Module
 
@@ -242,9 +242,11 @@ The verification sub-workspace includes 134 `--lib` verification tests in `verif
 | Global State | `test_global_state.rs` | 19 | Additive scattering conservation, `try_add_suspicion` lock-free `PENDING_VEH_SUSPICION` deferred accumulation & `try_lock()` load sensor, thread-owned `INTEGRITY_LOCK_OWNER` / `DECOY_WRITE_LOCK_OWNER` exclusion across `safe_exit_stub` (`ExitThread(0)`), SipHash validation roundtrip, 64/64 active/decoy partition, time decay bounds, `INTEGRITY_LOCK_OWNER` concurrency, non-involutory poisoning, honeytrap alarm, one-way trip-latch restoration across iterations |
 | Protector Facade | `test_protector.rs` | 11+ | Clean `run_secure`/vaults, `expected_clean_token_for_process()`, `evaluate_stealth_header_state`, post-init `erase_pe_header` 264B stealth parity, `sha256_ctr_xor` `encrypt_data`/`decrypt_data`, `seal_authenticated`/`unseal_authenticated`, `verify_secret`/`verify_secret_with_env_gate` + `EnvironmentPolicy` opt-in gating, `SecureResult::into_inner` (incl. `i64`), UTF-8/`u32::MAX` soft corruption, subprocess isolation |
 | Public Key Material | `test_public_key_material.rs` | 2 | Stream keystream non-reconstructibility from public state (exhaustive $2^{16}$ `(enc, vm)` search), one-way trip latch & suspicion non-resettability from external writes |
-| Verus Proof Models | `verus_proofs/*.rs` | 23 | SMT model runtime cross-checks across 9 modules (`pe_integrity_math`, `seed_orchestration`, `global_state_invariants`, `tiny_vm_semantics`, `anti_dump_decoy_invariants`, `stealth_veh_invariants`, `silent_corruption_math`, `anti_debug_invariants`, `public_key_material_proofs`) |
+| String Obfuscation | `test_string_obfuscation.rs` | 11 | Offline key-space enumeration (A1), ciphertext frequency leakage (A2), public-location key derivability (A3), hardened roundtrip, SplitMix64 permutation, keystream non-constancy, aggregate collision-rate bound |
+| Obfuscation Guard | `test_obfuscation_guard.rs` | 3 | Active schedule is hardened, no bare security plaintext in `src/`, obfuscation macros actually wired in (mutation-verified) |
+| Verus Proof Models | `verus_proofs/*.rs` | 31 | SMT model runtime cross-checks across 10 modules (`pe_integrity_math`, `seed_orchestration`, `global_state_invariants`, `tiny_vm_semantics`, `anti_dump_decoy_invariants`, `stealth_veh_invariants`, `silent_corruption_math`, `anti_debug_invariants`, `public_key_material_proofs`, `string_obfuscation_proofs`) |
 | Module Shims | `shims/*.rs` | 9 | Shim boundary equivalence with parent crate private functions |
-| **Total (`--lib`)** | | **138** | **100% Pass Rate under single-threaded execution (`-- --test-threads=1`)** |
+| **Total (`--lib`)** | | **158** | **100% Pass Rate under single-threaded execution (`-- --test-threads=1`)** |
 
 ### 3.2 Execution Instructions
 
@@ -654,6 +656,34 @@ Two findings were proven empirically before remediation, then fixed test-first (
 | **POC-2** | **Reversible Poison Latch**: `POISON_SEED`, `SUSPICION_SHARDS`, `GLOBAL_ENCRYPTION_KEY` and `GLOBAL_VIRTUAL_MACHINE_KEY` are `pub static`, while the "clean" values are computable from public exports (`base_seed ^ 0xCAFEBABE1337BEEF`, `0x42`). External code could therefore restore a clean-looking state and drive every downstream check back to its healthy branch. | (A) Make the statics private (breaks 35 verification files and the documented inspection surface); (B) Keep the statics but back the verdict with a private, one-way latch that nothing outside can clear. | Implemented **(B)**: private `TRIP_LATCH: AtomicBool` with no public setter or clearer. `arm_trip_latch()` is called from `trigger_silent_poisoning()` and `poison_encryption_on_dump_attempt()`; `is_poisoned_internal()`, `tiny_vm::is_environment_poisoned()`, `poison_state_is_clean()`, `compute_runtime_token_from_state()` and `derive_antidebug_stream_key()` all consult it first (`src/protector/global_state.rs`, `tiny_vm.rs`, `mod.rs`, `anti_debug.rs`). Reset hooks are gated behind the non-default `testing` feature, so the shipped release build has no latch reset at all. | `test_public_key_material::prop_trip_latch_and_suspicion_cannot_be_externally_reset` rewrites `POISON_SEED` with the public clean value, zeroes all 128 shards and clears both accumulators, then asserts the process still reports poisoned, the latch stays armed, and the token differs from the clean one. Verified RED with the latch bypassed and GREEN after the fix. |
 
 Both properties are additionally modelled deductively in `verification_suite/src/verus_proofs/public_key_material_proofs.rs` (29 proofs: rolling-key roundtrip, VM digest equality cancellation, capability mask coupling, poison latch algebra, token collapse).
+
+### 10.4 Compile-Time String Obfuscation Key Schedule (`STR-1`, `STR-2`, `STR-3`)
+
+The `dynamic_str!` / `enc_str!` macros already performed a compile-time byte
+transform, but the **key schedule** was the weak link. Three defects were proven
+before remediation, then fixed test-first (RED -> GREEN).
+
+| ID | Finding | Why the earlier proofs missed it | Implemented Fix |
+|---|---|---|---|
+| **STR-1** | **Key-space deficit**: both the salt *and* the transform selector were derived from `HASH = const_str_hash(concat!(file!(), line!()))`, exposing only `(HASH >> 8) & 0xFF`. Total key space was `3 selectors x 256 salts = 768` candidates. | Prior proofs established that each byte transform is *bijective*. Bijectivity is necessary but says nothing about how many keys exist - a permutation family of size 768 is still trivially enumerable. | 64-bit key from `hardened_string_key(BUILD_TIME_SEED_U64, location_hash, content_fingerprint)`, where `BUILD_TIME_SEED_U64` is the per-build entropy emitted by `build.rs` (not recoverable from source) and mixed through SplitMix64. |
+| **STR-2** | **Monoalphabetic leakage**: the same byte key was applied at every offset, so equal plaintext bytes always produced equal ciphertext bytes. Ciphertext preserved the plaintext equality pattern. | The roundtrip property is position-agnostic: `decode(encode(v)) == v` holds for any per-byte bijection, including one that leaks structure. Roundtrip can never detect a leak of this kind. | Transform type `3` in `op_reconstruct_str` consumes the full 64-bit key and derives a position-dependent SplitMix64 keystream byte per offset, destroying the equality pattern. |
+| **STR-3** | **Public-only key material**: the schedule was a pure function of `file!()` + `line!()`, both readable from the binary, so no brute force was needed. | The harnesses recomputed the key from the *same* public inputs the implementation used, so "attacker recomputation" and "expected derivation" agreed by construction. | `BUILD_TIME_SEED_U64` (build-time entropy) is now a mandatory input to the key, so the key is not a function of public data at all. |
+
+Empirical evidence of the leak and its removal (release binary, `strings`-equivalent scan):
+
+| Needle | v0.3.2 | v0.3.2 |
+|---|---|---|
+| `fdebug:verify:v1` | 1 | **0** |
+| `fdebug:seal:v1` | 1 | **0** |
+
+`IsDebuggerPresent` still appears once, but only inside the PE **import table** that the Windows loader itself must resolve - it is not a framework literal and cannot be obfuscated.
+
+Measured RED evidence for STR-1 (before the fix, `prop_offline_key_space_search`): the printable-ASCII oracle pruned the 768-entry key space to 4-49 surviving candidates depending on the literal (93.6%-99.5% pruned), and the genuine key was always among them.
+
+Verification (all RED before the fix, GREEN after):
+- `test_string_obfuscation.rs` (11 harnesses): offline key-space enumeration (A1), ciphertext frequency leakage (A2), public-location derivability (A3), hardened roundtrip, SplitMix64 permutation, keystream non-constancy, and an aggregate collision-rate bound (hardened collision rate must match the `1/256` random-keystream expectation, versus the legacy `100%`).
+- `test_obfuscation_guard.rs` (3 harnesses): the shipped schedule must be `HardenedBuildMixed` and at least 64 bits; no bare security plaintext may appear in `src/`; the macros must actually be wired in. The plaintext guard removes legitimately wrapped occurrences *before* scanning, so a single `dynamic_str!` cannot mask an additional bare copy. This was verified by mutation: injecting `const PROBE: &[u8] = b"fdebug:seal:v1";` makes the guard fail.
+- `verus_proofs/string_obfuscation_proofs.rs` (M1-M7): legacy key-space deficit, legacy monoalphabetic leakage, per-branch legacy bijectivity (the property that misled the earlier work), SplitMix64 two-sided inverse, hardened keystream injectivity, hardened roundtrip, and hardened key non-degeneracy.
 
 ### Post-Hardening Verification Summary
 

@@ -625,6 +625,50 @@ pub fn exec_dynamic_str_decode(v: u8, salt: u8, trans_type: u64) -> u8 {
     }
 }
 
+// ============================================================================
+// POSITION-AWARE STRING TRANSFORM (MIRRORS `op_reconstruct_str` TRANSFORM 3)
+// ============================================================================
+//
+// The legacy helpers above take an 8-bit salt and are position independent, which
+// is exactly defect D2. Transform type `3` in the live decoder instead consumes
+// the **full 64-bit key** and derives a per-position keystream byte, so the
+// reference model must take the offset into account or it silently diverges from
+// the shipped VM (this divergence is what the F5 harness caught).
+
+/// Position-dependent keystream byte, identical to
+/// `tiny_vm::string_keystream_byte`.
+#[inline(always)]
+pub fn exec_position_keystream_byte(key: u64, pos: usize) -> u8 {
+    let lane = (pos as u64)
+        .wrapping_add(1)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut z = key ^ lane;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z & 0xFF) as u8
+}
+
+/// Encode one byte for transform type `trans_type` at offset `pos`.
+#[inline(always)]
+pub fn exec_dynamic_str_encode_at(v: u8, key: u64, trans_type: u64, pos: usize) -> u8 {
+    if trans_type == 3 {
+        v ^ exec_position_keystream_byte(key, pos)
+    } else {
+        exec_dynamic_str_encode(v, key as u8, trans_type)
+    }
+}
+
+/// Decode one byte for transform type `trans_type` at offset `pos`.
+#[inline(always)]
+pub fn exec_dynamic_str_decode_at(v: u8, key: u64, trans_type: u64, pos: usize) -> u8 {
+    if trans_type == 3 {
+        v ^ exec_position_keystream_byte(key, pos)
+    } else {
+        exec_dynamic_str_decode(v, key as u8, trans_type)
+    }
+}
+
 #[inline(always)]
 pub fn exec_u32_from_le_bytes(b: [u8; 4]) -> u32 {
     u32::from_le_bytes(b)

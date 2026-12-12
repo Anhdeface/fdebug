@@ -25,8 +25,9 @@ use crate::protector::tiny_vm::{
 use crate::protector::vm_execute;
 use crate::verus_proofs::tiny_vm_semantics::{
     exec_anti_trace_mutate_key, exec_call_pop, exec_call_push, exec_decode_byte,
-    exec_dynamic_str_decode, exec_dynamic_str_encode, exec_encode_byte, exec_mode_h_next_key,
-    exec_u32_from_le_bytes, exec_u64_from_le_bytes, VmCallStackModel,
+    exec_dynamic_str_decode, exec_dynamic_str_decode_at, exec_dynamic_str_encode,
+    exec_dynamic_str_encode_at, exec_encode_byte, exec_mode_h_next_key, exec_u32_from_le_bytes,
+    exec_u64_from_le_bytes, VmCallStackModel,
 };
 
 static TINYVM_SUITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -877,13 +878,23 @@ fn prop_tiny_vm_unaligned_memory_read_write_and_reconstruct_str() {
             assert_eq!(target_byte, key_byte);
 
             // 3. op_reconstruct_str across transform types 0..=3
+            //
+            // Types 0..=2 are the legacy position-independent transforms and use
+            // the low 8 bits of the key. Type 3 is the hardened position-dependent
+            // keystream and consumes the full 64-bit key, so it must be encoded
+            // with the offset-aware reference model.
             for t in 0..=3u64 {
                 let mut str_buf = [0u8; 8];
+                let wide_key = if t == 3 {
+                    0xA5A5_1234_DEAD_BEEFu64
+                } else {
+                    key_byte as u64
+                };
                 for (i, slot) in str_buf.iter_mut().enumerate() {
-                    *slot = exec_dynamic_str_encode(buf_bytes[i], key_byte, t);
+                    *slot = exec_dynamic_str_encode_at(buf_bytes[i], wide_key, t, i);
                 }
                 let mut bc_str = Vec::new();
-                for v in [8u64, str_buf.as_mut_ptr() as u64, key_byte as u64, t] {
+                for v in [8u64, str_buf.as_mut_ptr() as u64, wide_key, t] {
                     bc_str.push(VmOp::op_load_imm());
                     bc_str.extend_from_slice(&v.to_le_bytes());
                 }
@@ -893,9 +904,14 @@ fn prop_tiny_vm_unaligned_memory_read_write_and_reconstruct_str() {
                 bc_str.push(VmOp::op_exit());
                 assert_eq!(
                     vm_execute(&encode_bytecode(&bc_str, enc_key), enc_key, 0),
-                    1
+                    1,
+                    "transform type {t} must exit cleanly"
                 );
-                assert_eq!(str_buf, buf_bytes[..8]);
+                assert_eq!(
+                    str_buf,
+                    buf_bytes[..8],
+                    "transform type {t} must roundtrip exactly"
+                );
             }
 
             // 4. dynamic_str! roundtrip

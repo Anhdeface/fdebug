@@ -280,6 +280,186 @@ pub(crate) const BUILD_SEED: u32 = const_str_hash(concat!(
 ));
 
 // ============================================================================
+// STRING ENCRYPTION KEY SCHEDULE (SHARED BY `dynamic_str!` AND VM DECODER)
+// ============================================================================
+//
+// Defects proven by `verification_suite::verus_proofs::string_obfuscation_proofs`
+// and `bolero_harnesses::test_string_obfuscation`:
+//
+//   D1 (key-space deficit): the v0.3.1 schedule derived both the salt and the
+//      transform selector from `HASH = const_str_hash(concat!(file!(), line!()))`,
+//      exposing only `(HASH >> 8) & 0xFF`. Key space = 3 selectors * 256 salts
+//      = 768 candidates, enumerable offline in microseconds.
+//
+//   D2 (monoalphabetic / position-independent): the same byte key was applied at
+//      every offset, so equal plaintext bytes always produced equal ciphertext
+//      bytes. The ciphertext preserved the plaintext equality pattern, enabling
+//      frequency analysis without recovering the key at all.
+//
+//   D3 (public-only key material): the schedule was a pure function of `file!()`
+//      and `line!()`, both recoverable from the binary, so the key needed no
+//      brute force whatsoever.
+
+/// Which key schedule `dynamic_str!` actually compiles into.
+///
+/// The verification suite fails closed unless this is `HardenedBuildMixed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringKeySchedule {
+    /// v0.3.1: 8-bit salt + 3 transform selectors from public location hash.
+    LegacyPublicLocation,
+    /// 64-bit key mixing per-build entropy, content fingerprint, and location.
+    HardenedBuildMixed,
+}
+
+/// Per-build entropy emitted by `build.rs` (`OUT_DIR/dynamic_seed.rs`).
+///
+/// This value is regenerated on every build (it mixes build time, the working
+/// directory, the cargo profile, and the manifest path), so it is **not**
+/// derivable from the source tree, the file/line of a literal, or any other
+/// publicly recoverable datum. It is the root of the string-key hardening.
+pub const BUILD_TIME_SEED_U64: u64 = include!(concat!(env!("OUT_DIR"), "/dynamic_seed.rs")) as u64;
+
+/// The schedule currently compiled into `dynamic_str!`.
+pub const ACTIVE_STRING_KEY_SCHEDULE: StringKeySchedule = StringKeySchedule::HardenedBuildMixed;
+
+/// Minimum key-space width the active schedule must provide.
+pub const STR_KEY_REQUIRED_BITS: u32 = 64;
+
+/// SplitMix64 finalizer (bijective on u64).
+#[inline(always)]
+pub const fn splitmix64_finalize(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Inverse of `splitmix64_finalize` (un-xorshift telescoping + modular inverses).
+#[inline(always)]
+pub const fn inv_splitmix64_finalize(mut z: u64) -> u64 {
+    const INV_C1: u64 = 0x96DE_1B17_3F11_9089;
+    const INV_C2: u64 = 0x3196_42B2_D24D_8EC3;
+
+    // Un-xorshift y >> 31
+    let mut x = z;
+    let mut s = 31u32;
+    while s < 64 {
+        x ^= z >> s;
+        s += 31;
+    }
+    z = x;
+    z = z.wrapping_mul(INV_C2);
+    // Un-xorshift y >> 27
+    let mut x = z;
+    let mut s = 27u32;
+    while s < 64 {
+        x ^= z >> s;
+        s += 27;
+    }
+    z = x;
+    z = z.wrapping_mul(INV_C1);
+    // Un-xorshift y >> 30
+    let mut x = z;
+    let mut s = 30u32;
+    while s < 64 {
+        x ^= z >> s;
+        s += 30;
+    }
+    x
+}
+
+/// Legacy v0.3.1 schedule: `(salt8, transform_selector)` from a public location hash.
+#[inline(always)]
+pub const fn legacy_string_key(location_hash: u32) -> (u8, u64) {
+    (
+        ((location_hash >> 8) & 0xFF) as u8,
+        (location_hash % 3) as u64,
+    )
+}
+
+/// Hardened schedule: 64 bits mixing per-build entropy, content fingerprint,
+/// and source location. Never returns 0.
+#[inline(always)]
+pub const fn hardened_string_key(
+    build_seed: u64,
+    location_hash: u32,
+    content_fingerprint: u32,
+) -> u64 {
+    let mixed = build_seed
+        ^ ((location_hash as u64) << 32)
+        ^ (content_fingerprint as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let k = splitmix64_finalize(mixed);
+    if k == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        k
+    }
+}
+
+/// Transform selector meaning "position-dependent 64-bit keystream".
+pub const STR_TRANS_HARDENED: u64 = 3;
+
+/// Position-dependent keystream byte, bijective in `key`.
+#[inline(always)]
+pub const fn string_keystream_byte(key: u64, pos: usize) -> u8 {
+    let lane = (pos as u64)
+        .wrapping_add(1)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (splitmix64_finalize(key ^ lane) & 0xFF) as u8
+}
+
+/// Legacy encode byte (bijective per byte, but static across positions).
+#[inline(always)]
+pub const fn legacy_encode_byte(v: u8, salt: u8, trans: u64) -> u8 {
+    match trans {
+        0 => v.rotate_right(3) ^ salt,
+        1 => (v ^ 0x55).wrapping_add(salt),
+        2 => !v.wrapping_sub(salt),
+        _ => v ^ 0xAA,
+    }
+}
+
+/// Legacy decode byte.
+#[inline(always)]
+pub const fn legacy_decode_byte(v: u8, salt: u8, trans: u64) -> u8 {
+    match trans {
+        0 => (v ^ salt).rotate_left(3),
+        1 => v.wrapping_sub(salt) ^ 0x55,
+        2 => (!v).wrapping_add(salt),
+        _ => v ^ 0xAA,
+    }
+}
+
+/// Hardened encode byte (keystream depends on position).
+#[inline(always)]
+pub const fn hardened_encode_byte(v: u8, key: u64, pos: usize) -> u8 {
+    v ^ string_keystream_byte(key, pos)
+}
+
+/// Hardened decode byte.
+#[inline(always)]
+pub const fn hardened_decode_byte(v: u8, key: u64, pos: usize) -> u8 {
+    v ^ string_keystream_byte(key, pos)
+}
+
+/// Key-space width (in bits) an offline attacker must enumerate for the
+/// **currently active** schedule.
+#[inline(always)]
+pub const fn active_string_key_bits() -> u32 {
+    match ACTIVE_STRING_KEY_SCHEDULE {
+        // 3 transform selectors * 256 salts -> ceil(log2(768)) = 10 bits
+        StringKeySchedule::LegacyPublicLocation => 10,
+        StringKeySchedule::HardenedBuildMixed => 64,
+    }
+}
+
+/// Content fingerprint mixed into the hardened key so two identical literals at
+/// different source lines never share a key.
+#[inline(always)]
+pub const fn string_content_fingerprint(s: &str) -> u32 {
+    const_str_hash(s)
+}
+
+// ============================================================================
 // POLYMORPHIC OPCODE GENERATION MACRO
 // ============================================================================
 
@@ -564,32 +744,25 @@ macro_rules! dynamic_str {
         const S_BYTES: &[u8] = $s.as_bytes();
         const S_LEN: usize = S_BYTES.len();
         const HASH: u32 = $crate::protector::tiny_vm::const_str_hash(concat!(file!(), line!()));
-        const TRANS_TYPE: u64 = (HASH % 3) as u64;
-        const COMPILE_TIME_SALT: u64 = ((HASH >> 8) & 0xFF) as u64;
+        // HARDENED key schedule: 64 bits mixing per-build entropy (not derivable
+        // from source location), the literal's content fingerprint, and its
+        // source location. See `tiny_vm` docs: D1/D2/D3 defects.
+        const CONTENT_FP: u32 = $crate::protector::tiny_vm::string_content_fingerprint($s);
+        const STR_KEY: u64 = $crate::protector::tiny_vm::hardened_string_key(
+            $crate::protector::tiny_vm::BUILD_TIME_SEED_U64,
+            HASH,
+            CONTENT_FP,
+        );
+        const TRANS_TYPE: u64 = $crate::protector::tiny_vm::STR_TRANS_HARDENED;
 
         const ENCRYPTED: [u8; S_LEN] = {
             let mut res = [0u8; S_LEN];
             let mut i = 0;
             while i < S_LEN {
-                let mut v = S_BYTES[i];
-                match TRANS_TYPE {
-                    0 => {
-                        v = v.rotate_right(3);
-                        v ^= COMPILE_TIME_SALT as u8;
-                    }
-                    1 => {
-                        v ^= 0x55;
-                        v = v.wrapping_add(COMPILE_TIME_SALT as u8);
-                    }
-                    2 => {
-                        v = v.wrapping_sub(COMPILE_TIME_SALT as u8);
-                        v = !v;
-                    }
-                    _ => {
-                        v ^= 0xAA;
-                    }
-                }
-                res[i] = v;
+                // Position-dependent keystream: identical plaintext bytes at
+                // different offsets produce unrelated ciphertext bytes, which
+                // destroys the plaintext equality pattern (defect D2).
+                res[i] = S_BYTES[i] ^ $crate::protector::tiny_vm::string_keystream_byte(STR_KEY, i);
                 i += 1;
             }
             res
@@ -618,7 +791,11 @@ macro_rules! dynamic_str {
             }
 
             let hw_seed = get_dynamic_seed();
-            let runtime_key = black_box(COMPILE_TIME_SALT as u8);
+            let runtime_key = black_box($crate::protector::tiny_vm::hardened_string_key(
+                $crate::protector::tiny_vm::BUILD_TIME_SEED_U64,
+                HASH,
+                CONTENT_FP,
+            ));
 
             let mut bytecode = [0u8; 64];
             let mut bc_idx = 0;
@@ -1595,6 +1772,8 @@ unsafe fn op_reconstruct_str(
         let addr = vm.pop() as *mut u8;
         let len = vm.pop() as usize;
         let byte_key = black_box(key as u8);
+        // Full-width key for the position-dependent keystream branch (transform 3).
+        let wide_key = black_box(key);
 
         if len > 0 && len <= 4096 && is_valid_writable_range(addr as usize, len) {
             state.had_side_effects = true;
@@ -1613,6 +1792,16 @@ unsafe fn op_reconstruct_str(
                     2 => {
                         val = !val;
                         val = val.wrapping_add(byte_key);
+                    }
+                    3 => {
+                        // Hardened: position-dependent SplitMix64 keystream over the
+                        // full 64-bit key. No byte repeats across positions, so the
+                        // plaintext equality pattern is destroyed.
+                        let lane = (i as u64)
+                            .wrapping_add(1)
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        let ks = (splitmix64_finalize(wide_key ^ lane) & 0xFF) as u8;
+                        val ^= ks;
                     }
                     _ => {
                         val ^= 0xAA;
