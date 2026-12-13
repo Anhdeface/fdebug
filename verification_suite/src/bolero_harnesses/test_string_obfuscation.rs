@@ -28,8 +28,8 @@ use bolero::check;
 
 use crate::protector::tiny_vm::{
     active_string_key_bits, hardened_string_key, legacy_decode_byte, legacy_encode_byte,
-    legacy_string_key, splitmix64_finalize, string_keystream_byte, StringKeySchedule,
-    ACTIVE_STRING_KEY_SCHEDULE, BUILD_TIME_SEED_U64, STR_KEY_REQUIRED_BITS,
+    legacy_string_key, splitmix128_finalize, string_keystream_byte, StringKeySchedule,
+    ACTIVE_STRING_KEY_SCHEDULE, BUILD_TIME_SECRET_U128, STR_KEY_REQUIRED_BITS,
 };
 use crate::verus_proofs::string_obfuscation_proofs::exec_const_str_hash;
 
@@ -78,7 +78,7 @@ fn legacy_encode_str(plaintext: &[u8], salt: u8, trans: u64) -> Vec<u8> {
 }
 
 /// Encode under the hardened position-dependent keystream (transform type 3).
-fn hardened_encode_str(plaintext: &[u8], key: u64) -> Vec<u8> {
+fn hardened_encode_str(plaintext: &[u8], key: u128) -> Vec<u8> {
     plaintext
         .iter()
         .enumerate()
@@ -86,7 +86,7 @@ fn hardened_encode_str(plaintext: &[u8], key: u64) -> Vec<u8> {
         .collect()
 }
 
-fn hardened_decode_str(cipher: &[u8], key: u64) -> Vec<u8> {
+fn hardened_decode_str(cipher: &[u8], key: u128) -> Vec<u8> {
     hardened_encode_str(cipher, key)
 }
 
@@ -117,6 +117,31 @@ fn string_key_schedule_meets_requirement() {
             active_string_key_bits() >= STR_KEY_REQUIRED_BITS,
             "active string key space is {} bits, requirement is {} bits",
             active_string_key_bits(),
+            STR_KEY_REQUIRED_BITS,
+        );
+    });
+}
+
+/// RED before the 128-bit upgrade (`active_string_key_bits()` = 64). GREEN after.
+///
+/// The literal `128` below is deliberate and is **not** read from
+/// `STR_KEY_REQUIRED_BITS`: a weakened schedule must not be able to make this
+/// gate pass by lowering the requirement constant to match it. Two independent
+/// facts are asserted - the schedule's real width, and that the published
+/// requirement still says 128.
+#[test]
+fn prop_key_space_meets_128_bit_requirement() {
+    check!().with_iterations(1).for_each(|_| {
+        assert!(
+            active_string_key_bits() >= 128,
+            "the active string key space is only {} bits; a 128-bit offline \
+             search is the security target for the per-build secret",
+            active_string_key_bits(),
+        );
+        assert!(
+            STR_KEY_REQUIRED_BITS >= 128,
+            "STR_KEY_REQUIRED_BITS was lowered to {} - the requirement must not \
+             follow the implementation downwards",
             STR_KEY_REQUIRED_BITS,
         );
     });
@@ -214,7 +239,7 @@ fn active_encode_str(plaintext: &[u8], location_hash: u32) -> Vec<u8> {
         }
         StringKeySchedule::HardenedBuildMixed => {
             let content = exec_const_str_hash(std::str::from_utf8(plaintext).unwrap_or(""));
-            let key = hardened_string_key(BUILD_TIME_SEED_U64, location_hash, content);
+            let key = hardened_string_key(BUILD_TIME_SECRET_U128, location_hash, content);
             hardened_encode_str(plaintext, key)
         }
     }
@@ -350,7 +375,7 @@ fn hardened_collision_rate_matches_random_keystream() {
         const POOL: &[u8] = b"abcdefgh";
         let location_hash = exec_const_str_hash("src/protector/verification.rs26");
         let key = hardened_string_key(
-            BUILD_TIME_SEED_U64,
+            BUILD_TIME_SECRET_U128,
             location_hash,
             exec_const_str_hash("aggregate-sample"),
         );
@@ -446,21 +471,52 @@ fn prop_public_location_sufficiency() {
             }
             StringKeySchedule::HardenedBuildMixed => {
                 // The hardened key mixes build entropy, so it is NOT derivable from
-                // the location alone: two different build seeds must give different
-                // keys for the same location.
+                // the location alone: two different build secrets must give
+                // different keys for the same location.
                 let k1 = crate::protector::tiny_vm::hardened_string_key(
-                    0x1111_1111_1111_1111,
+                    0x1111_1111_1111_1111_2222_2222_2222_2222,
                     location_hash,
                     0xAAAA_AAAA,
                 );
                 let k2 = crate::protector::tiny_vm::hardened_string_key(
-                    0x2222_2222_2222_2222,
+                    0x3333_3333_3333_3333_4444_4444_4444_4444,
                     location_hash,
                     0xAAAA_AAAA,
                 );
                 assert_ne!(
                     k1, k2,
                     "hardened key must depend on build entropy, not just location"
+                );
+
+                // The high 64 bits of the secret must also matter. If they were
+                // dropped - e.g. by folding the key back to u64 somewhere in the
+                // pipeline - the "128-bit" claim would be cosmetic. Two secrets
+                // sharing a low half but differing in the high half must produce
+                // different keys AND different keystreams.
+                let low_only_a = crate::protector::tiny_vm::hardened_string_key(
+                    0x0000_0000_0000_0000_DEAD_BEEF_CAFE_F00D,
+                    location_hash,
+                    0xAAAA_AAAA,
+                );
+                let low_only_b = crate::protector::tiny_vm::hardened_string_key(
+                    0xFFFF_FFFF_FFFF_FFFF_DEAD_BEEF_CAFE_F00D,
+                    location_hash,
+                    0xAAAA_AAAA,
+                );
+                assert_ne!(
+                    low_only_a, low_only_b,
+                    "the high 64 bits of the build secret were discarded - the key \
+                     schedule has silently collapsed back to 64 bits"
+                );
+                let ks_a: Vec<u8> = (0..16)
+                    .map(|p| string_keystream_byte(low_only_a, p))
+                    .collect();
+                let ks_b: Vec<u8> = (0..16)
+                    .map(|p| string_keystream_byte(low_only_b, p))
+                    .collect();
+                assert_ne!(
+                    ks_a, ks_b,
+                    "high-half secret bits do not reach the keystream"
                 );
             }
         }
@@ -487,7 +543,7 @@ fn prop_roundtrip_both_schedules() {
                     "legacy roundtrip failed at {i}"
                 );
 
-                let key = 0xDEAD_BEEF_0000_0000u64.wrapping_add(i as u64);
+                let key = 0xDEAD_BEEF_0000_0000_0000_0000_0000_0000u128.wrapping_add(i as u128);
                 let he = *b ^ string_keystream_byte(key, i);
                 let hd = he ^ string_keystream_byte(key, i);
                 assert_eq!(hd, *b, "hardened roundtrip failed at {i}");
@@ -502,11 +558,11 @@ fn prop_hardened_injective_all_bytes() {
     check!().with_iterations(1).for_each(|_| {
         for pos in [0usize, 1, 5, 17, 255] {
             for key in [
-                0u64,
+                0u128,
                 1,
-                0xFFFF_FFFF_FFFF_FFFF,
-                0x0123_4567_89AB_CDEF,
-                0x9E37_79B9_7F4A_7C15,
+                0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF,
+                0x0123_4567_89AB_CDEF_0123_4567_89AB_CDEF,
+                0x9E37_79B9_7F4A_7C15_2545_F491_4F6C_DD1D,
             ] {
                 let mut seen = [false; 256];
                 for v in 0u16..=255 {
@@ -520,11 +576,11 @@ fn prop_hardened_injective_all_bytes() {
     });
 }
 
-/// SplitMix64 is a permutation, so the keystream must not degenerate into a
-/// constant for any key in the sampled set.
+/// The 128-bit finalizer is a permutation, so the keystream must not degenerate
+/// into a constant for any key in the sampled set.
 #[test]
 fn prop_keystream_non_constant() {
-    check!().with_arbitrary::<u64>().for_each(|&key| {
+    check!().with_arbitrary::<u128>().for_each(|&key| {
         let distinct: std::collections::HashSet<u8> =
             (0..64).map(|p| string_keystream_byte(key, p)).collect();
         assert!(
@@ -534,16 +590,18 @@ fn prop_keystream_non_constant() {
     });
 }
 
-/// `splitmix64_finalize` must never collapse distinct inputs.
+/// `splitmix128_finalize` must never collapse distinct inputs.
 #[test]
-fn prop_splitmix64_permutation() {
-    check!().with_arbitrary::<(u64, u64)>().for_each(|&(a, b)| {
-        if a != b {
-            assert_ne!(
-                splitmix64_finalize(a),
-                splitmix64_finalize(b),
-                "splitmix64 collided on {a:#x} / {b:#x}"
-            );
-        }
-    });
+fn prop_splitmix128_permutation() {
+    check!()
+        .with_arbitrary::<(u128, u128)>()
+        .for_each(|&(a, b)| {
+            if a != b {
+                assert_ne!(
+                    splitmix128_finalize(a),
+                    splitmix128_finalize(b),
+                    "splitmix128 collided on {a:#x} / {b:#x}"
+                );
+            }
+        });
 }

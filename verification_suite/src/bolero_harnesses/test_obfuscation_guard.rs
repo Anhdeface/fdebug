@@ -21,7 +21,8 @@ use bolero::check;
 use std::path::{Path, PathBuf};
 
 use crate::protector::tiny_vm::{
-    active_string_key_bits, StringKeySchedule, ACTIVE_STRING_KEY_SCHEDULE, STR_KEY_REQUIRED_BITS,
+    active_string_key_bits, hardened_string_key, string_keystream_byte, StringKeySchedule,
+    ACTIVE_STRING_KEY_SCHEDULE, STR_KEY_REQUIRED_BITS,
 };
 
 /// Locate the crate root (`src/`) regardless of the test binary's CWD.
@@ -206,6 +207,94 @@ fn guard_obfuscation_macros_are_used() {
             call_sites >= 10,
             "only {call_sites} obfuscation macro call sites found; expected the \
              rollout to keep at least 10 literals obfuscated"
+        );
+    });
+}
+
+// ============================================================================
+// G4. THE BUILD SECRET MUST COME FROM A REAL ENTROPY SOURCE
+// ============================================================================
+
+/// Widening the key type to 128 bits is worthless if the entropy injected at
+/// build time does not have 128 bits of unpredictability. A timestamp-based
+/// seed is guessable: an attacker who knows roughly when the release was built
+/// can brute-force a window of nanoseconds, so the effective key space would be
+/// far below the nominal width.
+///
+/// This guard reads `build.rs` and requires the OS CSPRNG path to be present and
+/// wired to the emitted `dynamic_seed128.rs`, so a future refactor cannot quietly
+/// revert to a clock-only seed while `active_string_key_bits()` still reports 128.
+#[test]
+fn guard_build_secret_uses_os_csprng() {
+    check!().with_iterations(1).for_each(|_| {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("verification_suite must live inside the crate root");
+        let build_rs =
+            std::fs::read_to_string(root.join("build.rs")).expect("build.rs must be readable");
+
+        // 1. The 128-bit artifact must be emitted.
+        assert!(
+            build_rs.contains("dynamic_seed128.rs"),
+            "build.rs no longer emits the 128-bit build secret"
+        );
+
+        // 2. An OS CSPRNG must be consulted, not just the clock.
+        let has_os_entropy = build_rs.contains("RtlGenRandom")
+            && build_rs.contains("SystemFunction036")
+            && build_rs.contains("/dev/urandom");
+        assert!(
+            has_os_entropy,
+            "build.rs must source the build secret from the OS CSPRNG \
+             (RtlGenRandom/SystemFunction036 on Windows, /dev/urandom on unix); \
+             a timestamp-only seed makes the 128-bit claim cosmetic"
+        );
+
+        // 3. The secret must be assembled at full width. A `u32`/`u64` return
+        //    type here would silently cap the entropy below the advertised bits.
+        assert!(
+            build_rs.contains("fn generate_build_secret_u128() -> u128"),
+            "build.rs must generate the build secret as a u128"
+        );
+        assert!(
+            !build_rs.contains("fn generate_build_secret_u64"),
+            "build.rs regressed to a 64-bit build secret"
+        );
+    });
+}
+
+/// The crate must consume the full 128 bits, not just the low half. If
+/// `BUILD_TIME_SECRET_U128` were truncated anywhere, the schedule would collapse
+/// back to 64 bits even though `active_string_key_bits()` still says 128.
+#[test]
+fn guard_build_secret_is_consumed_at_full_width() {
+    check!().with_iterations(1).for_each(|_| {
+        assert_eq!(
+            active_string_key_bits(),
+            128,
+            "the active string key schedule must expose exactly 128 bits"
+        );
+
+        // Exercise the real consumer: two secrets that differ ONLY in the high
+        // 64 bits must produce different keys and different keystreams.
+        let low = 0x0123_4567_89AB_CDEFu128;
+        let a = hardened_string_key(low, 0x1111_2222, 0x3333_4444);
+        let b = hardened_string_key(
+            low | (0xFFFF_FFFF_FFFF_FFFFu128 << 64),
+            0x1111_2222,
+            0x3333_4444,
+        );
+        assert_ne!(
+            a, b,
+            "the high 64 bits of the build secret do not affect the key - the \
+             schedule has silently collapsed to 64 bits"
+        );
+
+        let ks_a: Vec<u8> = (0..32).map(|p| string_keystream_byte(a, p)).collect();
+        let ks_b: Vec<u8> = (0..32).map(|p| string_keystream_byte(b, p)).collect();
+        assert_ne!(
+            ks_a, ks_b,
+            "high-half build secret bits never reach the keystream"
         );
     });
 }

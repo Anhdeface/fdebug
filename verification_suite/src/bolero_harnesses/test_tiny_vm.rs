@@ -881,20 +881,32 @@ fn prop_tiny_vm_unaligned_memory_read_write_and_reconstruct_str() {
             //
             // Types 0..=2 are the legacy position-independent transforms and use
             // the low 8 bits of the key. Type 3 is the hardened position-dependent
-            // keystream and consumes the full 64-bit key, so it must be encoded
-            // with the offset-aware reference model.
+            // keystream and consumes the full 128-bit key (carried as two u64
+            // halves, low half pushed last), so it must be encoded with the
+            // offset-aware reference model.
             for t in 0..=3u64 {
                 let mut str_buf = [0u8; 8];
                 let wide_key = if t == 3 {
-                    0xA5A5_1234_DEAD_BEEFu64
+                    0xA5A5_1234_DEAD_BEEF_F00D_5678_9ABC_1357u128
                 } else {
-                    key_byte as u64
+                    key_byte as u128
                 };
                 for (i, slot) in str_buf.iter_mut().enumerate() {
                     *slot = exec_dynamic_str_encode_at(buf_bytes[i], wide_key, t, i);
                 }
                 let mut bc_str = Vec::new();
-                for v in [8u64, str_buf.as_mut_ptr() as u64, wide_key, t] {
+                let key_hi = ((wide_key >> 64) as u64).to_le_bytes();
+                let key_lo = (wide_key as u64).to_le_bytes();
+                // key_hi, key_lo, len, addr, key_hi, key_lo, transform_type
+                for v in [
+                    u64::from_le_bytes(key_hi),
+                    u64::from_le_bytes(key_lo),
+                    8u64,
+                    str_buf.as_mut_ptr() as u64,
+                    u64::from_le_bytes(key_hi),
+                    u64::from_le_bytes(key_lo),
+                    t,
+                ] {
                     bc_str.push(VmOp::op_load_imm());
                     bc_str.extend_from_slice(&v.to_le_bytes());
                 }
@@ -970,7 +982,16 @@ fn prop_tiny_vm_unaligned_memory_read_write_and_reconstruct_str() {
 
                     // Cross-page writable straddle starting in PAGE_READONLY MUST be rejected safely
                     let mut bc_ro_write = Vec::new();
-                    for v in [8u64, straddle_addr, key_byte as u64, 0u64] {
+                    // Operand layout: key_hi, key_lo, len, addr, key_hi, key_lo, transform.
+                    for v in [
+                        0u64,
+                        key_byte as u64,
+                        8u64,
+                        straddle_addr,
+                        0u64,
+                        key_byte as u64,
+                        0u64,
+                    ] {
                         bc_ro_write.push(VmOp::op_load_imm());
                         bc_ro_write.extend_from_slice(&v.to_le_bytes());
                     }
@@ -1010,7 +1031,16 @@ fn prop_tiny_vm_unaligned_memory_read_write_and_reconstruct_str() {
                         );
                     }
                     let mut bc_rw_rwx = Vec::new();
-                    for v in [8u64, straddle_addr, key_byte as u64, 1u64] {
+                    // Operand layout: key_hi, key_lo, len, addr, key_hi, key_lo, transform.
+                    for v in [
+                        0u64,
+                        key_byte as u64,
+                        8u64,
+                        straddle_addr,
+                        0u64,
+                        key_byte as u64,
+                        1u64,
+                    ] {
                         bc_rw_rwx.push(VmOp::op_load_imm());
                         bc_rw_rwx.extend_from_slice(&v.to_le_bytes());
                     }

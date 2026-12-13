@@ -1,6 +1,6 @@
 # Formal Verification & Defect Remediation Ledger
 
-This document provides the formal mathematical specification, deductive proof models, property-based testing framework, and historical defect remediation ledger for `fuckDebug` (version 0.3.2).
+This document provides the formal mathematical specification, deductive proof models, property-based testing framework, and historical defect remediation ledger for `fuckDebug` (version 0.3.3).
 
 Related documentation:
 - [Architecture Specification](architecture.md)
@@ -665,13 +665,23 @@ before remediation, then fixed test-first (RED -> GREEN).
 
 | ID | Finding | Why the earlier proofs missed it | Implemented Fix |
 |---|---|---|---|
-| **STR-1** | **Key-space deficit**: both the salt *and* the transform selector were derived from `HASH = const_str_hash(concat!(file!(), line!()))`, exposing only `(HASH >> 8) & 0xFF`. Total key space was `3 selectors x 256 salts = 768` candidates. | Prior proofs established that each byte transform is *bijective*. Bijectivity is necessary but says nothing about how many keys exist - a permutation family of size 768 is still trivially enumerable. | 64-bit key from `hardened_string_key(BUILD_TIME_SEED_U64, location_hash, content_fingerprint)`, where `BUILD_TIME_SEED_U64` is the per-build entropy emitted by `build.rs` (not recoverable from source) and mixed through SplitMix64. |
-| **STR-2** | **Monoalphabetic leakage**: the same byte key was applied at every offset, so equal plaintext bytes always produced equal ciphertext bytes. Ciphertext preserved the plaintext equality pattern. | The roundtrip property is position-agnostic: `decode(encode(v)) == v` holds for any per-byte bijection, including one that leaks structure. Roundtrip can never detect a leak of this kind. | Transform type `3` in `op_reconstruct_str` consumes the full 64-bit key and derives a position-dependent SplitMix64 keystream byte per offset, destroying the equality pattern. |
-| **STR-3** | **Public-only key material**: the schedule was a pure function of `file!()` + `line!()`, both readable from the binary, so no brute force was needed. | The harnesses recomputed the key from the *same* public inputs the implementation used, so "attacker recomputation" and "expected derivation" agreed by construction. | `BUILD_TIME_SEED_U64` (build-time entropy) is now a mandatory input to the key, so the key is not a function of public data at all. |
+| **STR-1** | **Key-space deficit**: both the salt *and* the transform selector were derived from `HASH = const_str_hash(concat!(file!(), line!()))`, exposing only `(HASH >> 8) & 0xFF`. Total key space was `3 selectors x 256 salts = 768` candidates. | Prior proofs established that each byte transform is *bijective*. Bijectivity is necessary but says nothing about how many keys exist - a permutation family of size 768 is still trivially enumerable. | 128-bit key from `hardened_string_key(BUILD_TIME_SECRET_U128, location_hash, content_fingerprint)`, where `BUILD_TIME_SECRET_U128` is 128 bits drawn from the **OS CSPRNG** at build time (`RtlGenRandom` on Windows, `/dev/urandom` elsewhere) and mixed through a 128-bit SplitMix finalizer. |
+| **STR-2** | **Monoalphabetic leakage**: the same byte key was applied at every offset, so equal plaintext bytes always produced equal ciphertext bytes. Ciphertext preserved the plaintext equality pattern. | The roundtrip property is position-agnostic: `decode(encode(v)) == v` holds for any per-byte bijection, including one that leaks structure. Roundtrip can never detect a leak of this kind. | Transform type `3` in `op_reconstruct_str` consumes the full 128-bit key (carried as two `u64` halves on the VM stack) and derives a position-dependent 128-bit keystream byte per offset, destroying the equality pattern. |
+| **STR-3** | **Public-only key material**: the schedule was a pure function of `file!()` + `line!()`, both readable from the binary, so no brute force was needed. | The harnesses recomputed the key from the *same* public inputs the implementation used, so "attacker recomputation" and "expected derivation" agreed by construction. | `BUILD_TIME_SECRET_U128` (build-time CSPRNG entropy) is now a mandatory input to the key, so the key is not a function of public data at all. |
+
+**Why 128 bits and why a CSPRNG source.** Widening the key *type* is worthless on
+its own: the offline key space is exactly the entropy injected at build time. A
+timestamp-derived seed is guessable - an attacker who knows the release date can
+enumerate a window of nanoseconds - so the secret is drawn from the operating
+system CSPRNG instead, and the guards fail closed if `build.rs` ever regresses to
+a clock-only source (`guard_build_secret_uses_os_csprng`) or if the high 64 bits
+stop reaching the keystream (`guard_build_secret_is_consumed_at_full_width`). Both
+guards were mutation-verified: lowering `active_string_key_bits()` to 64, or
+lowering `STR_KEY_REQUIRED_BITS` to match it, makes the suite fail.
 
 Empirical evidence of the leak and its removal (release binary, `strings`-equivalent scan):
 
-| Needle | v0.3.2 | v0.3.2 |
+| Needle | v0.3.1 (before) | v0.3.3 (after) |
 |---|---|---|
 | `fdebug:verify:v1` | 1 | **0** |
 | `fdebug:seal:v1` | 1 | **0** |
@@ -681,9 +691,9 @@ Empirical evidence of the leak and its removal (release binary, `strings`-equiva
 Measured RED evidence for STR-1 (before the fix, `prop_offline_key_space_search`): the printable-ASCII oracle pruned the 768-entry key space to 4-49 surviving candidates depending on the literal (93.6%-99.5% pruned), and the genuine key was always among them.
 
 Verification (all RED before the fix, GREEN after):
-- `test_string_obfuscation.rs` (11 harnesses): offline key-space enumeration (A1), ciphertext frequency leakage (A2), public-location derivability (A3), hardened roundtrip, SplitMix64 permutation, keystream non-constancy, and an aggregate collision-rate bound (hardened collision rate must match the `1/256` random-keystream expectation, versus the legacy `100%`).
-- `test_obfuscation_guard.rs` (3 harnesses): the shipped schedule must be `HardenedBuildMixed` and at least 64 bits; no bare security plaintext may appear in `src/`; the macros must actually be wired in. The plaintext guard removes legitimately wrapped occurrences *before* scanning, so a single `dynamic_str!` cannot mask an additional bare copy. This was verified by mutation: injecting `const PROBE: &[u8] = b"fdebug:seal:v1";` makes the guard fail.
-- `verus_proofs/string_obfuscation_proofs.rs` (M1-M7): legacy key-space deficit, legacy monoalphabetic leakage, per-branch legacy bijectivity (the property that misled the earlier work), SplitMix64 two-sided inverse, hardened keystream injectivity, hardened roundtrip, and hardened key non-degeneracy.
+- `test_string_obfuscation.rs` (12 harnesses): offline key-space enumeration (A1), ciphertext frequency leakage (A2), public-location derivability (A3), the 128-bit key-space gate, hardened roundtrip, 128-bit finalizer permutation, keystream non-constancy, and an aggregate collision-rate bound (hardened collision rate must match the `1/256` random-keystream expectation, versus the legacy `100%`).
+- `test_obfuscation_guard.rs` (5 harnesses): the shipped schedule must be `HardenedBuildMixed` and at least 128 bits; `build.rs` must source the secret from the OS CSPRNG and emit it at `u128` width; the high 64 bits must actually reach the keystream; no bare security plaintext may appear in `src/`; the macros must actually be wired in. The plaintext guard removes legitimately wrapped occurrences *before* scanning, so a single `dynamic_str!` cannot mask an additional bare copy. This was verified by mutation: injecting `const PROBE: &[u8] = b"fdebug:seal:v1";` makes the guard fail.
+- `verus_proofs/string_obfuscation_proofs.rs` (M1-M7): legacy key-space deficit, legacy monoalphabetic leakage, per-branch legacy bijectivity (the property that misled the earlier work), SplitMix64 two-sided inverse, 128-bit finalizer injectivity, hardened keystream injectivity, hardened roundtrip, hardened key non-degeneracy, and the 128-bit key-space width.
 
 ### Post-Hardening Verification Summary
 

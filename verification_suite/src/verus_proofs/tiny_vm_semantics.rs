@@ -638,20 +638,16 @@ pub fn exec_dynamic_str_decode(v: u8, salt: u8, trans_type: u64) -> u8 {
 /// Position-dependent keystream byte, identical to
 /// `tiny_vm::string_keystream_byte`.
 #[inline(always)]
-pub fn exec_position_keystream_byte(key: u64, pos: usize) -> u8 {
-    let lane = (pos as u64)
+pub fn exec_position_keystream_byte(key: u128, pos: usize) -> u8 {
+    let lane = (pos as u128)
         .wrapping_add(1)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let mut z = key ^ lane;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    (z & 0xFF) as u8
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15_2545_F491);
+    (exec_splitmix128_finalize(key ^ lane) & 0xFF) as u8
 }
 
 /// Encode one byte for transform type `trans_type` at offset `pos`.
 #[inline(always)]
-pub fn exec_dynamic_str_encode_at(v: u8, key: u64, trans_type: u64, pos: usize) -> u8 {
+pub fn exec_dynamic_str_encode_at(v: u8, key: u128, trans_type: u64, pos: usize) -> u8 {
     if trans_type == 3 {
         v ^ exec_position_keystream_byte(key, pos)
     } else {
@@ -661,7 +657,7 @@ pub fn exec_dynamic_str_encode_at(v: u8, key: u64, trans_type: u64, pos: usize) 
 
 /// Decode one byte for transform type `trans_type` at offset `pos`.
 #[inline(always)]
-pub fn exec_dynamic_str_decode_at(v: u8, key: u64, trans_type: u64, pos: usize) -> u8 {
+pub fn exec_dynamic_str_decode_at(v: u8, key: u128, trans_type: u64, pos: usize) -> u8 {
     if trans_type == 3 {
         v ^ exec_position_keystream_byte(key, pos)
     } else {

@@ -307,23 +307,33 @@ pub(crate) const BUILD_SEED: u32 = const_str_hash(concat!(
 pub enum StringKeySchedule {
     /// v0.3.1: 8-bit salt + 3 transform selectors from public location hash.
     LegacyPublicLocation,
-    /// 64-bit key mixing per-build entropy, content fingerprint, and location.
+    /// 128-bit key mixing per-build CSPRNG entropy, content fingerprint, and
+    /// source location.
     HardenedBuildMixed,
 }
 
-/// Per-build entropy emitted by `build.rs` (`OUT_DIR/dynamic_seed.rs`).
+/// Per-build secret emitted by `build.rs` (`OUT_DIR/dynamic_seed128.rs`).
 ///
-/// This value is regenerated on every build (it mixes build time, the working
-/// directory, the cargo profile, and the manifest path), so it is **not**
-/// derivable from the source tree, the file/line of a literal, or any other
-/// publicly recoverable datum. It is the root of the string-key hardening.
-pub const BUILD_TIME_SEED_U64: u64 = include!(concat!(env!("OUT_DIR"), "/dynamic_seed.rs")) as u64;
+/// 128 bits drawn from the operating system CSPRNG (`RtlGenRandom` on Windows,
+/// `/dev/urandom` elsewhere) at build time. It is **not** derivable from the
+/// source tree, the file/line of a literal, the build timestamp, or any other
+/// publicly recoverable datum. It is the root of the string-key hardening, and
+/// the width of the offline key space is exactly the entropy injected here -
+/// which is why the source is a CSPRNG and not a clock mix.
+///
+/// `build.rs` writes the secret as two `u64` halves for readability.
+const BUILD_TIME_SECRET_HALVES: (u64, u64) =
+    include!(concat!(env!("OUT_DIR"), "/dynamic_seed128.rs"));
+
+/// The 128-bit build secret, reassembled from its emitted halves.
+pub const BUILD_TIME_SECRET_U128: u128 =
+    ((BUILD_TIME_SECRET_HALVES.0 as u128) << 64) | (BUILD_TIME_SECRET_HALVES.1 as u128);
 
 /// The schedule currently compiled into `dynamic_str!`.
 pub const ACTIVE_STRING_KEY_SCHEDULE: StringKeySchedule = StringKeySchedule::HardenedBuildMixed;
 
 /// Minimum key-space width the active schedule must provide.
-pub const STR_KEY_REQUIRED_BITS: u32 = 64;
+pub const STR_KEY_REQUIRED_BITS: u32 = 128;
 
 /// SplitMix64 finalizer (bijective on u64).
 #[inline(always)]
@@ -376,35 +386,56 @@ pub const fn legacy_string_key(location_hash: u32) -> (u8, u64) {
     )
 }
 
-/// Hardened schedule: 64 bits mixing per-build entropy, content fingerprint,
-/// and source location. Never returns 0.
+/// Hardened schedule: 128 bits mixing the per-build CSPRNG secret, the content
+/// fingerprint, and the source location.
+///
+/// The output is a full `u128`. Folding it back down to 64 bits would discard
+/// half the injected entropy and silently re-create the deficit this addresses,
+/// so every consumer (`dynamic_str!` and `op_reconstruct_str`) carries both
+/// halves end to end.
 #[inline(always)]
 pub const fn hardened_string_key(
-    build_seed: u64,
+    build_secret: u128,
     location_hash: u32,
     content_fingerprint: u32,
-) -> u64 {
-    let mixed = build_seed
-        ^ ((location_hash as u64) << 32)
-        ^ (content_fingerprint as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let k = splitmix64_finalize(mixed);
+) -> u128 {
+    // Spread the two public 32-bit discriminators across the whole 128-bit
+    // domain before mixing, so they perturb both halves.
+    let spread = (location_hash as u128)
+        | ((content_fingerprint as u128) << 32)
+        | ((content_fingerprint as u128) << 96);
+
+    let mixed = build_secret ^ spread.wrapping_mul(0x9E37_79B9_7F4A_7C15_2545_F491u128);
+    let k = splitmix128_finalize(mixed);
     if k == 0 {
-        0x9E37_79B9_7F4A_7C15
+        0x9E37_79B9_7F4A_7C15_2545_F491_4F6C_DD1Du128
     } else {
         k
     }
 }
 
-/// Transform selector meaning "position-dependent 64-bit keystream".
+/// 128-bit SplitMix-style finalizer: two independently-mixed SplitMix64 lanes
+/// with a cross-lane avalanche step, bijective on `u128`.
+#[inline(always)]
+pub const fn splitmix128_finalize(v: u128) -> u128 {
+    let hi = (v >> 64) as u64;
+    let lo = v as u64;
+    // Cross-feed the lanes first so a change in either half reaches both.
+    let lo_mixed = splitmix64_finalize(lo ^ hi.rotate_left(17));
+    let hi_mixed = splitmix64_finalize(hi ^ lo_mixed);
+    ((hi_mixed as u128) << 64) | (lo_mixed as u128)
+}
+
+/// Transform selector meaning "position-dependent 128-bit keystream".
 pub const STR_TRANS_HARDENED: u64 = 3;
 
-/// Position-dependent keystream byte, bijective in `key`.
+/// Position-dependent keystream byte, a function of the full 128-bit key.
 #[inline(always)]
-pub const fn string_keystream_byte(key: u64, pos: usize) -> u8 {
-    let lane = (pos as u64)
+pub const fn string_keystream_byte(key: u128, pos: usize) -> u8 {
+    let lane = (pos as u128)
         .wrapping_add(1)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (splitmix64_finalize(key ^ lane) & 0xFF) as u8
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15_2545_F491u128);
+    (splitmix128_finalize(key ^ lane) & 0xFF) as u8
 }
 
 /// Legacy encode byte (bijective per byte, but static across positions).
@@ -429,15 +460,15 @@ pub const fn legacy_decode_byte(v: u8, salt: u8, trans: u64) -> u8 {
     }
 }
 
-/// Hardened encode byte (keystream depends on position).
+/// Hardened encode byte (keystream depends on position and the full 128-bit key).
 #[inline(always)]
-pub const fn hardened_encode_byte(v: u8, key: u64, pos: usize) -> u8 {
+pub const fn hardened_encode_byte(v: u8, key: u128, pos: usize) -> u8 {
     v ^ string_keystream_byte(key, pos)
 }
 
 /// Hardened decode byte.
 #[inline(always)]
-pub const fn hardened_decode_byte(v: u8, key: u64, pos: usize) -> u8 {
+pub const fn hardened_decode_byte(v: u8, key: u128, pos: usize) -> u8 {
     v ^ string_keystream_byte(key, pos)
 }
 
@@ -448,7 +479,7 @@ pub const fn active_string_key_bits() -> u32 {
     match ACTIVE_STRING_KEY_SCHEDULE {
         // 3 transform selectors * 256 salts -> ceil(log2(768)) = 10 bits
         StringKeySchedule::LegacyPublicLocation => 10,
-        StringKeySchedule::HardenedBuildMixed => 64,
+        StringKeySchedule::HardenedBuildMixed => 128,
     }
 }
 
@@ -744,12 +775,13 @@ macro_rules! dynamic_str {
         const S_BYTES: &[u8] = $s.as_bytes();
         const S_LEN: usize = S_BYTES.len();
         const HASH: u32 = $crate::protector::tiny_vm::const_str_hash(concat!(file!(), line!()));
-        // HARDENED key schedule: 64 bits mixing per-build entropy (not derivable
-        // from source location), the literal's content fingerprint, and its
-        // source location. See `tiny_vm` docs: D1/D2/D3 defects.
+        // HARDENED key schedule: 128 bits mixing the per-build CSPRNG secret
+        // (not derivable from source location or the build clock), the literal's
+        // content fingerprint, and its source location. See `tiny_vm` docs:
+        // D1/D2/D3 defects.
         const CONTENT_FP: u32 = $crate::protector::tiny_vm::string_content_fingerprint($s);
-        const STR_KEY: u64 = $crate::protector::tiny_vm::hardened_string_key(
-            $crate::protector::tiny_vm::BUILD_TIME_SEED_U64,
+        const STR_KEY: u128 = $crate::protector::tiny_vm::hardened_string_key(
+            $crate::protector::tiny_vm::BUILD_TIME_SECRET_U128,
             HASH,
             CONTENT_FP,
         );
@@ -792,12 +824,17 @@ macro_rules! dynamic_str {
 
             let hw_seed = get_dynamic_seed();
             let runtime_key = black_box($crate::protector::tiny_vm::hardened_string_key(
-                $crate::protector::tiny_vm::BUILD_TIME_SEED_U64,
+                $crate::protector::tiny_vm::BUILD_TIME_SECRET_U128,
                 HASH,
                 CONTENT_FP,
             ));
 
-            let mut bytecode = [0u8; 64];
+            // The bytecode carries the key as two `u64` halves, so the buffer
+            // must hold nine extra operand bytes versus the 64-bit layout. Sized
+            // with headroom: `emit` silently drops bytes past `len()`, and a
+            // truncated operand would decode into a wrong address instead of
+            // failing loudly.
+            let mut bytecode = [0u8; 96];
             let mut bc_idx = 0;
             let bc_key = (HASH & 0xFF) as u8;
             let mut rolling_key: u8 = 0;
@@ -833,9 +870,18 @@ macro_rules! dynamic_str {
                 }
             };
 
+            // Wide key: both halves are pushed (low half on top) so the decoder
+            // consumes the full 128 bits. The first pair is left below the
+            // operands and becomes the VM's exit value.
+            let key_hi = ((runtime_key >> 64) as u64).to_le_bytes();
+            let key_lo = (runtime_key as u64).to_le_bytes();
+
             emit($crate::protector::tiny_vm::VmOp::op_load_imm());
-            let kb = (runtime_key as u64).to_le_bytes();
-            for b in kb {
+            for b in key_hi {
+                emit(b);
+            }
+            emit($crate::protector::tiny_vm::VmOp::op_load_imm());
+            for b in key_lo {
                 emit(b);
             }
 
@@ -852,8 +898,11 @@ macro_rules! dynamic_str {
             }
 
             emit($crate::protector::tiny_vm::VmOp::op_load_imm());
-            let kb = (runtime_key as u64).to_le_bytes();
-            for b in kb {
+            for b in key_hi {
+                emit(b);
+            }
+            emit($crate::protector::tiny_vm::VmOp::op_load_imm());
+            for b in key_lo {
                 emit(b);
             }
 
@@ -1766,14 +1815,17 @@ unsafe fn op_reconstruct_str(
     state: &mut VmExecutionState,
     encryption_key: u8,
 ) {
-    if vm.sp >= 4 {
+    if vm.sp >= 5 {
         let transform_type = vm.pop();
-        let key = vm.pop();
+        // The key is carried as two u64 halves (low half pushed last, so it is
+        // popped first). Reassembling here keeps the full 128 bits intact.
+        let key_lo = vm.pop();
+        let key_hi = vm.pop();
         let addr = vm.pop() as *mut u8;
         let len = vm.pop() as usize;
-        let byte_key = black_box(key as u8);
+        let byte_key = black_box(key_lo as u8);
         // Full-width key for the position-dependent keystream branch (transform 3).
-        let wide_key = black_box(key);
+        let wide_key = black_box(((key_hi as u128) << 64) | (key_lo as u128));
 
         if len > 0 && len <= 4096 && is_valid_writable_range(addr as usize, len) {
             state.had_side_effects = true;
@@ -1794,14 +1846,10 @@ unsafe fn op_reconstruct_str(
                         val = val.wrapping_add(byte_key);
                     }
                     3 => {
-                        // Hardened: position-dependent SplitMix64 keystream over the
-                        // full 64-bit key. No byte repeats across positions, so the
+                        // Hardened: position-dependent 128-bit keystream over the
+                        // full key. No byte repeats across positions, so the
                         // plaintext equality pattern is destroyed.
-                        let lane = (i as u64)
-                            .wrapping_add(1)
-                            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                        let ks = (splitmix64_finalize(wide_key ^ lane) & 0xFF) as u8;
-                        val ^= ks;
+                        val ^= string_keystream_byte(wide_key, i);
                     }
                     _ => {
                         val ^= 0xAA;

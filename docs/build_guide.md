@@ -1,6 +1,6 @@
 # Build Guide
 
-This guide details compilation prerequisites, `[profile.release]` hardening, `DIAGNOSTIC_MODE` metadata minimization, offline secret provisioning builds, `build.rs` entropy generation, and troubleshooting for `fuckDebug` (version 0.3.2).
+This guide details compilation prerequisites, `[profile.release]` hardening, `DIAGNOSTIC_MODE` metadata minimization, offline secret provisioning builds, `build.rs` entropy generation, and troubleshooting for `fuckDebug` (version 0.3.3).
 
 Related documentation:
 - [Architecture Specification](architecture.md)
@@ -25,7 +25,7 @@ Related documentation:
   ```toml
   [package]
   name = "fuckDebug"
-  version = "0.3.2"
+  version = "0.3.3"
   edition = "2021"
   build = "build.rs"
 
@@ -99,12 +99,20 @@ Do **not** embed raw secrets or call `SecretCommitment::from_secret` / `seal_wit
 
 ## 4. Build-Time Entropy Engine (`build.rs`)
 
-`build.rs` generates `$OUT_DIR/dynamic_seed.rs` containing a non-zero `u32` literal (`BUILD_TIME_SEED`) imported into `src/protector/seed_orchestrator.rs` as Shard 1 of `hardened_recompose(b, h, p)`:
+`build.rs` emits **two** artifacts:
 
-1. Queries nanosecond `SystemTime` since `UNIX_EPOCH`.
-2. Mixes high/low 32-bit slices, `current_dir()`, `PROFILE`, and `CARGO_MANIFEST_DIR`.
-3. Applies fallback `0x9A3F_C5D7` if the resulting seed is `0`.
-4. Reruns on changes to `build.rs` or `src/protector/tiny_vm.rs`.
+1. `$OUT_DIR/dynamic_seed.rs` - a non-zero `u32` literal (`BUILD_TIME_SEED`) imported into `src/protector/seed_orchestrator.rs` as Shard 1 of `hardened_recompose(b, h, p)`:
+   1. Queries nanosecond `SystemTime` since `UNIX_EPOCH`.
+   2. Mixes high/low 32-bit slices, `current_dir()`, `PROFILE`, and `CARGO_MANIFEST_DIR`.
+   3. Applies fallback `0x9A3F_C5D7` if the resulting seed is `0`.
+
+2. `$OUT_DIR/dynamic_seed128.rs` - the **128-bit build secret** (two `u64` halves) that is the root of the string-obfuscation key schedule (`tiny_vm::BUILD_TIME_SECRET_U128`):
+   1. Draws 128 bits from the **OS CSPRNG** - `RtlGenRandom` (`SystemFunction036`, advapi32) on Windows, `/dev/urandom` on unix. A CSPRNG is used deliberately: a timestamp is guessable, so widening the key type while keeping a clock-derived seed would leave the effective key space far below the nominal 128 bits.
+   2. Falls back to a time/pid/ASLR mix only if the OS CSPRNG is unavailable (normalized through SplitMix64 so the constant still has the right shape).
+   3. Can be pinned for reproducible builds or test vectors via `FDEBUG_BUILD_SECRET128` (hex, up to 32 digits). An invalid value is a hard build error so a typo cannot silently downgrade the entropy.
+   4. Is regenerated per build: two consecutive builds of the same tree produce unrelated secrets.
+
+Both artifacts rerun on changes to `build.rs` or `src/protector/tiny_vm.rs`.
 
 ### Customizing `build.rs` for Deterministic CI Seeds
 
@@ -159,4 +167,4 @@ target/
 - **`non_snake_case` warning**: Alias `fdebug = { package = "fuckDebug", ... }` in `Cargo.toml` or add `#![allow(non_snake_case)]`.
 - **`LNK1181: cannot open input file 'kernel32.lib'`**: Run from an x64 Native Tools / Developer Command Prompt with Windows 10/11 SDK installed.
 - **Parallel test flakiness**: Always pass `-- --test-threads=1` or set `$env:RUST_TEST_THREADS = "1"`.
-- **Stale `OUT_DIR` cache**: Run `cargo clean` if incremental build artifacts retain outdated `$OUT_DIR/dynamic_seed.rs`.
+- **Stale `OUT_DIR` cache**: Run `cargo clean` if incremental build artifacts retain outdated `$OUT_DIR/dynamic_seed.rs` or `dynamic_seed128.rs`.
