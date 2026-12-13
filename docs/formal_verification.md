@@ -641,7 +641,7 @@ In addition to the 3 pre-fix reproduction binaries analyzed in Section 5 (`adver
 
 ### 10.2 Security Realignment Findings & Remediation (`R1`–`R4`)
 
-Grounded in the 100% static reverse-engineering audit of `fdebug v0.3.0 CrackMe` (`Phan-tich-fdebug-crackme.pdf`), the following architectural, cryptographic, operational, and metadata-leakage flaws (including earlier M3 `validate_license` and `CANONICAL_CLEAN_TOKEN` contracts, now intentionally superseded) were remediated:
+Grounded in a 100% static reverse-engineering audit of `fdebug v0.3.0 CrackMe`, the following architectural, cryptographic, operational, and metadata-leakage flaws (including earlier M3 `validate_license` and `CANONICAL_CLEAN_TOKEN` contracts, now intentionally superseded) were remediated:
 
 | Realignment ID | Finding | Remediation Options Evaluated | Implemented Fix | Verification |
 |---|---|---|---|---|
