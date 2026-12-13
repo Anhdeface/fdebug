@@ -1,6 +1,6 @@
 # Formal Verification & Defect Remediation Ledger
 
-This document provides the formal mathematical specification, deductive proof models, property-based testing framework, and historical defect remediation ledger for `fuckDebug` (version 0.3.3).
+This document provides the formal mathematical specification, deductive proof models, property-based testing framework, and historical defect remediation ledger for `fuckDebug` (version 0.3.4).
 
 Related documentation:
 - [Architecture Specification](architecture.md)
