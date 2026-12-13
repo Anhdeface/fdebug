@@ -383,19 +383,45 @@ fn test_adversarial_task3_control_flow_jump_and_loop_semantics() {
 }
 
 #[test]
+/// REGRESSION GATE for Defect D1 (`op_not` stack underflow).
+///
+/// History: `op_not` originally had no `vm.sp >= 1` guard, so on an empty stack
+/// `vm.pop()` returned 0 and the VM pushed `!0 == u64::MAX`, inventing a value
+/// out of nothing. This test was authored to assert that pre-fix behaviour
+/// (`res == u64::MAX`) and therefore failed once `op_not` was guarded - a
+/// deliberate "reproduction test" failure, not a live defect.
+///
+/// It now asserts the *remediated* contract instead, so it guards against a
+/// regression back to the synthesizing behaviour.
+#[test]
 fn test_adversarial_task3_unary_op_underflow_behavior() {
     let _lock = SUITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let enc_key = 0xAAu8;
 
-    // op_not does NOT have an `if vm.sp >= 1` guard.
-    // When called on empty stack, vm.pop() returns 0, and vm.push(!0) synthesizes 0xFFFFFFFFFFFFFFFF!
+    // Empty stack: `op_not` must be a safe no-op and must NOT synthesize a value.
     let plain = vec![VmOp::op_not(), VmOp::op_exit()];
     let encoded = encode_bytecode(&plain, enc_key);
     let res = vm_execute(&encoded, enc_key, 0);
-    println!("[Task 3] op_not on sp=0 exit_value: 0x{:016X}", res);
     assert_eq!(
-        res,
-        u64::MAX,
-        "Empirical proof: op_not on empty stack synthesizes u64::MAX"
+        res, 0,
+        "op_not on an empty stack must be a no-op, not synthesize u64::MAX"
     );
+
+    // Non-empty stack: the real negation must still work.
+    let plain = vec![
+        VmOp::op_load_imm(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0, // push 0
+        VmOp::op_not(),
+        VmOp::op_exit(),
+    ];
+    let encoded = encode_bytecode(&plain, enc_key);
+    let res = vm_execute(&encoded, enc_key, 0);
+    assert_eq!(res, u64::MAX, "op_not must still negate a real operand");
 }

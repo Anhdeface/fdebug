@@ -185,6 +185,23 @@ cargo build --release --example crackme
 
 ---
 
+## Compile-Time String Obfuscation (`enc_string!`)
+
+`fdebug::enc_string!("...")` (aliases: `enc_str!`, `dynamic_str!`) returns a `SecureBuffer<{len}>` holding the literal decoded on the stack at runtime. Plaintext never appears in the binary: each byte is XORed with a position-dependent keystream, so identical plaintext bytes at different offsets produce unrelated ciphertext.
+
+- **128-bit key schedule**: the per-literal key is `hardened_string_key(BUILD_TIME_SECRET_U128, location_hash, content_fingerprint)` - a `u128` produced by `splitmix128_finalize`. `STR_KEY_REQUIRED_BITS` is `128` and `active_string_key_bits()` reports the same, so the high half of the key is genuinely consumed, not ignored.
+- **Per-build CSPRNG secret**: `BUILD_TIME_SECRET_U128` comes from 128 bits of OS entropy at build time (`RtlGenRandom` on Windows, `/dev/urandom` elsewhere), written to `OUT_DIR/dynamic_seed128.rs`. It cannot be derived from the source location or the build clock. Set `FDEBUG_BUILD_SECRET128` (hex, up to 32 digits) to pin it for reproducible builds or fixed test vectors.
+- **Runtime decoding goes through TinyVM**: the key is carried as two `u64` halves on the VM stack and `op_reconstruct_str` rebuilds the string, so a poisoned environment yields plausible decoy text instead of the real literal.
+
+```rust
+use fdebug::enc_string;
+
+let greeting = enc_string!("hello from fdebug");
+println!("{}", String::from_utf8_lossy(&greeting));
+```
+
+---
+
 ## Concurrency and Test Execution Constraints
 
 All root and `verification_suite` test suites mutate shared process-wide atomics (`SUSPICION_SHARDS`, `POISON_SEED`, `GLOBAL_STATE_INITIALIZED`, `INTEGRITY_LOCK_OWNER`, `DECOY_REGIONS`, `DV_SEQ`). **Always execute tests single-threaded**:
@@ -199,7 +216,7 @@ cargo test --manifest-path verification_suite/Cargo.toml --test e2e_hardening_su
 
 ## M1–M3 Hardening & Defect Audit Summary
 
-The codebase has undergone end-to-end formal verification, production hardening, and static-analysis security realignment across all `src/protector/` modules using dual-mode Verus SMT proofs (`8` modules), live Bolero property-based fuzzing (`10` modules), and opaque-box `e2e_hardening_suite` checks:
+The codebase has undergone end-to-end formal verification, production hardening, and static-analysis security realignment across all `src/protector/` modules using dual-mode Verus SMT proofs (`10` modules under `verification_suite/src/verus_proofs`), live Bolero property-based fuzzing (`13` modules under `verification_suite/src/bolero_harnesses`), and opaque-box `e2e_hardening_suite` checks:
 - **M1 (`F1`–`F4`)**: Safe `cpuid_helper` `rbx` preservation and non-zero fallback entropy; atomic CAS `INTEGRITY_TOKEN` evolution and PE header layout validation; universal `forall` ARX non-cancellation and immutable `BASE_SEED` coherence; `IntegrityLockGuard` serialization, pre-init TLS poison retention, and non-involutory MSB-latched poisoning.
 - **M2 (`F5`–`F8`)**: Unaligned-safe TinyVM memory reads, entry key snapshots, `op_call`/`op_ret` call stack, and score-decoupled semantics; overflow-free page alignment, seqlocked `DECOY_REGIONS`, unaligned-safe header obfuscation, and skew-safe KUSER liveness; full-`.text` VEH Phase 1, TEB stack bounds, and atomic DRx verification; 5-step x86-64 decoy prologue decoding.
 - **M3 (`F9`–`F11` & Challenger Remediation)**: `STEALTH_BASELINE`-reconciled `verify_stealth_state()` + full 264-byte `IMAGE_NT_HEADERS64` `erase_pe_header()` parity (`M3-CHAL-01`); overflow-free `u64` soft-corruption backoff, UTF-8 scalar-safe `String` corruption, `SecureResult::into_inner()` enforcement, and `i64` `ContextualCorruption`/`Corruptible` (`M3-CHAL-03`); full `Dr7 = 0` single-step sanitization (`M3-CHAL-02`), Hull-Dobell `DetectionVector` integrity, unpadded MAD timing, `"Microsoft Hv"` clean-host exemption, and zero clippy/fmt regressions.

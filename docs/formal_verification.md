@@ -452,7 +452,12 @@ if !GLOBAL_STATE_INITIALIZED.load(Ordering::Acquire) {
 }
 ```
 
-Both accessors now return 0 until `setup_anti_debug!` completes initialization. The reproduction test asserts the pre-remediation expectation (`score == 0xFFFFFFFF`), which fails against the unified production contract.
+Both accessors now return 0 until `setup_anti_debug!` completes initialization.
+
+The reproduction test originally asserted the pre-remediation expectation (`score == 0xFFFFFFFF` while uninitialized), which contradicts the unified production contract. It has since been realigned to the actual two-part contract, and the Verus model (`spec_zero_memory_honeytrap_invariant`) now takes both `is_initialized` and `is_wiped`:
+
+- **Uninitialized** (`GLOBAL_STATE_INITIALIZED == false`): `reconstruct_threat_score()` returns `0` and agrees with `get_suspicion_score()`.
+- **Initialized but wiped** (shard array zeroed): reconstruction must *not* return a clean `0`. Measured: 128 zeroed active shards decode to `0xFFFF_FFFF`, i.e. the honeytrap fires. This is the case an attacker can actually produce, and it is the property worth asserting.
 
 ### 5.3 `defect_proofs.rs`
 

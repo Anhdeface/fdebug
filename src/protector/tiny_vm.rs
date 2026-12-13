@@ -806,20 +806,26 @@ macro_rules! dynamic_str {
 
         if is_poisoned {
             let fake_seed = black_box(poison_val.wrapping_mul(0x5DEECE66D));
-            for i in 0..S_LEN {
+            // `while` rather than `for i in 0..S_LEN`: for an empty literal the
+            // range is empty, which clippy flags as `reversed_empty_ranges`.
+            let mut i = 0;
+            while i < S_LEN {
                 let fake_char =
                     black_box((0x20 + ((fake_seed.wrapping_mul(i as u64 + 1) >> 8) % 95)) as u8);
                 unsafe {
                     write_volatile(buffer.as_mut_ptr().add(i), fake_char);
                 }
+                i += 1;
             }
             buffer
         } else {
-            for i in 0..S_LEN {
+            let mut i = 0;
+            while i < S_LEN {
                 let enc_b = ENCRYPTED.get(i).copied().unwrap_or(0);
                 unsafe {
                     write_volatile(buffer.as_mut_ptr().add(i), black_box(enc_b));
                 }
+                i += 1;
             }
 
             let hw_seed = get_dynamic_seed();

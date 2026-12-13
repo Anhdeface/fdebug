@@ -453,7 +453,12 @@ fn defect_rolling_key_lsb_linear_diffusion() {
                 let live_state_key = encoded[1] ^ 0u8.wrapping_sub(7) ^ enc_key ^ integrity_val;
 
                 let actual_bit0 = live_state_key & 1;
-                let linear_predicted_bit0 = (0 & 1) ^ (encoded[0] & 1) ^ ((0x3C ^ g) & 1);
+                // Constant term of the linear model over GF(2). It is 0, but it is kept
+                // as a named term so the recurrence below reads in full form
+                // (const ^ input ^ key) instead of a silently shortened expression.
+                let linear_constant_term: u8 = 0;
+                let linear_predicted_bit0 =
+                    (linear_constant_term & 1) ^ (encoded[0] & 1) ^ ((0x3C ^ g) & 1);
 
                 if actual_bit0 != linear_predicted_bit0 {
                     non_linear_deviations += 1;

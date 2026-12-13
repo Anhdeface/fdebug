@@ -17,7 +17,9 @@ use verification_suite::bolero_harnesses::test_decoy_system::ref_polynomial_chec
 use verification_suite::bolero_harnesses::test_enhanced_veh::ref_evaluate_veh_phase1;
 use verification_suite::protector::{
     anti_debug, anti_dump,
-    global_state::{self, GLOBAL_INTEGRITY_HASH, POISON_SEED},
+    global_state::{
+        self, GLOBAL_ENCRYPTION_KEY, GLOBAL_INTEGRITY_HASH, GLOBAL_VIRTUAL_MACHINE_KEY, POISON_SEED,
+    },
     pe_integrity, vm_execute, VmOp,
 };
 
@@ -343,26 +345,83 @@ pub struct Flaw07Input {
     pub hook_payload: [u8; 16],
 }
 
-/// FLAW-07: Verifies that `decoy_system` rejects attacker hook payloads and does not
-/// register them as trusted baselines.
+/// FLAW-07: first-use registration of an attacker's hook as a trusted baseline.
+///
+/// History: this test asserted that `is_decoy_payload_tampered` returns `true`
+/// for *every* non-zero payload. That conflates two different mechanisms - the
+/// predicate is a hook-shape heuristic, not the baseline registry - and it
+/// contradicted `e2e_hardening_suite::tier1_f08_02`, which requires clean x64
+/// prologues to return `false`. A payload such as `[1, 0, 0, ...]` is not a
+/// hook, so `false` is the correct answer for it.
+///
+/// What FLAW-07 actually asserts is that a *patched* function is never adopted
+/// as the trusted baseline on first use. That is what this test now checks,
+/// together with eager (not lazy) baseline initialization.
 #[test]
 fn prop_defect_flaw07_decoy_first_use_registration() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     check!().with_arbitrary::<Flaw07Input>().for_each(|input| {
-        if input.hook_payload == [0u8; 16] {
-            return;
+        let payload = input.hook_payload;
+
+        // (1) A payload that is a genuine hook shape must be flagged.
+        //     These are unambiguous control-flow hijack stubs.
+        for hook in [
+            [0xC3u8; 16],                                                 // ret sled
+            [0xCCu8; 16],                                                 // int3 sled
+            [0xEB, 0xFE, 0x90, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], // jmp $
+            [
+                0xE9, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ], // jmp rel32
+        ] {
+            assert!(
+                verification_suite::protector::decoy_system::is_decoy_payload_tampered(&hook),
+                "hook signature {hook:02X?} must be flagged as tampered"
+            );
         }
 
-        // In remediated system: decoy_system pre-initializes expected baselines and rejects
-        // arbitrary attacker hook payloads from being registered as trusted baselines (FLAW-07).
-        let is_modified = verification_suite::protector::decoy_system::is_decoy_payload_tampered(
-            &input.hook_payload,
+        // (2) A clean x64 function prologue must NOT be flagged. This is the
+        //     same contract as `tier1_f08_02`; asserting it here keeps the
+        //     two tests from drifting apart again.
+        let clean: [u8; 16] = [
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x33, 0xDB, 0x48, 0x8B,
+            0xF9, 0x90,
+        ];
+        assert!(
+            !verification_suite::protector::decoy_system::is_decoy_payload_tampered(&clean),
+            "clean x64 prologue must not be flagged"
         );
 
-        // Security invariant: An attacker's hook payload must NEVER be accepted as clean (is_modified == false)
-        assert!(
-            is_modified,
-            "FLAW-07: Pre-execution hook was registered as trusted baseline on first call"
+        // (3) The all-zero payload is the documented "nothing to inspect"
+        //     case and must be reported clean, not tampered.
+        if payload == [0u8; 16] {
+            assert!(
+                !verification_suite::protector::decoy_system::is_decoy_payload_tampered(&payload),
+                "zero payload must be reported clean"
+            );
+        }
+
+        // (4) THE FLAW-07 INVARIANT: baselines are pre-initialized by
+        //     `init_decoy_system`, not registered lazily on first use. A
+        //     lazily-registered baseline is exactly how an attacker's hook
+        //     becomes "trusted" - it is hashed the first time it is seen.
+        verification_suite::protector::decoy_system::init_decoy_system();
+        assert_ne!(
+            verification_suite::protector::decoy_system::EXPECTED_KERNEL_DEBUGGER_HASH
+                .load(Ordering::SeqCst),
+            0,
+            "FLAW-07: kernel-debugger baseline was not pre-initialized"
+        );
+        assert_ne!(
+            verification_suite::protector::decoy_system::EXPECTED_PROCESS_DEBUGGED_HASH
+                .load(Ordering::SeqCst),
+            0,
+            "FLAW-07: process-debugged baseline was not pre-initialized"
+        );
+        assert_ne!(
+            verification_suite::protector::decoy_system::EXPECTED_ANTI_TAMPER_HASH
+                .load(Ordering::SeqCst),
+            0,
+            "FLAW-07: anti-tamper baseline was not pre-initialized"
         );
     });
 }
@@ -421,9 +480,45 @@ pub struct Flaw10Input {
 
 /// FLAW-10: Verifies that `poison_thread_context` synthesizes a valid call frame on `context.Rsp`
 /// (adjusting RSP and pushing return address to `safe_exit_stub`) before thread redirection.
+///
+/// NOTE: `poison_thread_context` deliberately arms the one-way trip latch and
+/// corrupts the process-wide poison state. Without restoring it, every later
+/// test in this binary observes a poisoned process and fails for reasons that
+/// have nothing to do with what it asserts (observed: `flaw14` and the
+/// checkpoint proof). The guard below puts the global state back as it found it.
 #[test]
 fn prop_defect_flaw10_veh_redirection_stack_safety() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    /// Restores the poison state that `poison_thread_context` mutates.
+    ///
+    /// `TRIP_LATCH` has no public reader, but `poison_state_is_clean()` implies
+    /// the latch was *not* armed (it checks the latch first), so a clean
+    /// snapshot lets us safely disarm on the way out. A dirty snapshot is left
+    /// alone: clearing a latch we did not set could hide a real poisoning.
+    struct PoisonRestoreGuard {
+        poison_seed: u64,
+        enc_key: u8,
+        vm_key: u8,
+        was_clean: bool,
+    }
+    impl Drop for PoisonRestoreGuard {
+        fn drop(&mut self) {
+            POISON_SEED.store(self.poison_seed, Ordering::SeqCst);
+            GLOBAL_ENCRYPTION_KEY.store(self.enc_key, Ordering::SeqCst);
+            GLOBAL_VIRTUAL_MACHINE_KEY.store(self.vm_key, Ordering::SeqCst);
+            if self.was_clean {
+                global_state::set_trip_latch_for_tests(false);
+            }
+        }
+    }
+    let _poison_guard = PoisonRestoreGuard {
+        poison_seed: POISON_SEED.load(Ordering::SeqCst),
+        enc_key: GLOBAL_ENCRYPTION_KEY.load(Ordering::SeqCst),
+        vm_key: GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst),
+        was_clean: global_state::poison_state_is_clean(),
+    };
+
     check!()
         .with_arbitrary::<Flaw10Input>()
         .for_each(|input| {
