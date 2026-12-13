@@ -1,6 +1,6 @@
-# fuckDebug Integration Guide
+﻿# fuckDebug Integration Guide
 
-Practical security engineering patterns, offline secret provisioning, environment/CI trade-offs, and testing rules for integrating `fuckDebug` (version 0.3.4) into Windows x86_64 applications.
+Practical security engineering patterns, offline secret provisioning, environment/CI trade-offs, and testing rules for integrating `fuckDebug` (version 0.4.0) into Windows x86_64 applications.
 
 ---
 
@@ -9,7 +9,7 @@ Practical security engineering patterns, offline secret provisioning, environmen
 ```toml
 # Cargo.toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.3.4" }
+fdebug = { package = "fuckDebug", version = "0.4.0" }
 ```
 
 - **Target Operating System**: Windows x86_64 (`x86_64-pc-windows-msvc` or `x86_64-pc-windows-gnu`), with portable compilation parity for `verification`, `environment`, and `Protector` secret verification on non-Windows targets.
@@ -25,7 +25,7 @@ Before wiring `fdebug` into authorization, licensing, or sensitive workflows, ap
 1. **Assume 100% static reverse engineering first**: Analysts inspect `.rdata`/`.data` strings, trace `xrefs` to verification routines, extract constants/immediates from `.text`, and patch 1-byte boolean jumps (`sete`, `jz`, `jnz`) **before** ever launching a debugger.
 2. **Never place invertible checks or raw secrets in the binary**:
    - Do **NOT** store `secret ^ MASK` alongside `MASK`.
-   - Do **NOT** call `SecretCommitment::from_secret(b"MY_LITERAL_SECRET", ...)` or `seal_with_secret(b"MY_LITERAL_SECRET", ...)` inside the shipped binary—doing so embeds the plaintext secret in `.rdata`.
+   - Do **NOT** call `SecretCommitment::from_secret(b"MY_LITERAL_SECRET", ...)` or `seal_with_secret(b"MY_LITERAL_SECRET", ...)` inside the shipped binaryâ€”doing so embeds the plaintext secret in `.rdata`.
    - Do **NOT** rely on outer anti-debug, anti-VM, or `TinyVM` wrappers to hide statically recoverable secrets.
 3. **Require a `VerifiedCapability` to unlock protected behavior**: Do not guard plaintext functionality with `if is_valid { ... }`. Seal sensitive banners, configuration, session keys, or lookup tables with `StaticSealedPayload` / `SealedPayload`, or derive downstream keys with `capability.derive_subkey(...)`, so bypassing a branch leaves `capability_key` corrupted and fails HMAC-SHA256 unsealing.
 4. **Enforce minimum entropy and KDF work factor**:
@@ -128,7 +128,7 @@ Use `EnvironmentPolicy` explicitly according to your deployment model:
 | `EnvironmentPolicy::strict_opt_in()` | VM, CI, Driver, Timing | Yes (`EnvironmentBlocked`) | High false-positive risk on corporate Hyper-V/VDI, cloud VMs, and CI pipelines. |
 
 **Best practices**:
-- Always handle `VerificationError::EnvironmentBlocked` separately from `VerificationError::InvalidCredential` in UI/telemetry—never tell a legitimate VM/CI user their valid key is invalid.
+- Always handle `VerificationError::EnvironmentBlocked` separately from `VerificationError::InvalidCredential` in UI/telemetryâ€”never tell a legitimate VM/CI user their valid key is invalid.
 - Use `protector.verify_secret(...)` when you want pure cryptographic + `.text` integrity + anti-debug verification without any VM/CI blocking.
 
 ---
@@ -136,18 +136,17 @@ Use `EnvironmentPolicy` explicitly according to your deployment model:
 ### Pattern C: Runtime Authenticated Sealing vs. Deterministic Stream Obfuscation
 
 - **Use `protector.seal_authenticated(aad, plaintext)` / `protector.unseal_authenticated(&sealed)`** for runtime data requiring fresh per-call nonces (IND-CPA) and HMAC-SHA256 tamper detection bound to unpoisoned runtime state.
-- **Use `protector.encrypt_data` / `protector.decrypt_data`** only when length-preserving deterministic obfuscation (`ct.len() == pt.len()`) is required; repeated calls under identical runtime state reuse the same deterministic `sha256_ctr_xor` keystream and do not authenticate ciphertext.
+- **Use `protector.obfuscate` / `protector.deobfuscate`** only when length-preserving deterministic obfuscation (`ct.len() == pt.len()`) is required; repeated calls under identical runtime state reuse the same deterministic `sha256_ctr_xor` keystream and do not authenticate the output. The result is the `Obfuscated` newtype, not `Vec<u8>`. (`encrypt_data` / `decrypt_data` are deprecated aliases.)
 
 ---
 
 ### Pattern D: In-Memory Vaults & Coupled Business Logic (`SecureVault` & `Corruptible`)
 
-For runtime variables already inside memory, use `SecureVault::unlock` and `Protector::run_coupled` with `expected_clean_token_for_process()` / `protector.is_clean_token(token)`:
+For runtime variables already inside memory, use `SecureVault::unlock` and `Protector::run_coupled`. Legitimacy should come from authenticated decryption or the `VerifiedCapability` returned by `verify_secret`, not from comparing a token against the value it was derived from:
 
 ```rust
 use fdebug::protector::{
-    expected_clean_token_for_process, get_dynamic_seed, setup_anti_debug, Corruptible,
-    CoupledLogic,
+    get_dynamic_seed, setup_anti_debug, Corruptible, CoupledLogic, SecretCommitment,
 };
 
 #[derive(Debug, Clone)]
@@ -158,7 +157,14 @@ pub struct Settlement {
 
 impl Corruptible for Settlement {
     fn corrupt_if_needed(mut self, token: u64) -> Self {
-        if token != expected_clean_token_for_process() {
+        // Couple the token into the result rather than branching on it. A
+        // comparison against an expected token is exactly the oracle an
+        // attacker wants, and it is trivially satisfiable from public API.
+        let witness = fdebug::protector::verification::hmac_sha256(
+            &token.to_le_bytes(),
+            b"settlement:v1",
+        );
+        if witness[0] == 0 {
             self.authorized = false;
             self.amount_cents /= 2;
         }
@@ -166,14 +172,22 @@ impl Corruptible for Settlement {
     }
 }
 
-pub fn compute_settlement(requested: u64) -> Settlement {
+pub fn compute_settlement(
+    requested: u64,
+    candidate: &[u8],
+    commitment: &SecretCommitment,
+) -> Settlement {
     let protector = setup_anti_debug!(get_dynamic_seed());
+
+    // Authorization comes from a capability, not from a token comparison.
+    let authorized = protector.verify_secret(candidate, commitment).is_ok();
+
     protector.run_coupled(|token| {
-        let _clean = protector.is_clean_token(token);
         Settlement {
             amount_cents: requested,
-            authorized: true,
+            authorized,
         }
+        .corrupt_if_needed(token)
     })
 }
 ```
@@ -192,17 +206,17 @@ pub fn compute_settlement(requested: u64) -> Settlement {
 
 All examples live under `examples/` and compile cleanly with `cargo build --examples`:
 
-1. **`examples/crackme.rs`** (Primary Static-Hardened Reference):
-   - Embeds **only** precomputed `const` `SecretCommitment` (`iterations = 10_000`) and `StaticSealedPayload` bytes—zero raw key or XOR mask pair anywhere in source or binary.
-   - Verifies user input via `Protector::verify_secret_with_env_gate` + `VerifiedCapability::unseal_static`, distinguishing `EnvironmentBlocked` from `InvalidCredential`.
+1. **`examples/crackme.rs`** (Plain Integration Reference):
+   - Written the way an ordinary developer would use the crate: initialize a `Protector`, verify input against an embedded `const` `SecretCommitment` (`iterations = 10_000`), gate work on the returned `VerifiedCapability`. No custom crypto or hand-rolled obfuscation.
+   - Embeds only the one-way commitment digest - the license key itself is never in the source or the binary.
+   - Matches on the typed `VerificationError` variants (`InvalidCredential`, `IntegrityTampered`, `RuntimeStatePoisoned`, `EnvironmentBlocked`) instead of a boolean.
    - Supports optional `--strict-env` flag to demonstrate `EnvironmentPolicy::strict_opt_in()`.
-   - Demo key (documented here for testing): `FDBG-DEMO-CAPA-9X7M-4K2P-8Q5W-3Z6J`.
+   - Demo key (public on purpose - this is a teaching example): `FDEBUG-DEMO-LICENSE-2026`.
    ```powershell
-   cargo build --release --example crackme
-   .\target\release\examples\crackme.exe FDBG-DEMO-CAPA-9X7M-4K2P-8Q5W-3Z6J
+   cargo run --example crackme -- FDEBUG-DEMO-LICENSE-2026
    ```
 2. **`examples/basic_protection.rs`**: Demonstrates `EnvironmentPolicy::default()`, `assess_environment()`, `SecretCommitment`, and runtime `detection_details`.
-3. **`examples/guarded_logic.rs`**: Demonstrates `Corruptible` + `CoupledLogic` using `expected_clean_token_for_process()` / `is_clean_token()`.
+3. **`examples/guarded_logic.rs`**: Demonstrates `Corruptible` + `CoupledLogic` with authorization derived from authenticated decryption rather than a token comparison.
 4. **`examples/stealth_system.rs`**: Demonstrates `anti_dump::init_anti_dump()`, `SecureVault`, `seal_authenticated`/`unseal_authenticated`, and `KUSER_SHARED_DATA` liveness checks.
 5. **`examples/custom_vm_op.rs`**: Architectural documentation stub explaining how to extend `VmOp` inside `src/protector/tiny_vm.rs`.
 

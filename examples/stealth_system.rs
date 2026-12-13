@@ -39,12 +39,10 @@ fn main() {
     );
     let vault = SecureVault::new(sealed_secret);
 
-    vault.unlock(&protector, |sealed, token| {
-        let token_clean = protector.is_clean_token(token);
+    vault.unlock(&protector, |sealed, _token| {
         match protector.unseal_authenticated(sealed) {
             Ok(plain) => println!(
-                "[+] Vault payload unsealed (token_clean={}): {}",
-                token_clean,
+                "[+] Vault payload unsealed: {}",
                 String::from_utf8_lossy(&plain)
             ),
             Err(err) => println!("[!] Vault unseal blocked: {:?}", err),

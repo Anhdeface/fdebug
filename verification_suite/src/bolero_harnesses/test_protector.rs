@@ -441,11 +441,9 @@ fn test_isolated_protector_entry() {
         let vault = SecureVault::new(seed);
         let (_, k1) = vault.unlock(&protector, |&v, k| (v, k));
         assert_eq!(k1, clean_tok);
-        assert!(protector.is_clean_token(k1));
         anti_debug::erase_pe_header();
         let (_, k2) = vault.unlock(&protector, |&v, k| (v, k));
         assert_eq!(k2, clean_tok);
-        assert!(protector.is_clean_token(k2));
         assert_eq!(global_state::get_suspicion_score(), 0);
     }
 }
@@ -536,7 +534,6 @@ fn prop_live_protector_new_and_clean_run_secure() {
             let protector = guard.ensure_clean_protector(seed);
             let poison_before = POISON_SEED.load(Ordering::SeqCst);
             let clean_tok = expected_clean_token_for_process();
-            assert_eq!(protector.expected_clean_token(), clean_tok);
             assert_ne!(clean_tok, 0);
 
             let vault = SecureVault::new(secret);
@@ -551,8 +548,6 @@ fn prop_live_protector_new_and_clean_run_secure() {
             assert_eq!(v2, secret);
             assert_eq!(k1, clean_tok);
             assert_eq!(k2, clean_tok);
-            assert!(protector.is_clean_token(k1));
-            assert!(protector.is_clean_token(k2));
             assert_eq!(coupled, (secret as u32) ^ (clean_tok as u32));
             assert_eq!(global_state::get_suspicion_score(), 0);
             assert_eq!(POISON_SEED.load(Ordering::SeqCst), poison_before);

@@ -18,7 +18,7 @@ use std::thread;
 use verification_suite::bolero_harnesses::test_global_state::{
     is_active_shard_ref, mix_seed_to_u64_ref,
 };
-use verification_suite::protector::tiny_vm::encode_bytecode;
+use verification_suite::protector::tiny_vm::{encode_bytecode, TinyVm};
 use verification_suite::protector::{
     global_state::{
         self, get_shard_mask, initialize_veh_protection, recalculate_global_integrity,
@@ -26,7 +26,7 @@ use verification_suite::protector::{
     },
     pe_integrity,
     seed_orchestrator::{get_dynamic_seed, get_dynamic_seed_u8},
-    vm_execute, TinyVm, VmOp, ANTI_TRACE_CYCLE_THRESHOLD,
+    vm_execute, VmOp, ANTI_TRACE_CYCLE_THRESHOLD,
 };
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());

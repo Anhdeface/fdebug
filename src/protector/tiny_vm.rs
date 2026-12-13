@@ -604,13 +604,18 @@ impl<const N: usize> Drop for SecureBuffer<N> {
 // VIRTUAL MACHINE CORE STRUCTURES
 // ============================================================================
 
-/// Virtual Machine structure
+/// Virtual Machine structure.
+///
+/// Fields are private: the VM's registers are protection state, and exposing
+/// them let callers (and attackers) rewrite `key`, `vip` or the value stack
+/// without going through an opcode. Use the accessors for observation and
+/// `push`/`pop`/`peek` for the stack.
 pub struct TinyVm {
-    pub vip: usize,
-    pub v_stack: [u64; 32],
-    pub sp: usize,
-    pub accumulator: u64,
-    pub key: u64,
+    vip: usize,
+    v_stack: [u64; 32],
+    sp: usize,
+    accumulator: u64,
+    key: u64,
 }
 
 impl TinyVm {
@@ -621,6 +626,54 @@ impl TinyVm {
             sp: 0,
             accumulator: 0,
             key: local_key,
+        }
+    }
+
+    /// Program counter.
+    pub fn vip(&self) -> usize {
+        self.vip
+    }
+
+    /// Stack pointer.
+    pub fn sp(&self) -> usize {
+        self.sp
+    }
+
+    /// Accumulator value.
+    pub fn accumulator(&self) -> u64 {
+        self.accumulator
+    }
+
+    /// Current VM key. Read-only: callers cannot install their own key.
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    /// Full value stack snapshot.
+    pub fn stack(&self) -> [u64; 32] {
+        self.v_stack
+    }
+
+    /// Reconstructs a VM with explicit register state.
+    ///
+    /// Test-only escape hatch, gated behind the `testing` feature so it can
+    /// never appear in a shipped build. Production code must reach state via
+    /// the opcode interface.
+    #[cfg(feature = "testing")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_state(
+        vip: usize,
+        sp: usize,
+        v_stack: [u64; 32],
+        accumulator: u64,
+        key: u64,
+    ) -> Self {
+        TinyVm {
+            vip,
+            v_stack,
+            sp: sp.min(32),
+            accumulator,
+            key,
         }
     }
     #[inline(always)]

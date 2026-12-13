@@ -695,7 +695,7 @@ fn prop_defect_flaw16_tinyvm_arithmetic_inversion_false_positive() {
 
         // In remediated system: on a clean execution environment, false-positive score does NOT
         // accumulate to invert arithmetic operations.
-        let encoded_state = verification_suite::protector::get_global_encoded_state();
+        let encoded_state = verification_suite::protector::tiny_vm::get_global_encoded_state();
 
         let result = if (encoded_state & 1) != 0 {
             input.a.wrapping_sub(input.b) // Inverted to subtraction!

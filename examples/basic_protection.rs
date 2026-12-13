@@ -75,9 +75,5 @@ fn main() {
     }
 
     let details = protector.get_detection_details();
-    println!(
-        "[*] Detection summary: score={} clean_token_ok={}",
-        details.score,
-        protector.is_clean_token(protector.expected_clean_token())
-    );
+    println!("[*] Detection summary: score={}", details.score);
 }

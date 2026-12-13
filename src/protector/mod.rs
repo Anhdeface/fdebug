@@ -28,6 +28,12 @@ pub use verification::{
     VerifiedCapability,
 };
 
+/// Low-level anti-debug sensors.
+///
+/// Internal by design. Raw sensor primitives (`erase_pe_header`,
+/// `latch_encryption_key_poison`, `reset_global_detection_vector`, ...) mutate
+/// protection state; exposing them invites callers to break the protection by
+/// accident. Reach them through [`Protector`] instead.
 #[cfg(target_os = "windows")]
 pub mod anti_debug;
 #[cfg(target_os = "windows")]
@@ -41,10 +47,49 @@ pub mod global_state;
 #[cfg(target_os = "windows")]
 pub mod tiny_vm;
 
+// No glob re-exports. `pub use anti_debug::*; pub use tiny_vm::*;` used to make
+// every internal helper reachable from the crate root, so a caller could tear
+// down the protection without ever touching `Protector`. The curated facade is
+// below, and `prelude` is the intended entry point.
+
+/// Curated VM surface: the execution entry points and the opcode constructors
+/// needed to build a program.
 #[cfg(target_os = "windows")]
-pub use anti_debug::*;
+pub use tiny_vm::{
+    encode_bytecode, encode_bytecode_array, encode_bytecode_array_with_keys,
+    encode_bytecode_with_keys, vm_execute, vm_execute_committed, vm_execute_with_keys,
+    vm_execute_with_options, VmOp, ANTI_TRACE_CYCLE_THRESHOLD,
+};
+
+/// Curated global-state surface: read-only observability.
 #[cfg(target_os = "windows")]
-pub use tiny_vm::*;
+pub use global_state::{get_detection_details, DetectionDetails};
+
+/// Curated anti-debug surface: only the detectors, never the state mutators.
+#[cfg(target_os = "windows")]
+pub use anti_debug::{
+    check_drivers, checkpoint_exception_handling, checkpoint_hypervisor_detection,
+    checkpoint_integrity_self_hash, checkpoint_memory_integrity, checkpoint_timing_anomaly,
+    is_safe_development_environment,
+};
+
+/// The recommended import set for applications.
+///
+/// ```ignore
+/// use fdebug::protector::prelude::*;
+/// ```
+pub mod prelude {
+    pub use super::{
+        assess_environment, is_ci_environment, EnvironmentAssessment, EnvironmentPolicy, Protector,
+        SealedPayload, SecretCommitment, SecureVault, StaticSealedPayload, VerificationError,
+        VerifiedCapability,
+    };
+    #[cfg(target_os = "windows")]
+    pub use super::{
+        encode_bytecode, get_detection_details, get_suspicion_score, vm_execute,
+        vm_execute_committed, DetectionDetails, VmOp,
+    };
+}
 
 #[cfg(target_os = "windows")]
 #[derive(Clone, Copy, Debug)]
@@ -349,6 +394,15 @@ fn stream_secret() -> &'static [u8; 32] {
 
 #[inline]
 fn protector_stream_nonce() -> [u8; 16] {
+    // Deterministic on purpose: `encrypt_data`/`decrypt_data` promise
+    // length-preserving obfuscation that can be reversed under identical
+    // runtime state, and `docs/integration_guide.md` documents that contract.
+    //
+    // The consequence is that this is NOT a cipher: two plaintexts encrypted
+    // under the same state share a keystream, so `C1 ^ C2 == P1 ^ P2`. Use
+    // `seal_authenticated` / `unseal_authenticated` whenever confidentiality or
+    // integrity actually matters. The type-level name is `Obfuscated` for this
+    // reason - see `Protector::obfuscate`.
     let h = verification::sha256(b"fdebug:protector-stream-nonce:v1");
     let mut nonce = [0u8; 16];
     nonce.copy_from_slice(&h[..16]);
@@ -420,25 +474,16 @@ impl Protector {
         environment::assess_environment(self.policy)
     }
 
-    pub fn expected_clean_token(&self) -> u64 {
-        expected_clean_token_for_process()
-    }
-
-    pub fn is_clean_token(&self, token: u64) -> bool {
-        verification::constant_time_eq(
-            &token.to_le_bytes(),
-            &expected_clean_token_for_process().to_le_bytes(),
-        )
-    }
-
-    /// Guarded execution function that combines security checks with business logic
-    /// This prevents hackers from hooking the is_debugged function directly
+    /// Guarded execution: runs `operation` with the runtime transformation
+    /// token, after the same security checks as `run_secure`.
+    ///
+    /// The token is supplied for coupling only; it is not a capability and
+    /// callers must not branch on its value.
     pub fn run_guarded<F, T>(&self, operation: F) -> T
     where
         F: FnOnce(u64) -> T,
     {
-        let token = expected_clean_token_for_process();
-        operation(token)
+        self.run_secure(&SecureVault::new(()), |_unit, key| operation(key))
     }
 
     pub fn get_detection_details(&self) -> DetectionDetails {
@@ -465,20 +510,48 @@ impl Protector {
         verification::hmac_sha256(&msg, domain)
     }
 
-    pub fn encrypt_data(&self, plaintext: &[u8]) -> Vec<u8> {
+    /// Length-preserving, deterministic-at-runtime obfuscation.
+    ///
+    /// This is **not** a cipher and provides **no** integrity: repeated calls
+    /// under the same runtime state reuse the same keystream, so two outputs
+    /// XOR to the XOR of the two inputs. Use [`Self::seal_authenticated`] for
+    /// anything that needs confidentiality or tamper detection.
+    ///
+    /// The return type is [`Obfuscated`] rather than `Vec<u8>` so a caller
+    /// cannot mistake it for ciphertext: the only way back is
+    /// [`Self::deobfuscate`].
+    #[deprecated(
+        note = "use seal_authenticated/unseal_authenticated; this is obfuscation, not encryption"
+    )]
+    pub fn encrypt_data(&self, plaintext: &[u8]) -> Obfuscated {
+        self.obfuscate(plaintext)
+    }
+
+    /// Length-preserving, deterministic-at-runtime obfuscation.
+    ///
+    /// Same caveats as the deprecated `encrypt_data`: no confidentiality
+    /// across calls, no integrity. Prefer [`Self::seal_authenticated`].
+    pub fn obfuscate(&self, plaintext: &[u8]) -> Obfuscated {
         self.run_secure(&SecureVault::new(plaintext), |data, key| {
             let stream_key = self.derive_stream_key(key, b"fdebug:protector-stream-key:v1");
             let nonce = protector_stream_nonce();
-            verification::sha256_ctr_xor(&stream_key, &nonce, data)
+            Obfuscated(verification::sha256_ctr_xor(&stream_key, &nonce, data))
         })
     }
 
-    pub fn decrypt_data(&self, ciphertext: &[u8]) -> Vec<u8> {
-        self.run_secure(&SecureVault::new(ciphertext), |data, key| {
+    /// Reverses [`Self::obfuscate`]. Untrusted input: the result is not
+    /// authenticated and is silently wrong if the bytes were modified.
+    pub fn deobfuscate(&self, obfuscated: &Obfuscated) -> Vec<u8> {
+        self.run_secure(&SecureVault::new(obfuscated), |data, key| {
             let stream_key = self.derive_stream_key(key, b"fdebug:protector-stream-key:v1");
             let nonce = protector_stream_nonce();
-            verification::sha256_ctr_xor(&stream_key, &nonce, data)
+            verification::sha256_ctr_xor(&stream_key, &nonce, &data.0)
         })
+    }
+
+    #[deprecated(note = "use deobfuscate; this is obfuscation, not decryption")]
+    pub fn decrypt_data(&self, ciphertext: &Obfuscated) -> Vec<u8> {
+        self.deobfuscate(ciphertext)
     }
 
     pub fn seal_authenticated(&self, aad: &[u8], plaintext: &[u8]) -> SealedPayload {
@@ -608,16 +681,10 @@ impl Protector {
         environment::assess_environment(self.policy)
     }
 
-    pub fn expected_clean_token(&self) -> u64 {
-        expected_clean_token_for_process()
-    }
-
-    pub fn is_clean_token(&self, token: u64) -> bool {
-        verification::constant_time_eq(
-            &token.to_le_bytes(),
-            &expected_clean_token_for_process().to_le_bytes(),
-        )
-    }
+    // `expected_clean_token` / `is_clean_token` were removed: exposing both made
+    // `is_clean_token(expected_clean_token())` a tautology, which turned the
+    // whole capability model into a no-op. Verification now yields a linear
+    // `VerifiedCapability` via `verify_secret` instead.
 
     // github.com/anhdeface
     // Silent Heartbeat: Triggers suspicion if regular execution flow is interrupted
@@ -659,20 +726,44 @@ impl Protector {
         verification::hmac_sha256(&msg, domain)
     }
 
-    pub fn encrypt_data(&self, plaintext: &[u8]) -> Vec<u8> {
+    /// Length-preserving, deterministic-at-runtime obfuscation.
+    ///
+    /// This is **not** a cipher and provides **no** integrity: repeated calls
+    /// under the same runtime state reuse the same keystream, so two outputs
+    /// XOR to the XOR of the two inputs. Use [`Self::seal_authenticated`] for
+    /// anything that needs confidentiality or tamper detection.
+    #[deprecated(
+        note = "use seal_authenticated/unseal_authenticated; this is obfuscation, not encryption"
+    )]
+    pub fn encrypt_data(&self, plaintext: &[u8]) -> Obfuscated {
+        self.obfuscate(plaintext)
+    }
+
+    /// Length-preserving, deterministic-at-runtime obfuscation.
+    ///
+    /// Same caveats as the deprecated `encrypt_data`: no confidentiality
+    /// across calls, no integrity. Prefer [`Self::seal_authenticated`].
+    pub fn obfuscate(&self, plaintext: &[u8]) -> Obfuscated {
         self.run_secure(&SecureVault::new(plaintext), |data, key| {
             let stream_key = self.derive_stream_key(key, b"fdebug:protector-stream-key:v1");
             let nonce = protector_stream_nonce();
-            verification::sha256_ctr_xor(&stream_key, &nonce, data)
+            Obfuscated(verification::sha256_ctr_xor(&stream_key, &nonce, data))
         })
     }
 
-    pub fn decrypt_data(&self, ciphertext: &[u8]) -> Vec<u8> {
-        self.run_secure(&SecureVault::new(ciphertext), |data, key| {
+    /// Reverses [`Self::obfuscate`]. Untrusted input: the result is not
+    /// authenticated and is silently wrong if the bytes were modified.
+    pub fn deobfuscate(&self, obfuscated: &Obfuscated) -> Vec<u8> {
+        self.run_secure(&SecureVault::new(obfuscated), |data, key| {
             let stream_key = self.derive_stream_key(key, b"fdebug:protector-stream-key:v1");
             let nonce = protector_stream_nonce();
-            verification::sha256_ctr_xor(&stream_key, &nonce, data)
+            verification::sha256_ctr_xor(&stream_key, &nonce, &data.0)
         })
+    }
+
+    #[deprecated(note = "use deobfuscate; this is obfuscation, not decryption")]
+    pub fn decrypt_data(&self, ciphertext: &Obfuscated) -> Vec<u8> {
+        self.deobfuscate(ciphertext)
     }
 
     pub fn seal_authenticated(&self, aad: &[u8], plaintext: &[u8]) -> SealedPayload {
@@ -835,6 +926,44 @@ pub struct SecureVault<T> {
     inner: T,
 }
 
+/// Output of [`Protector::obfuscate`].
+///
+/// Deliberately a newtype instead of `Vec<u8>`: this is length-preserving
+/// stream obfuscation with a reused keystream and no authentication tag, so it
+/// must never be treated as ciphertext. The only way back is
+/// [`Protector::deobfuscate`]; there is no `Deref` to `[u8]` on purpose.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Obfuscated(Vec<u8>);
+
+impl Obfuscated {
+    /// Length of the obfuscated buffer (equal to the plaintext length).
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the obfuscated buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Raw obfuscated bytes.
+    ///
+    /// Exposed for interop (storage, transport, analysis) with the explicit
+    /// warning that these bytes carry no integrity: there is no way to tell a
+    /// valid buffer from a corrupted one, and no `Deref` is provided so this
+    /// call is always a deliberate choice.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl core::fmt::Debug for Obfuscated {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Never print the bytes: they are a keystream XOR of the plaintext.
+        write!(f, "Obfuscated({} bytes)", self.0.len())
+    }
+}
+
 impl<T> SecureVault<T> {
     pub fn new(value: T) -> Self {
         SecureVault { inner: value }
@@ -897,8 +1026,15 @@ macro_rules! guarded_value {
 
 use std::fmt::Display;
 
-// Re-export functions from global_state module
+// State mutators re-exported for the verification suite only.
+//
+// These are exactly the primitives a caller must not reach for: they add
+// suspicion, rewrite the global integrity hash and reset VEH state. They stay
+// reachable so adversarial tests can simulate an attacker, but they are hidden
+// from the docs and absent from `prelude`. Application code should go through
+// `Protector`.
 #[cfg(target_os = "windows")]
+#[doc(hidden)]
 pub use crate::protector::global_state::{
     add_suspicion, get_combined_score, get_current_vm_key, get_suspicion_score,
     initialize_veh_protection, log_checkpoint_trigger, recalculate_global_integrity,
@@ -909,6 +1045,12 @@ pub use crate::protector::global_state::{
 pub fn get_suspicion_score() -> u32 {
     0
 }
+
+// CPU entropy source for the corruption layer. Imported explicitly: this used
+// to resolve through the `pub use anti_debug::*;` glob, which is precisely the
+// hidden-coupling problem the facade removes.
+#[cfg(target_os = "windows")]
+use anti_debug::get_cpu_entropy;
 
 #[cfg(not(target_os = "windows"))]
 fn get_cpu_entropy() -> u32 {
@@ -974,7 +1116,18 @@ impl<T> SecureResult<T>
 where
     T: ContextualCorruption,
 {
-    /// Get the value, applying corruption if necessary
+    /// Whether the protector state at construction time was suspicious enough
+    /// that the value will be corrupted on extraction.
+    pub fn is_corrupted(&self) -> bool {
+        self.is_corrupted
+    }
+
+    /// Get the value, applying corruption if necessary.
+    ///
+    /// Corruption is silent by design (it must not tell an attacker that it
+    /// fired), so this returns the value directly. Call [`Self::is_corrupted`]
+    /// first if the caller needs to know - but note that branching on it in a
+    /// shipped binary hands the attacker the same signal.
     pub fn into_inner(self) -> T {
         if self.is_corrupted {
             self.value.corrupt_if_needed()
@@ -1324,25 +1477,55 @@ mod tests {
     }
 
     #[test]
-    fn test_clean_token_invariant_and_stream_roundtrip() {
+    fn test_stream_obfuscation_roundtrip_and_keystream_reuse_is_documented() {
         let protector = Protector::new(12345);
         assert_eq!(protector.policy(), EnvironmentPolicy::default());
-        assert_eq!(
-            protector.expected_clean_token(),
-            expected_clean_token_for_process()
-        );
-        assert!(protector.is_clean_token(expected_clean_token_for_process()));
-        assert!(!protector.is_clean_token(expected_clean_token_for_process() ^ 1));
 
         let pt = b"Confidential telemetry payload 0123456789";
-        let ct = protector.encrypt_data(pt);
+        let ct = protector.obfuscate(pt);
         assert_eq!(ct.len(), pt.len());
-        assert_ne!(ct, pt);
-        assert_eq!(protector.decrypt_data(&ct), pt);
+        assert_ne!(format!("{:?}", ct), format!("{:?}", pt));
+        assert_eq!(protector.deobfuscate(&ct), pt);
 
+        // Documented weakness, pinned as a test: the keystream is reused across
+        // calls, so XOR of two outputs equals XOR of the two plaintexts. This is
+        // why `obfuscate` is not `encrypt` and why `Obfuscated` is a newtype.
+        let other = b"Another payload with a secret value!!";
+        let ct_other = protector.obfuscate(other);
+        let xored_cipher: Vec<u8> =
+            ct.0.iter()
+                .zip(ct_other.0.iter())
+                .map(|(a, b)| a ^ b)
+                .collect();
+        let xored_plain: Vec<u8> = pt.iter().zip(other.iter()).map(|(a, b)| a ^ b).collect();
+        assert_eq!(xored_cipher, xored_plain);
+
+        // The authenticated path has no such weakness.
         let sealed = protector.seal_authenticated(b"aad:v1", pt);
-        let unsealed = protector.unseal_authenticated(&sealed);
-        assert_eq!(unsealed.as_deref(), Ok(pt.as_slice()));
+        let sealed_other = protector.seal_authenticated(b"aad:v1", other);
+        assert_ne!(sealed.nonce, sealed_other.nonce);
+        assert_eq!(
+            protector.unseal_authenticated(&sealed).as_deref(),
+            Ok(pt.as_slice())
+        );
+    }
+
+    #[test]
+    fn test_obfuscated_newtype_does_not_leak_plaintext_or_bytes_via_deref() {
+        let protector = Protector::new(4242);
+        let pt = b"do-not-print-me";
+        let obf = protector.obfuscate(pt);
+
+        // Debug must never reveal the buffer: it is a keystream XOR of plaintext.
+        let rendered = format!("{:?}", obf);
+        assert_eq!(rendered, format!("Obfuscated({} bytes)", pt.len()));
+        assert!(!rendered.contains("do-not-print-me"));
+
+        // The bytes themselves are transformed, and `as_bytes` is the only
+        // deliberate escape hatch - it round-trips through `deobfuscate`.
+        assert_ne!(obf.as_bytes(), pt);
+        assert_eq!(obf.as_bytes().len(), pt.len());
+        assert_eq!(protector.deobfuscate(&obf), pt);
     }
 
     #[test]

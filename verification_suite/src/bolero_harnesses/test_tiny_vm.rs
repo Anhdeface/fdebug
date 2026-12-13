@@ -1,4 +1,4 @@
-//! Bolero Property-Based Testing Harness: TinyVM Execution Engine
+﻿//! Bolero Property-Based Testing Harness: TinyVM Execution Engine
 //! Target Module: test_tiny_vm.rs
 //! Covers: F5 (Opcode Execution across all 37 VmOps, Stack Safety, Mode H Rolling Key,
 //! LTP Permutation, Unaligned Memory Reads, Entry Snapshot Isolation, Mode L Side-Effect Guard,
@@ -126,7 +126,7 @@ pub struct VmStackSequence {
 
 /// Feature 11: Bolero TinyVM Stack Safety
 /// Mathematical Invariant:
-/// \forall k >= 0: 0 <= vm.sp <= 32
+/// \forall k >= 0: 0 <= vm.sp() <= 32
 /// Push(v) clamps sp at 32 without overflow panic.
 /// Pop() clamps sp at 0 and returns 0 on empty stack without underflow panic.
 #[test]
@@ -140,25 +140,25 @@ fn prop_tiny_vm_stack_clamping_and_bounds() {
             for action in &seq.actions {
                 match action {
                     VmStackAction::Push(val) | VmStackAction::LoadImm(val) => {
-                        let prev_stack = vm.v_stack;
+                        let prev_stack = vm.stack();
                         vm.push(*val);
                         if shadow_stack.len() < 32 {
                             shadow_stack.push(*val);
                         } else {
-                            assert_eq!(vm.sp, 32, "Clamped SP exceeded 32 on overflow push");
+                            assert_eq!(vm.sp(), 32, "Clamped SP exceeded 32 on overflow push");
                             assert_eq!(
-                                vm.v_stack, prev_stack,
+                                vm.stack(), prev_stack,
                                 "Overflow push must not alter clamped stack contents"
                             );
                         }
                     }
                     VmStackAction::Pop => {
-                        let prev_sp = vm.sp;
+                        let prev_sp = vm.sp();
                         let actual = vm.pop();
                         let expected = shadow_stack.pop().unwrap_or(0);
                         assert_eq!(actual, expected, "Pop value mismatch against shadow model");
                         if prev_sp == 0 {
-                            assert_eq!(vm.sp, 0, "Underflow pop must leave sp == 0");
+                            assert_eq!(vm.sp(), 0, "Underflow pop must leave sp == 0");
                             assert_eq!(actual, 0, "Underflow pop must return 0");
                         }
                     }
@@ -187,30 +187,30 @@ fn prop_tiny_vm_stack_clamping_and_bounds() {
                 }
 
                 assert!(
-                    vm.sp <= 32,
-                    "Invariant violation: vm.sp > 32 (got {})",
-                    vm.sp
+                    vm.sp() <= 32,
+                    "Invariant violation: vm.sp() > 32 (got {})",
+                    vm.sp()
                 );
                 assert_eq!(
-                    vm.sp,
+                    vm.sp(),
                     shadow_stack.len(),
-                    "vm.sp diverged from shadow stack size"
+                    "vm.sp() diverged from shadow stack size"
                 );
-                for i in 0..vm.sp {
+                for i in 0..vm.sp() {
                     assert_eq!(
-                        vm.v_stack[i], shadow_stack[i],
+                        vm.stack()[i], shadow_stack[i],
                         "Stack value mismatch at slot {}",
                         i
                     );
                 }
                 assert_eq!(
-                    vm.key, seq.initial_key,
-                    "vm.key corrupted by stack operation"
+                    vm.key(), seq.initial_key,
+                    "vm.key() corrupted by stack operation"
                 );
-                assert_eq!(vm.vip, 0, "vm.vip corrupted by stack operation");
+                assert_eq!(vm.vip(), 0, "vm.vip() corrupted by stack operation");
                 assert_eq!(
-                    vm.accumulator, 0,
-                    "vm.accumulator corrupted by stack operation"
+                    vm.accumulator(), 0,
+                    "vm.accumulator() corrupted by stack operation"
                 );
             }
         });

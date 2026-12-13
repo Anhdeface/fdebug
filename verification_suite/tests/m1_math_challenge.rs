@@ -1,4 +1,4 @@
-//! Empirical Adversarial Verification & Mathematical Proof Challenge Suite
+﻿//! Empirical Adversarial Verification & Mathematical Proof Challenge Suite
 //! Milestone 1: m1_challenger_1
 //!
 //! Empirically challenges and stress-tests:
@@ -8,7 +8,7 @@
 //! 4. 128-Shard Active/Decoy Partitioning (10,000 randomized seeds, exact 64/64 split, pair invariants, boundary bounds)
 
 use verification_suite::protector::vm_execute;
-use verification_suite::protector::TinyVm;
+use verification_suite::protector::tiny_vm::TinyVm;
 use verification_suite::verus_proofs::seed_orchestration::*;
 use verification_suite::verus_proofs::silent_corruption_math::*;
 use verification_suite::verus_proofs::tiny_vm_semantics::*;
@@ -52,9 +52,9 @@ fn test_challenge_tinyvm_100_pushes_saturation_bounds() {
     let initial_key = 0x1234_5678_9ABC_DEF0_u64;
     let mut vm = TinyVm::new(initial_key);
 
-    assert_eq!(vm.sp, 0);
-    assert_eq!(vm.key, initial_key);
-    assert_eq!(vm.accumulator, 0);
+    assert_eq!(vm.sp(), 0);
+    assert_eq!(vm.key(), initial_key);
+    assert_eq!(vm.accumulator(), 0);
 
     // Perform 100 consecutive pushes
     for i in 1..=100u64 {
@@ -62,7 +62,7 @@ fn test_challenge_tinyvm_100_pushes_saturation_bounds() {
 
         if i <= 32 {
             assert_eq!(
-                vm.sp, i as usize,
+                vm.sp(), i as usize,
                 "Stack pointer must linearly track pushes up to capacity 32 (at i={i})"
             );
             assert_eq!(
@@ -72,7 +72,7 @@ fn test_challenge_tinyvm_100_pushes_saturation_bounds() {
             );
         } else {
             assert_eq!(
-                vm.sp, 32,
+                vm.sp(), 32,
                 "Stack pointer must saturate at capacity 32 for push #{i}"
             );
             assert_eq!(
@@ -83,15 +83,15 @@ fn test_challenge_tinyvm_100_pushes_saturation_bounds() {
         }
 
         // Memory integrity invariants: adjacent fields must NEVER be corrupted
-        assert_eq!(vm.accumulator, 0, "vm.accumulator corrupted at push #{i}");
-        assert_eq!(vm.key, initial_key, "vm.key corrupted at push #{i}");
-        assert_eq!(vm.vip, 0, "vm.vip corrupted at push #{i}");
+        assert_eq!(vm.accumulator(), 0, "vm.accumulator() corrupted at push #{i}");
+        assert_eq!(vm.key(), initial_key, "vm.key() corrupted at push #{i}");
+        assert_eq!(vm.vip(), 0, "vm.vip() corrupted at push #{i}");
     }
 
     // Verify all 32 elements in stack are pristine
     for idx in 0..32 {
         assert_eq!(
-            vm.v_stack[idx],
+            vm.stack()[idx],
             (idx + 1) as u64,
             "Stack element at slot {idx} altered by subsequent pushes"
         );
@@ -107,7 +107,7 @@ fn test_challenge_tinyvm_100_pops_underflow_safety() {
         let val = vm.pop();
         assert_eq!(val, 0, "Pop on empty stack must return 0 (iteration {i})");
         assert_eq!(
-            vm.sp, 0,
+            vm.sp(), 0,
             "Stack pointer must not underflow below 0 (iteration {i})"
         );
     }
@@ -116,19 +116,19 @@ fn test_challenge_tinyvm_100_pops_underflow_safety() {
     for i in 1..=10u64 {
         vm.push(i * 100);
     }
-    assert_eq!(vm.sp, 10);
+    assert_eq!(vm.sp(), 10);
 
     for i in (1..=10u64).rev() {
         let val = vm.pop();
         assert_eq!(val, i * 100, "LIFO pop order violated");
     }
-    assert_eq!(vm.sp, 0);
+    assert_eq!(vm.sp(), 0);
 
     // Remaining 90 pops must all safely return 0
     for i in 11..=100 {
         let val = vm.pop();
         assert_eq!(val, 0, "Excess pop #{i} must return 0");
-        assert_eq!(vm.sp, 0, "sp must remain 0 on underflow pop #{i}");
+        assert_eq!(vm.sp(), 0, "sp must remain 0 on underflow pop #{i}");
     }
 }
 
@@ -172,20 +172,20 @@ fn test_challenge_tinyvm_interleaved_adversarial_sequence() {
         }
 
         assert_eq!(
-            vm.sp,
+            vm.sp(),
             shadow_stack.len(),
             "Stack pointer diverged from shadow oracle at step {step}"
         );
         assert!(
-            vm.sp <= 32,
+            vm.sp() <= 32,
             "Stack pointer exceeded capacity 32 at step {step}: {}",
-            vm.sp
+            vm.sp()
         );
     }
 }
 
 /// Executable reference oracle mirroring the Verus `model_push` specification:
-///   if vm.sp < 32 { vm.sp + 1 } else { vm.sp }
+///   if vm.sp() < 32 { vm.sp() + 1 } else { vm.sp() }
 fn oracle_model_push(sp: usize, val: u64, stack: &mut [u64; 32]) -> usize {
     if sp < 32 {
         stack[sp] = val;
@@ -243,7 +243,7 @@ fn test_challenge_tinyvm_verus_model_conformance() {
         }
 
         assert_eq!(
-            runtime_vm.sp, model_sp,
+            runtime_vm.sp(), model_sp,
             "Stack pointer diverged from Verus model at step {step}"
         );
         assert_eq!(
@@ -272,26 +272,26 @@ fn test_challenge_tinyvm_adversarial_sequence_100_ops_with_invalid_instructions(
                 // Push random value
                 let val = rng.next_u64();
                 vm.push(val);
-                assert!(vm.sp <= 32, "vm.sp exceeded 32 after push at op {op_i}");
+                assert!(vm.sp() <= 32, "vm.sp() exceeded 32 after push at op {op_i}");
             }
             1 => {
                 // Pop
                 let _val = vm.pop();
-                assert!(vm.sp <= 32, "vm.sp invalid after pop at op {op_i}");
+                assert!(vm.sp() <= 32, "vm.sp() invalid after pop at op {op_i}");
             }
             2 => {
                 // Peek
                 let _val = vm.peek();
-                assert!(vm.sp <= 32, "vm.sp corrupted by peek at op {op_i}");
+                assert!(vm.sp() <= 32, "vm.sp() corrupted by peek at op {op_i}");
             }
             3 => {
                 // Invalid instruction simulation: simulate unmapped/trapped opcode
                 // Op_trap leaves stack intact and returns 0 exit value
-                let sp_before = vm.sp;
+                let sp_before = vm.sp();
                 let top_before = vm.peek();
                 // vm state remains completely unchanged by trapped opcode
                 assert_eq!(
-                    vm.sp, sp_before,
+                    vm.sp(), sp_before,
                     "Stack pointer modified by invalid opcode trap"
                 );
                 assert_eq!(
@@ -304,27 +304,27 @@ fn test_challenge_tinyvm_adversarial_sequence_100_ops_with_invalid_instructions(
                 // Adversarial boundary barrage: push 35 items immediately, then pop 40 items
                 for k in 0..35 {
                     vm.push(k);
-                    assert!(vm.sp <= 32, "sp exceeded 32 during boundary push barrage");
+                    assert!(vm.sp() <= 32, "sp exceeded 32 during boundary push barrage");
                 }
-                assert_eq!(vm.sp, 32);
+                assert_eq!(vm.sp(), 32);
                 for _ in 0..40 {
                     vm.pop();
-                    assert!(vm.sp <= 32, "sp underflow during boundary pop barrage");
+                    assert!(vm.sp() <= 32, "sp underflow during boundary pop barrage");
                 }
-                assert_eq!(vm.sp, 0);
+                assert_eq!(vm.sp(), 0);
             }
             _ => unreachable!(),
         }
 
         // Global invariant check after every single operation:
-        assert!(vm.sp <= 32, "Invariant violation: vm.sp > 32");
+        assert!(vm.sp() <= 32, "Invariant violation: vm.sp() > 32");
         assert_eq!(
-            vm.key, 0x8888_4444_2222_1111,
-            "vm.key memory corruption detected"
+            vm.key(), 0x8888_4444_2222_1111,
+            "vm.key() memory corruption detected"
         );
         assert_eq!(
-            vm.accumulator, 0,
-            "vm.accumulator memory corruption detected"
+            vm.accumulator(), 0,
+            "vm.accumulator() memory corruption detected"
         );
     }
 }
@@ -893,24 +893,25 @@ fn test_challenge_tinyvm_lifo_conservation_rigorous() {
             }
 
             // 3. Differential runtime validation against real TinyVm hardware struct
-            let mut runtime_vm = TinyVm::new(initial_vm.key);
-            runtime_vm.vip = initial_vm.vip;
-            runtime_vm.accumulator = initial_vm.accumulator;
-            runtime_vm.sp = initial_vm.sp;
-            runtime_vm.v_stack = initial_vm.v_stack;
-
+            let mut runtime_vm = TinyVm::from_state(
+                initial_vm.vip,
+                initial_vm.sp,
+                initial_vm.v_stack,
+                initial_vm.accumulator,
+                initial_vm.key,
+            );
             runtime_vm.push(val);
-            assert_eq!(runtime_vm.sp, pushed_vm.sp);
+            assert_eq!(runtime_vm.sp(), pushed_vm.sp);
             assert_eq!(runtime_vm.peek(), val);
 
             let runtime_popped = runtime_vm.pop();
             assert_eq!(runtime_popped, popped_val);
-            assert_eq!(runtime_vm.sp, popped_vm.sp);
-            assert_eq!(runtime_vm.accumulator, popped_vm.accumulator);
-            assert_eq!(runtime_vm.key, popped_vm.key);
-            assert_eq!(runtime_vm.vip, popped_vm.vip);
+            assert_eq!(runtime_vm.sp(), popped_vm.sp);
+            assert_eq!(runtime_vm.accumulator(), popped_vm.accumulator);
+            assert_eq!(runtime_vm.key(), popped_vm.key);
+            assert_eq!(runtime_vm.vip(), popped_vm.vip);
             for slot in 0..sp_init {
-                assert_eq!(runtime_vm.v_stack[slot], popped_vm.v_stack[slot]);
+                assert_eq!(runtime_vm.stack()[slot], popped_vm.v_stack[slot]);
             }
         }
     }

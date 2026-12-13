@@ -1,6 +1,6 @@
-# fuckDebug API Reference
+﻿# fuckDebug API Reference
 
-Authoritative technical reference for the public application programming interface (API) of crate `fuckDebug` (version 0.3.4).
+Authoritative technical reference for the public application programming interface (API) of crate `fuckDebug` (version 0.4.0).
 
 ---
 
@@ -8,7 +8,7 @@ Authoritative technical reference for the public application programming interfa
 
 ### 1.1 Package Identity
 - **Cargo Package Name**: `fuckDebug`
-- **Current Version**: `0.3.4`
+- **Current Version**: `0.4.0`
 - **Rust Edition**: `2021`
 - **Primary Target Platform**: Windows x86_64 (`target_os = "windows"`, `target_arch = "x86_64"`) with portable non-Windows compilation support for `verification`, `environment`, and `Protector` verification flows.
 - **External Dependencies**: `windows = "0.51"` only (zero external cryptographic crates).
@@ -18,19 +18,21 @@ Authoritative technical reference for the public application programming interfa
 #### Package Aliasing (Recommended)
 ```toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.3.4" }
+fdebug = { package = "fuckDebug", version = "0.4.0" }
 ```
 
 ```rust
-use fdebug::protector::{
-    assess_environment, expected_clean_token_for_process, get_dynamic_seed, get_suspicion_score,
-    is_ci_environment, seal_with_secret, setup_anti_debug, EnvironmentAssessment,
-    EnvironmentPolicy, Protector, SealedPayload, SecretCommitment, SecureVault,
-    StaticSealedPayload, VerificationError, VerifiedCapability,
-};
-```
+// Recommended: the curated prelude.
+use fdebug::protector::prelude::*;
 
-*(Direct import via `fuckDebug = "0.3.4"` is equally supported; `rustc` emits a benign `non_snake_case` lint unless aliased.)*
+// Or import individual items from the facade.
+use fdebug::protector::{
+    assess_environment, get_dynamic_seed, is_ci_environment, seal_with_secret, setup_anti_debug,
+    EnvironmentAssessment, EnvironmentPolicy, Protector, SealedPayload, SecretCommitment,
+    SecureVault, StaticSealedPayload, VerificationError, VerifiedCapability,
+};```
+
+*(Direct import via `fuckDebug = "0.4.0"` is equally supported; `rustc` emits a benign `non_snake_case` lint unless aliased.)*
 
 ---
 
@@ -38,7 +40,8 @@ use fdebug::protector::{
 
 The library root (`src/lib.rs`) exports `pub mod protector;`. Within `fuckDebug::protector`:
 
-- **`protector` (root, `mod.rs`)**: `Protector`, `SecureVault`, `SecureResult`, traits (`ShieldedExecution`, `CoupledLogic`, `Corruptible`, `ContextualCorruption`), `expected_clean_token_for_process()`, `evaluate_stealth_header_state()`, macros (`setup_anti_debug!`, `guarded_value!`), and re-exports from `verification` and `environment`.
+- **`protector` (root, `mod.rs`)**: `Protector`, `SecureVault`, `SecureResult`, `Obfuscated`, traits (`ShieldedExecution`, `CoupledLogic`, `Corruptible`, `ContextualCorruption`), `evaluate_stealth_header_state()`, macros (`setup_anti_debug!`, `guarded_value!`), the curated re-exports from `verification` / `environment` / `tiny_vm` / `global_state` / `anti_debug`, and `prelude` (the intended import set for applications).
+  **There are no glob re-exports.** `pub use anti_debug::*; pub use tiny_vm::*;` were removed because they made every internal mutator (`erase_pe_header`, `latch_encryption_key_poison`, `reset_global_detection_vector`, ...) reachable from the crate root.
 - **`verification` (`pub mod verification`)**: Non-invertible cryptographic primitives (`sha256`, `hmac_sha256`, `derive_domain_key`, `constant_time_eq`, `constant_time_eq_32`), `SecretCommitment`, `VerifiedCapability`, `SealedPayload`, `StaticSealedPayload`, `seal_with_secret`, and `VerificationError`.
 - **`environment` (`pub mod environment`)**: Decoupled, opt-in environment/VM/CI/driver/timing policy (`EnvironmentPolicy`, `EnvironmentAssessment`, `assess_environment`, `is_ci_environment`).
 - **`seed_orchestrator`**: Asymmetric 3-pipeline ARX shard recomposition (`hardened_recompose`), fixed-point-free bijective KDF (`pure_bijective_kdf` / `inv_pure_bijective_kdf`), non-linear 8-bit projection, and immutable `BASE_SEED` helpers.
@@ -90,10 +93,10 @@ pub struct SecretCommitment {
 ```
 
 - `pub const MIN_RECOMMENDED_ITERATIONS: u32 = 10_000;`
-- `pub const fn new(salt: [u8; 16], context: [u8; 16], expected_digest: [u8; 32], iterations: u32) -> Self` — Constructs a commitment from precomputed public bytes with `integrity_bound: true`.
-- `pub const fn with_integrity_bound(mut self, bound: bool) -> Self` — Controls whether `verify_all_shards_integrity()` is enforced and folded into verification.
-- `pub fn from_secret(secret: &[u8], salt: [u8; 16], context: [u8; 16], iterations: u32) -> Self` — **Offline/test provisioning helper only**. Never call `from_secret` with a literal secret in protected release binaries; embed precomputed `const` `SecretCommitment::new(...)` bytes instead.
-- `pub fn compute_candidate_digest(&self, candidate: &[u8]) -> [u8; 32]` — Computes the `"fdebug:verify:v1"` PBKDF2-HMAC-SHA256 digest for `candidate`.
+- `pub const fn new(salt: [u8; 16], context: [u8; 16], expected_digest: [u8; 32], iterations: u32) -> Self` â€” Constructs a commitment from precomputed public bytes with `integrity_bound: true`.
+- `pub const fn with_integrity_bound(mut self, bound: bool) -> Self` â€” Controls whether `verify_all_shards_integrity()` is enforced and folded into verification.
+- `pub fn from_secret(secret: &[u8], salt: [u8; 16], context: [u8; 16], iterations: u32) -> Self` â€” **Offline/test provisioning helper only**. Never call `from_secret` with a literal secret in protected release binaries; embed precomputed `const` `SecretCommitment::new(...)` bytes instead.
+- `pub fn compute_candidate_digest(&self, candidate: &[u8]) -> [u8; 32]` â€” Computes the `"fdebug:verify:v1"` PBKDF2-HMAC-SHA256 digest for `candidate`.
 
 ### 3.3 `SealedPayload`, `StaticSealedPayload`, and `seal_with_secret`
 
@@ -115,7 +118,7 @@ pub struct StaticSealedPayload<'a> {
 }
 ```
 
-- `pub fn seal_with_secret(secret: &[u8], commitment: &SecretCommitment, nonce: [u8; 16], aad: &[u8], plaintext: &[u8]) -> SealedPayload` — Offline/test provisioning helper that derives `seal_key` under `"fdebug:seal:v1\0\0" || context`, encrypts via `sha256_ctr_xor`, and authenticates `(nonce || aad.len().to_le_bytes() || aad || ciphertext)` with `hmac_sha256`.
+- `pub fn seal_with_secret(secret: &[u8], commitment: &SecretCommitment, nonce: [u8; 16], aad: &[u8], plaintext: &[u8]) -> SealedPayload` â€” Offline/test provisioning helper that derives `seal_key` under `"fdebug:seal:v1\0\0" || context`, encrypts via `sha256_ctr_xor`, and authenticates `(nonce || aad.len().to_le_bytes() || aad || ciphertext)` with `hmac_sha256`.
 
 ### 3.4 `VerifiedCapability` & `VerificationError`
 
@@ -130,11 +133,11 @@ pub enum VerificationError {
 ```
 
 `VerifiedCapability` is a linear, non-`Copy`, non-`Clone`, non-`Default` token whose internal `capability_key: [u8; 32]` is zeroized on `Drop` via `write_volatile`, `compiler_fence(SeqCst)`, and an x86_64 memory barrier:
-- `pub fn derive_subkey(&self, label: &[u8]) -> [u8; 32]` — Derives `HMAC-SHA256(capability_key, "fdebug:subkey:v1:" || context || label)`.
-- `pub fn unseal_authenticated(&self, sealed: &SealedPayload) -> Result<Vec<u8>, VerificationError>` — Constant-time HMAC-SHA256 tag check + CTR decryption.
-- `pub fn unseal_static(&self, sealed: &StaticSealedPayload<'_>) -> Result<Vec<u8>, VerificationError>` — Constant-time HMAC-SHA256 tag check + CTR decryption over `const`-embedded `StaticSealedPayload`.
-- `pub fn context_tag(&self) -> [u8; 16]` — Returns the 16-byte commitment context.
-- `pub fn integrity_binding(&self) -> u64` — Returns the folded 64-bit `.text` shard digest (when `integrity_bound == true` on Windows) or deterministic software domain binding.
+- `pub fn derive_subkey(&self, label: &[u8]) -> [u8; 32]` â€” Derives `HMAC-SHA256(capability_key, "fdebug:subkey:v1:" || context || label)`.
+- `pub fn unseal_authenticated(&self, sealed: &SealedPayload) -> Result<Vec<u8>, VerificationError>` â€” Constant-time HMAC-SHA256 tag check + CTR decryption.
+- `pub fn unseal_static(&self, sealed: &StaticSealedPayload<'_>) -> Result<Vec<u8>, VerificationError>` â€” Constant-time HMAC-SHA256 tag check + CTR decryption over `const`-embedded `StaticSealedPayload`.
+- `pub fn context_tag(&self) -> [u8; 16]` â€” Returns the 16-byte commitment context.
+- `pub fn integrity_binding(&self) -> u64` â€” Returns the folded 64-bit `.text` shard digest (when `integrity_bound == true` on Windows) or deterministic software domain binding.
 
 ---
 
@@ -171,9 +174,9 @@ pub struct EnvironmentAssessment {
 }
 ```
 
-- `EnvironmentAssessment::any_anomaly(&self) -> bool` — Returns `true` if any policy-enabled indicator triggered.
-- `pub fn is_ci_environment() -> bool` — Checks `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `TF_BUILD`, `JENKINS_URL`, `BUILDKITE`, `CIRCLECI`, `TRAVIS`, `APPVEYOR`, and `TEAMCITY_VERSION` (ignoring empty, `"false"`, and `"0"` values).
-- `pub fn assess_environment(policy: EnvironmentPolicy) -> EnvironmentAssessment` — Pure read-only assessment gated by `policy`. Never mutates `SUSPICION_SHARDS`, `POISON_SEED`, `GLOBAL_ENCRYPTION_KEY`, or `GLOBAL_VIRTUAL_MACHINE_KEY`.
+- `EnvironmentAssessment::any_anomaly(&self) -> bool` â€” Returns `true` if any policy-enabled indicator triggered.
+- `pub fn is_ci_environment() -> bool` â€” Checks `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `TF_BUILD`, `JENKINS_URL`, `BUILDKITE`, `CIRCLECI`, `TRAVIS`, `APPVEYOR`, and `TEAMCITY_VERSION` (ignoring empty, `"false"`, and `"0"` values).
+- `pub fn assess_environment(policy: EnvironmentPolicy) -> EnvironmentAssessment` â€” Pure read-only assessment gated by `policy`. Never mutates `SUSPICION_SHARDS`, `POISON_SEED`, `GLOBAL_ENCRYPTION_KEY`, or `GLOBAL_VIRTUAL_MACHINE_KEY`.
 
 ---
 
@@ -192,14 +195,16 @@ Calls `init_protector()` on Windows and constructs `Protector::new($seed)` (whic
 ### 6.1 `Protector`
 
 #### Constructors
-- `pub fn new(seed: u32) -> Self` — Initializes runtime protections and sets `EnvironmentPolicy::default()` (opt-in VM/CI/timing checks **OFF**).
-- `pub fn new_with_policy(seed: u32, policy: EnvironmentPolicy) -> Self` — Initializes runtime protections and stores `policy`.
+- `pub fn new(seed: u32) -> Self` â€” Initializes runtime protections and sets `EnvironmentPolicy::default()` (opt-in VM/CI/timing checks **OFF**).
+- `pub fn new_with_policy(seed: u32, policy: EnvironmentPolicy) -> Self` â€” Initializes runtime protections and stores `policy`.
 
-#### Policy, Environment & Clean Token Methods
+#### Policy & Environment Methods
 - `pub fn policy(&self) -> EnvironmentPolicy`
 - `pub fn assess_environment(&self) -> EnvironmentAssessment`
-- `pub fn expected_clean_token(&self) -> u64` — Delegates to `expected_clean_token_for_process()`.
-- `pub fn is_clean_token(&self, token: u64) -> bool` — Constant-time equality against `expected_clean_token_for_process()`.
+
+> `expected_clean_token()` and `is_clean_token(token)` were **removed**. Exposing both made
+> `is_clean_token(expected_clean_token())` a tautology, which reduced the capability model to a
+> no-op. Verification now yields a linear `VerifiedCapability` via `verify_secret()`.
 
 #### Cryptographic Verification & Sealing Methods
 - `pub fn verify_secret(&self, candidate: &[u8], commitment: &SecretCommitment) -> Result<VerifiedCapability, VerificationError>`
@@ -211,11 +216,13 @@ Calls `init_protector()` on Windows and constructs `Protector::new($seed)` (whic
 - `pub fn unseal_authenticated(&self, sealed: &SealedPayload) -> Result<Vec<u8>, VerificationError>`
   Verifies the HMAC-SHA256 tag in constant time and decrypts; distinguishes `RuntimeStatePoisoned` from `InvalidCredential` if tampering occurred.
 
-#### Deterministic Stream Obfuscation (`encrypt_data` / `decrypt_data`)
-- `pub fn encrypt_data(&self, plaintext: &[u8]) -> Vec<u8>`
-- `pub fn decrypt_data(&self, ciphertext: &[u8]) -> Vec<u8>`
-  Length-preserving `sha256_ctr_xor` stream cipher keyed by `hmac_sha256` over `(transformation_key, BASE_SEED, encryption_key, vm_key)` with a deterministic domain nonce (`sha256(b"fdebug:protector-stream-nonce:v1")[..16]`).
-  **Security Trade-off**: Deterministic keystream—repeated calls under identical state reuse the keystream and are **unauthenticated**. Callers requiring IND-CPA + integrity must use `seal_authenticated` / `unseal_authenticated` or `VerifiedCapability`.
+#### Length-Preserving Obfuscation (`obfuscate` / `deobfuscate`)
+- `pub fn obfuscate(&self, plaintext: &[u8]) -> Obfuscated`
+- `pub fn deobfuscate(&self, obfuscated: &Obfuscated) -> Vec<u8>`
+  Length-preserving `sha256_ctr_xor` stream keyed by `hmac_sha256` over `(transformation_key, BASE_SEED, encryption_key, vm_key)` with a deterministic domain nonce (`sha256(b"fdebug:protector-stream-nonce:v1")[..16]`).
+  **This is not encryption.** Repeated calls under identical state reuse the keystream, so `C1 ^ C2 == P1 ^ P2`, and there is no tag. Use `seal_authenticated` / `unseal_authenticated` when confidentiality or integrity matters.
+  The result type is the `Obfuscated` newtype (not `Vec<u8>`, no `Deref`) so it cannot be mistaken for ciphertext; `as_bytes()` is the only deliberate escape hatch.
+- `encrypt_data` / `decrypt_data` remain as `#[deprecated]` aliases.
 
 #### Execution & Diagnostic Methods
 - `run_secure` (via `ShieldedExecution<T>`): Validates stealth state (`STEALTH_BASELINE`), runs `heartbeat()` (timing checks gated on `self.policy.enable_timing_checks`), and supplies `compute_runtime_token_from_state(score, poison)`.
@@ -234,9 +241,9 @@ Calls `init_protector()` on Windows and constructs `Protector::new($seed)` (whic
 
 ## 7. Process Clean Token & Diagnostic Functions
 
-- `pub fn expected_clean_token_for_process() -> u64` — Derives the non-zero, process-specific clean token from immutable `BASE_SEED` via `pure_bijective_kdf`, `arx_fold_token64`, and SplitMix64. Invariant across `reseed_with_token()` and `invalidate_cache()`.
-- `pub fn evaluate_stealth_header_state(...) -> bool` — Pure verification helper reconciling `STEALTH_BASELINE`, full 264-byte `erase_pe_header()`, and valid pre-init headers.
-- `pub static DIAGNOSTIC_MODE: AtomicBool` — Defaults to `cfg!(debug_assertions)` (`false` in release builds). Controlled via `pub fn set_diagnostic_mode(enabled: bool)`.
+- `pub fn expected_clean_token_for_process() -> u64` â€” Derives the non-zero, process-specific clean token from immutable `BASE_SEED` via `pure_bijective_kdf`, `arx_fold_token64`, and SplitMix64. Invariant across `reseed_with_token()` and `invalidate_cache()`.
+- `pub fn evaluate_stealth_header_state(...) -> bool` â€” Pure verification helper reconciling `STEALTH_BASELINE`, full 264-byte `erase_pe_header()`, and valid pre-init headers.
+- `pub static DIAGNOSTIC_MODE: AtomicBool` â€” Defaults to `cfg!(debug_assertions)` (`false` in release builds). Controlled via `pub fn set_diagnostic_mode(enabled: bool)`.
 
 ---
 
@@ -245,9 +252,9 @@ Calls `init_protector()` on Windows and constructs `Protector::new($seed)` (whic
 ### 8.1 `pe_integrity`
 - `pub unsafe fn init_shard_table() -> bool` / `pub fn is_shard_table_initialized() -> bool`
 - `pub fn get_text_va_bounds() -> Option<(usize, usize)>` / `pub fn get_text_section_bounds() -> Option<(u32, u32)>`
-- `pub fn heartbeat_check(seed: u32) -> u64` — Verifies one `.text` shard per call and updates `INTEGRITY_TOKEN`.
-- `pub fn verify_code_range_integrity(start_addr: usize, len: usize) -> Option<u64>` — Verifies all `.text` shards overlapping `[start_addr, start_addr + len)`.
-- `pub fn verify_all_shards_integrity() -> Option<u64>` — Verifies 100% of `.text` shards in `SHARD_TABLE` (or returns deterministic software binding on non-Windows).
+- `pub fn heartbeat_check(seed: u32) -> u64` â€” Verifies one `.text` shard per call and updates `INTEGRITY_TOKEN`.
+- `pub fn verify_code_range_integrity(start_addr: usize, len: usize) -> Option<u64>` â€” Verifies all `.text` shards overlapping `[start_addr, start_addr + len)`.
+- `pub fn verify_all_shards_integrity() -> Option<u64>` â€” Verifies 100% of `.text` shards in `SHARD_TABLE` (or returns deterministic software binding on non-Windows).
 
 ### 8.2 `seed_orchestrator`
 - `reconstruct() -> u32`, `hardened_recompose(b, h, p) -> u32`, `pure_bijective_kdf(x) -> u32`, `inv_pure_bijective_kdf(y) -> u32`, `project_u8_hardened(seed) -> u8`, `arx_fold_token64(token, domain_sep) -> u32`, `evaluate_dynamic_seed(threat_score, poison_token) -> u32`, `reseed_with_token(dynamic_token) -> u32`, `invalidate_cache()`, `get_epoch() -> u64`, `get_base_seed() -> u32`.
@@ -255,8 +262,8 @@ Calls `init_protector()` on Windows and constructs `Protector::new($seed)` (whic
 ### 8.3 `global_state` & `anti_debug`
 - `DetectionSeverity` (`Low = 10`, `Medium = 30`, `High = 60`, `Critical = 100`), `DetectionDetails`
 - `get_suspicion_score() -> u32`, `get_combined_score() -> u64`, `add_suspicion(severity)`, `try_add_suspicion(severity) -> bool`, `add_suspicion_at(severity, id)`, `recalculate_global_integrity()`, `validate_global_integrity() -> bool`, `initialize_veh_protection()` (warm-ups core integrity/VEH only; does not auto-run VM/CI/timing/driver checks).
-- `anti_debug::encrypt_data(plaintext)` / `anti_debug::decrypt_data(ciphertext)` — Upgraded to `sha256_ctr_xor` with deterministic domain nonce and poison-divergent keying.
-- `anti_debug::checkpoint_integrity_self_hash() -> bool` — Verifies both marker bounds and `verify_code_range_integrity`.
+- `anti_debug::encrypt_data(plaintext)` / `anti_debug::decrypt_data(ciphertext)` â€” Reachable via `protector::anti_debug`; `sha256_ctr_xor` with a deterministic domain nonce and poison-divergent keying. Same caveat as `Protector::obfuscate`: not a cipher, no integrity.
+- `anti_debug::checkpoint_integrity_self_hash() -> bool` â€” Verifies both marker bounds and `verify_code_range_integrity`.
 
 ### 8.4 `anti_dump`, `tiny_vm`, and `decoy_system`
 - `anti_dump`: `init_anti_dump() -> bool`, `register_decoy_region(base, size) -> bool`, `clear_decoy_regions()`, `read_decoy_regions_snapshot()`, `parse_ssn_from_stub(stub) -> Option<u32>`, `unsafe fn read_kuser_time_lock_free(base_addr) -> u64`, `unsafe fn check_system_liveness_via_kuser()`, `page_align_region(addr, size)`.

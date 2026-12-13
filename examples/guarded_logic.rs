@@ -38,13 +38,16 @@ fn main() {
 
     let report = protector.run_coupled(|token| {
         let base_revenue = 1_000_000.0;
-        let factor = protector
-            .unseal_authenticated(&sealed_factor)
-            .ok()
-            .and_then(|b| std::str::from_utf8(&b).ok()?.parse::<f64>().ok())
+        let factor_bytes = protector.unseal_authenticated(&sealed_factor).ok();
+        let factor = factor_bytes
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(0.0);
+        // Legitimacy comes from authenticated decryption, not from comparing a
+        // token against the value it was derived from.
+        let is_valid = factor_bytes.is_some();
 
-        let token_ok = protector.is_clean_token(token);
         let tag = fuckDebug::protector::verification::hmac_sha256(
             &token.to_le_bytes(),
             b"financial-report-v1",
@@ -52,7 +55,7 @@ fn main() {
 
         FinancialReport {
             revenue: base_revenue * factor,
-            is_valid: token_ok,
+            is_valid,
             digest_tag: tag,
         }
     });

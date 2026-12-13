@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 
 verus! {
 
@@ -812,7 +812,7 @@ pub fn model_peek(vm: TinyVmModel) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fuckDebug::protector::TinyVm;
+    use fuckDebug::protector::tiny_vm::TinyVm;
 
     #[test]
     fn test_rolling_key_roundtrip_exhaustive() {
@@ -980,7 +980,7 @@ mod tests {
     #[test]
     fn test_tiny_vm_stack_push_clamp_at_32() {
         let mut vm = TinyVm::new(0x12345678);
-        assert_eq!(vm.sp, 0);
+        assert_eq!(vm.sp(), 0);
 
         // Track frame slots to verify frame array invariance
         let mut expected_stack = [0u64; 32];
@@ -988,7 +988,7 @@ mod tests {
             let val = (i as u64).wrapping_mul(0x1111_2222_3333_4444);
             expected_stack[i - 1] = val;
             vm.push(val);
-            assert_eq!(vm.sp, i, "Stack pointer should advance to {i}");
+            assert_eq!(vm.sp(), i, "Stack pointer should advance to {i}");
             assert_eq!(
                 vm.peek(),
                 val,
@@ -998,7 +998,7 @@ mod tests {
             // Verify frame array invariance: all slots [0..i-1] are untouched
             for k in 0..i {
                 assert_eq!(
-                    vm.v_stack[k], expected_stack[k],
+                    vm.stack()[k], expected_stack[k],
                     "Frame slot {k} mutated during push {i}"
                 );
             }
@@ -1008,7 +1008,7 @@ mod tests {
         for excess in 1000..1100u64 {
             vm.push(excess);
             assert_eq!(
-                vm.sp, 32,
+                vm.sp(), 32,
                 "Stack pointer must remain clamped at 32 on excess push {excess}"
             );
             assert_eq!(
@@ -1020,7 +1020,7 @@ mod tests {
             // All 32 existing elements must remain strictly preserved
             for k in 0..32 {
                 assert_eq!(
-                    vm.v_stack[k], expected_stack[k],
+                    vm.stack()[k], expected_stack[k],
                     "Frame slot {k} corrupted during clamp!"
                 );
             }
@@ -1030,14 +1030,14 @@ mod tests {
     #[test]
     fn test_tiny_vm_stack_pop_underflow_safe() {
         let mut vm = TinyVm::new(0x12345678);
-        assert_eq!(vm.sp, 0);
+        assert_eq!(vm.sp(), 0);
 
         // 1. 100 consecutive underflow pops on initial empty stack
         for i in 0..100 {
             let val = vm.pop();
             assert_eq!(val, 0, "Pop on empty stack must return 0 at iteration {i}");
             assert_eq!(
-                vm.sp, 0,
+                vm.sp(), 0,
                 "Stack pointer must remain 0 on underflow at iteration {i}"
             );
             assert_eq!(
@@ -1051,18 +1051,18 @@ mod tests {
         for val in 1..=10u64 {
             vm.push(val * 100);
         }
-        assert_eq!(vm.sp, 10);
+        assert_eq!(vm.sp(), 10);
         for val in (1..=10u64).rev() {
             let popped = vm.pop();
             assert_eq!(popped, val * 100, "LIFO pop failed during unwind");
         }
-        assert_eq!(vm.sp, 0);
+        assert_eq!(vm.sp(), 0);
 
         for i in 0..50 {
             let val = vm.pop();
             assert_eq!(val, 0, "Pop after drain must return 0 at iteration {i}");
             assert_eq!(
-                vm.sp, 0,
+                vm.sp(), 0,
                 "Stack pointer must remain 0 after drain at iteration {i}"
             );
         }
@@ -1072,7 +1072,7 @@ mod tests {
     fn test_tiny_vm_stack_peek_safe() {
         let mut vm = TinyVm::new(0x12345678);
         assert_eq!(vm.peek(), 0, "Peek on empty stack must return 0");
-        assert_eq!(vm.sp, 0, "Peek on empty stack must not modify sp");
+        assert_eq!(vm.sp(), 0, "Peek on empty stack must not modify sp");
 
         let values = [
             0xDEADBEEFu64,
@@ -1088,14 +1088,14 @@ mod tests {
         // Verify peek tracks top value across sequential pushes without modifying sp or stack
         for (i, &val) in values.iter().enumerate() {
             vm.push(val);
-            assert_eq!(vm.sp, i + 1, "Push did not advance sp properly");
+            assert_eq!(vm.sp(), i + 1, "Push did not advance sp properly");
             assert_eq!(vm.peek(), val, "Peek must return top element {val:#X}");
             assert_eq!(
                 vm.peek(),
                 val,
                 "Subsequent peek must be idempotent and return {val:#X}"
             );
-            assert_eq!(vm.sp, i + 1, "Peek must not mutate sp");
+            assert_eq!(vm.sp(), i + 1, "Peek must not mutate sp");
         }
 
         // Verify peek is strictly coherent with pop: peek() == pop()
@@ -1108,7 +1108,7 @@ mod tests {
             let popped = vm.pop();
             assert_eq!(peeked, popped, "Peek was not coherent with pop value!");
         }
-        assert_eq!(vm.sp, 0);
+        assert_eq!(vm.sp(), 0);
         assert_eq!(vm.peek(), 0);
     }
 

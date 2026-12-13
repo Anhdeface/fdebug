@@ -1,4 +1,4 @@
-//! Milestone 2 Empirical Challenge and Stress Harness
+﻿//! Milestone 2 Empirical Challenge and Stress Harness
 //! Comprehensive adversarial stress testing of Bolero property testing models,
 //! reference oracles, and target modules across all 10 modules.
 
@@ -6,13 +6,13 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::thread;
 
-use verification_suite::protector::{
+use verification_suite::protector::tiny_vm::TinyVm;use verification_suite::protector::{
     global_state::{
         get_shard_mask, initialize_veh_protection, recalculate_global_integrity,
         validate_global_integrity, GLOBAL_INTEGRITY_HASH,
     },
     seed_orchestrator::{get_dynamic_seed, get_dynamic_seed_u8},
-    vm_execute, TinyVm, VmOp,
+    vm_execute, VmOp,
 };
 use verification_suite::shims::hardware_entropy_shim::{fnv1a_hash_ref, get_hardware_entropy};
 use verification_suite::shims::pe_integrity_shim::heartbeat_check;
@@ -58,8 +58,8 @@ fn test_challenge_tinyvm_stack_deep_saturation() {
     // Push 100 values to TinyVm; verify sp stays clamped at 32
     for i in 1..=100u64 {
         vm.push(i);
-        assert!(vm.sp <= 32, "Stack pointer overflowed 32: got {}", vm.sp);
-        assert_eq!(vm.sp, std::cmp::min(i as usize, 32));
+        assert!(vm.sp() <= 32, "Stack pointer overflowed 32: got {}", vm.sp());
+        assert_eq!(vm.sp(), std::cmp::min(i as usize, 32));
     }
 
     // Verify peek returns the 32nd pushed value (last accepted value)
@@ -72,13 +72,13 @@ fn test_challenge_tinyvm_stack_deep_saturation() {
     }
 
     // Stack is now empty
-    assert_eq!(vm.sp, 0, "Stack pointer must be 0 after 32 pops");
+    assert_eq!(vm.sp(), 0, "Stack pointer must be 0 after 32 pops");
 
     // Pop 50 more times on empty stack; verify returns 0 and sp stays at 0
     for _ in 0..50 {
         let val = vm.pop();
         assert_eq!(val, 0, "Empty stack pop must return 0");
-        assert_eq!(vm.sp, 0, "Empty stack pop underflowed below 0");
+        assert_eq!(vm.sp(), 0, "Empty stack pop underflowed below 0");
     }
 }
 

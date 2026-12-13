@@ -21,9 +21,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
-use verification_suite::protector::{
-    encode_bytecode, global_state, pe_integrity, vm_execute, TinyVm, VmOp,
-};
+use verification_suite::protector::tiny_vm::{encode_bytecode, TinyVm};
+use verification_suite::protector::{global_state, pe_integrity, vm_execute, VmOp};
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
 

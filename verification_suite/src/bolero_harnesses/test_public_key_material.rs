@@ -220,8 +220,9 @@ fn deterministic_public_state_cannot_reproduce_keystream() {
             guard.reset_clean();
 
             let payload = b"fdebug-public-state-probe-0123456789".to_vec();
-            let ciphertext = protector.encrypt_data(&payload);
+            let ciphertext = protector.obfuscate(&payload);
             let real_ks: Vec<u8> = ciphertext
+                .as_bytes()
                 .iter()
                 .zip(payload.iter())
                 .map(|(c, p)| c ^ p)

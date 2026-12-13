@@ -1,4 +1,4 @@
-#![allow(unused_imports, dead_code)]
+﻿#![allow(unused_imports, dead_code)]
 
 //! # Defect Layer 4 (TinyVM 2.0) Verification Suite
 //!
@@ -37,9 +37,11 @@ use std::sync::Mutex;
 use verification_suite::protector::tiny_vm::{
     commit_step, compute_path_commitment, vm_execute_committed,
 };
+use verification_suite::protector::tiny_vm::{
+    anti_trace_mutate_key, diffuse_token, is_anti_trace_heartbeat_active,
+};
 use verification_suite::protector::{
-    anti_trace_mutate_key, diffuse_token, encode_bytecode, global_state,
-    is_anti_trace_heartbeat_active, pe_integrity, vm_execute, TinyVm, VmOp,
+    encode_bytecode, global_state, pe_integrity, vm_execute, VmOp,
 };
 
 use verus_builtin::*;
@@ -319,7 +321,7 @@ fn defect_jump_rolling_key_desynchronization() {
 /// An attacker who pauses execution or single-steps across an even number of checkpoints (e.g. 2 spikes)
 /// completely cancels out the key corruption and restores the genuine key.
 ///
-/// M1/M2 BRIDGE CONTRACT (PROJECT.md § Interface Contracts):
+/// M1/M2 BRIDGE CONTRACT (PROJECT.md Â§ Interface Contracts):
 /// - In Milestone M2, `src/protector/tiny_vm.rs` will expose:
 ///     `pub fn anti_trace_mutate_key(key: u8) -> u8`
 ///   implementing a secure non-involutory permutation with zero fixed points and zero 2-cycles
@@ -369,7 +371,7 @@ pub struct ShortProgramInput {
 ///
 /// Consequently, short programs are completely blind to anti-trace heartbeat checks.
 ///
-/// M1/M2 BRIDGE CONTRACT (PROJECT.md § Interface Contracts):
+/// M1/M2 BRIDGE CONTRACT (PROJECT.md Â§ Interface Contracts):
 /// - In Milestone M2, `src/protector/tiny_vm.rs` will expose:
 ///     `pub fn is_anti_trace_heartbeat_active(vip: usize, len: usize) -> bool`
 ///   ensuring short programs (len <= 15 bytes) execute heartbeat checks (e.g. at VM exit or every

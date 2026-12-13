@@ -1374,16 +1374,18 @@ mod tier3_cross_feature_interactions {
             // Check 2: TinyVM creation initializes key
             let vm = TinyVm::new(seed as u64);
             assert_eq!(
-                vm.key, seed as u64,
+                vm.key(),
+                seed as u64,
                 "Check 2: TinyVm initialized with dynamic seed"
             );
 
             // Check 3: TinyVm initial SP is 0
-            assert_eq!(vm.sp, 0, "Check 3: TinyVm initial SP is 0");
+            assert_eq!(vm.sp(), 0, "Check 3: TinyVm initial SP is 0");
 
             // Check 4: TinyVm initial accumulator is 0
             assert_eq!(
-                vm.accumulator, 0,
+                vm.accumulator(),
+                0,
                 "Check 4: TinyVm initial accumulator is 0"
             );
 

@@ -1,6 +1,6 @@
-# Build Guide
+﻿# Build Guide
 
-This guide details compilation prerequisites, `[profile.release]` hardening, `DIAGNOSTIC_MODE` metadata minimization, offline secret provisioning builds, `build.rs` entropy generation, and troubleshooting for `fuckDebug` (version 0.3.4).
+This guide details compilation prerequisites, `[profile.release]` hardening, `DIAGNOSTIC_MODE` metadata minimization, offline secret provisioning builds, `build.rs` entropy generation, and troubleshooting for `fuckDebug` (version 0.4.0).
 
 Related documentation:
 - [Architecture Specification](architecture.md)
@@ -25,7 +25,7 @@ Related documentation:
   ```toml
   [package]
   name = "fuckDebug"
-  version = "0.3.4"
+  version = "0.4.0"
   edition = "2021"
   build = "build.rs"
 
@@ -157,7 +157,7 @@ target/
 |   `-- examples/crackme.exe
 `-- release/
     |-- fuckDebug.exe             # Stripped symbols, panic=abort, DIAGNOSTIC_MODE=false
-    `-- examples/crackme.exe      # Static-hardened CrackMe reference binary
+    `-- examples/crackme.exe      # Plain integration reference (license gate)
 ```
 
 ---

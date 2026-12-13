@@ -22,10 +22,9 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
+use verification_suite::protector::tiny_vm::TinyVm;
 use verification_suite::protector::tiny_vm::SpongeState;
-use verification_suite::protector::{
-    encode_bytecode, global_state, pe_integrity, vm_execute, TinyVm, VmOp,
-};
+use verification_suite::protector::{encode_bytecode, global_state, pe_integrity, vm_execute, VmOp};
 
 use verus_builtin::*;
 use verus_builtin_macros::verus;

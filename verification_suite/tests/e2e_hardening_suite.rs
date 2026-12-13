@@ -1506,7 +1506,6 @@ fn tier1_f09_01_protector_vault_and_guarded_value_clean() {
             assert_eq!(guarded.0, secret);
             assert_eq!(unlocked.1, guarded.1);
             assert_eq!(unlocked.1, clean_tok);
-            assert!(protector.is_clean_token(unlocked.1));
         });
 }
 
@@ -3619,7 +3618,6 @@ fn tier3_p04_f4_f9_suspicion_poisoning_to_protector_corruption() {
         let vault = SecureVault::new(0x1234_5678u64);
         let (_, derived_key) = vault.unlock(&protector, |&v, k| (v, k));
         assert_ne!(derived_key, clean_tok);
-        assert!(!protector.is_clean_token(derived_key));
         let corrupted = Corruptible::corrupt_if_needed(777u32, derived_key);
         assert_ne!(corrupted, 777);
     });

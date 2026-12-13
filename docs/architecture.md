@@ -1,8 +1,8 @@
-# Architectural Specification: fdebug Protection Engine
+﻿# Architectural Specification: fdebug Protection Engine
 
 ## 1. Architectural Overview, Threat Model, and Defense Priority
 
-The `fdebug` protection engine (Cargo package `fuckDebug` v0.3.4) is a user-mode software protection, cryptographic verification, and anti-analysis framework engineered for 64-bit Windows platforms (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`, with portable `#[cfg(not(target_os = "windows"))]` compilation parity for core verification and environment modules).
+The `fdebug` protection engine (Cargo package `fuckDebug` v0.4.0) is a user-mode software protection, cryptographic verification, and anti-analysis framework engineered for 64-bit Windows platforms (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`, with portable `#[cfg(not(target_os = "windows"))]` compilation parity for core verification and environment modules).
 
 ### 1.1 Static-First Attacker Threat Model
 
@@ -26,13 +26,13 @@ Attacker Workflow:
 
 Static analysis completely bypasses dynamic defenses (`RDTSC`, `CPUID`, PEB flags, Vectored Exception Handlers, decoy guard pages, and runtime watchdogs) because the binary is never executed during step `[1]`. Consequently, `fdebug` enforces a **three-tier defense priority order**:
 
-1. **Tier 1 — Non-Invertible Secrets & Authenticated Sealing (Primary)**:
+1. **Tier 1 â€” Non-Invertible Secrets & Authenticated Sealing (Primary)**:
    - Authorization checks evaluate candidate inputs using one-way RFC 2898 PBKDF2-HMAC-SHA256 (`derive_domain_key`) with `SecretCommitment::MIN_RECOMMENDED_ITERATIONS = 10_000` (recommended `>= 100_000` for human-memorable passphrases) and `>= 128`-bit secret entropy.
    - Strict domain separation ensures `.rdata` stores only the verification digest (`"fdebug:verify:v1" || context`) and authenticated ciphertext (`StaticSealedPayload` / `SealedPayload`), while the sealing/capability key (`"fdebug:seal:v1\0\0" || context`) exists **only** at runtime when derived from a valid candidate.
-2. **Tier 2 — Lifecycle, Integrity Binding, and Algebraic Coupling (Secondary)**:
+2. **Tier 2 â€” Lifecycle, Integrity Binding, and Algebraic Coupling (Secondary)**:
    - Verification covers 100% of `.text` shards via `pe_integrity::verify_all_shards_integrity()`, executes digest equality inside rolling-key encrypted `TinyVM` (`verify_digest_via_vm`), and folds `combined_mask = vm_mask | integrity_mask | clean_mask` **branchlessly** into `capability_key` derivation.
    - Bypassing an `Err(...)` branch does not recover `capability_key`: downstream `unseal_authenticated`, `unseal_static`, and `derive_subkey` fail HMAC-SHA256 verification or yield corrupted subkeys.
-3. **Tier 3 — Dynamic Obfuscation & Anti-Analysis (Tertiary)**:
+3. **Tier 3 â€” Dynamic Obfuscation & Anti-Analysis (Tertiary)**:
    - Master VEH, indirect syscalls, decoy traps, anti-dump header obfuscation, deterministic stream obfuscation, and 128-shard fail-poison telemetry impede *dynamic* debugging and patching.
    - **Invariant**: Outer anti-debug and anti-VM layers **never** protect statically recoverable secrets.
 
@@ -187,10 +187,10 @@ Registered via `AddVectoredExceptionHandler(1, Some(master_veh_handler))`:
 - **Phase 2 (TEB Stack & `RtlVirtualUnwind`)**: Validates `gs:[0x10] <= Rsp <= gs:[0x08] - 8`, `Rsp % 8 == 0`, multi-region `VirtualQuery` readability, and `frames_walked >= 2`.
 - **Phase 3 (Lock-Free Decoy Quarantine)**: Checks fault address against seqlocked `read_decoy_regions_snapshot()`; matched decoy pages transition to `PAGE_NOACCESS` before calling `poison_thread_context`.
 - **Phase 4 & 5 (Anti-Debug & TinyVM Heartbeat)**: Validates `Dr0..Dr3`, rejects `Dr7.GD` (`0x2000`) and anomalous `(Dr7 & !0x400) != 0`, runs `verify_drx_integrity` over a single key snapshot, and sets `EFlags.RF` (`0x10000`) on authorized heartbeats.
-- **`safe_exit_stub()` ABI & Lock Recovery (`GAP-8`–`GAP-11`)**: `poison_thread_context()` clears `Dr0..Dr3`, `Dr7`, and `EFlags.TF`, synthesizes a Windows x64 frame pointing to `decoy_system::is_process_being_debugged`, and returns to a `#[unsafe(naked)]` `safe_exit_stub()` (`and rsp, -16; sub rsp, 0x20; call safe_exit_inner; ud2`). `safe_exit_inner()` releases thread-owned `INTEGRITY_LOCK_OWNER`, `DECOY_WRITE_LOCK_OWNER` (repairing odd `DECOY_SEQ`), and `DV_LOCK_OWNER` (repairing odd `DV_SEQ`) before `ExitThread(0)`.
+- **`safe_exit_stub()` ABI & Lock Recovery (`GAP-8`â€“`GAP-11`)**: `poison_thread_context()` clears `Dr0..Dr3`, `Dr7`, and `EFlags.TF`, synthesizes a Windows x64 frame pointing to `decoy_system::is_process_being_debugged`, and returns to a `#[unsafe(naked)]` `safe_exit_stub()` (`and rsp, -16; sub rsp, 0x20; call safe_exit_inner; ud2`). `safe_exit_inner()` releases thread-owned `INTEGRITY_LOCK_OWNER`, `DECOY_WRITE_LOCK_OWNER` (repairing odd `DECOY_SEQ`), and `DV_LOCK_OWNER` (repairing odd `DV_SEQ`) before `ExitThread(0)`.
 
 ### 6.2 Memory Stealth, Opaque Decoys & Release Metadata Minimization
-- **Opaque Decoy Traps (`anti_dump.rs`)**: `spawn_decoy_traps()` allocates 4 `PAGE_GUARD` pages populated with **runtime PRNG-synthesized opaque bytes** derived from `get_kuser_shared_entropy()`—eliminating static plaintext strings (`XOR_KEY_BUFFER_STATIC_0xAF43`, `API_HASH_CACHE_V2_PROD`) from `.rdata`.
+- **Opaque Decoy Traps (`anti_dump.rs`)**: `spawn_decoy_traps()` allocates 4 `PAGE_GUARD` pages populated with **runtime PRNG-synthesized opaque bytes** derived from `get_kuser_shared_entropy()`â€”eliminating static plaintext strings (`XOR_KEY_BUFFER_STATIC_0xAF43`, `API_HASH_CACHE_V2_PROD`) from `.rdata`.
 - **Hashed Decoy Probes (`decoy_system.rs`)**: Internal decoy checks (`check_kernel_debugger`, `is_process_being_debugged`, `anti_tamper_validation`) omit `#[no_mangle]` and dispatch via compile-time FNV-1a hashes (`const_fnv1a_bytes`), removing plaintext probe names from `.rdata`. Prologue inspection decodes 5 x86-64 instruction boundaries plus 12/13-byte `mov r64, imm64; jmp/call r64` and `push imm32; ret` detours.
 - **Indirect Syscalls (`anti_dump.rs`)**: Validates `ntdll.dll` `NtProtectVirtualMemory` stub (`4C 8B D1 B8`, rejecting entry hooks `E9`/`EB`/`CC`/`C3`/`68`/`FF`/`48 B8..BF`) and invokes `syscall` inside `ntdll.dll` with a zero-scrubbed `0x40`-byte 16-aligned stack frame.
 - **Release Diagnostics & Panic-Path Hygiene**: `DIAGNOSTIC_MODE` defaults to `cfg!(debug_assertions)` (`false` in release), `Cargo.toml` sets `[profile.release]` (`panic = "abort"`, `strip = "symbols"`, `lto = "thin"`, `opt-level = 3`), and bounds-checked `.get(...)` accesses eliminate source-file panic path strings (`src\protector\tiny_vm.rs`, `src\protector\enhanced_veh.rs`) from release `.rdata`.
