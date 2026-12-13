@@ -844,20 +844,17 @@ mod tier1_feature_coverage {
         assert!(readme_path.exists(), "Check 1: README.md must exist");
         let content = fs::read_to_string(readme_path).expect("Must read README.md");
 
-        // Check 2: Canonical headings present in README.md
+        // Check 2: Canonical headings present in README.md.
+        //
+        // README is deliberately an introduction + usage guide: the threat
+        // model, defense tiers and hardening ledger live in docs/.
         let expected_headings = [
-            "# fdebug — Static-Hardened & User-Mode Anti-Analysis Engine",
-            "## Overview",
-            "## Crate Identity and Cargo Import",
-            "## Static-First Attacker Threat Model",
-            "## Defense Priority Order (3-Tier Model)",
-            "## Environment, VM, and CI Operational Trade-Offs (Opt-In Policy)",
-            "## Quickstart: Secure Provisioning & Runtime Verification",
-            "## Deterministic Stream Obfuscation vs. Authenticated Sealing",
-            "## Concurrency and Test Execution Constraints",
-            "## M1–M3 Hardening & Defect Audit Summary",
-            "## Documentation Index",
-            "## Repository Structure",
+            "# fdebug",
+            "## Installation",
+            "## Usage",
+            "## Examples",
+            "## Testing",
+            "## Documentation",
             "## License",
         ];
         for heading in &expected_headings {
@@ -882,16 +879,21 @@ mod tier1_feature_coverage {
             "Check 3c: StaticSealedPayload documented"
         );
 
-        // Check 4: Layer 2 reference present
+        // Check 4: README points at the architecture document, which is where
+        // the layer breakdown and module structure now live.
         assert!(
-            content.contains("Layer 2: 3-pipeline ARX & pure bijective KDF"),
-            "Check 4: Repository structure mentions Layer 2"
+            content.contains("docs/architecture.md"),
+            "Check 4: README must link the architecture document"
         );
-
-        // Check 5: Module structure references seed_orchestrator.rs
+        let arch = fs::read_to_string(root.join("docs/architecture.md"))
+            .expect("must read docs/architecture.md");
         assert!(
-            content.contains("seed_orchestrator.rs"),
-            "Check 5: Module structure references seed_orchestrator"
+            arch.contains("Layer 2"),
+            "Check 4b: architecture document must describe Layer 2"
+        );
+        assert!(
+            arch.contains("seed_orchestrator"),
+            "Check 5: architecture document must reference seed_orchestrator"
         );
     }
 

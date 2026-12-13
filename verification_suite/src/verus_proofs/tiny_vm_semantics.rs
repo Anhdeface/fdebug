@@ -189,6 +189,54 @@ verus! {
     }
 
     // ========================================================================
+    // 3b. 128-BIT ARX SPONGE DECODER
+    // ========================================================================
+
+    /// Specification of the sponge decoder step.
+    ///
+    /// `ks` is the keystream byte produced by the sponge for the current state.
+    /// The sponge absorbs only on-disk bytes, so for a fixed prefix `ks` is a
+    /// fixed value: the decoder is an XOR against a prefix-determined mask.
+    pub open spec fn sponge_decode(raw_byte: u8, pos: usize, enc_key: u8, ks: u8) -> u8 {
+        let pos_salt = ((pos as u8).wrapping_mul(7u8));
+        raw_byte ^ enc_key ^ ks ^ pos_salt
+    }
+
+    /// Specification of the matching sponge encoder step.
+    pub open spec fn sponge_encode(plain: u8, pos: usize, enc_key: u8, ks: u8) -> u8 {
+        let pos_salt = ((pos as u8).wrapping_mul(7u8));
+        plain ^ enc_key ^ ks ^ pos_salt
+    }
+
+    /// Theorem: the sponge encoder is an exact two-sided inverse of the decoder.
+    ///
+    /// This holds for *any* keystream value, which is the point: the sponge is
+    /// free to produce whatever byte it likes (it is a 128-bit ARX permutation
+    /// absorbing the raw prefix), and round-trip correctness never depends on
+    /// predicting it. Encoder and decoder observe the same raw prefix, so they
+    /// derive the same `ks`.
+    pub proof fn lemma_sponge_roundtrip(plain: u8, pos: usize, enc_key: u8, ks: u8)
+        ensures
+            sponge_decode(sponge_encode(plain, pos, enc_key, ks), pos, enc_key, ks) == plain,
+            sponge_encode(sponge_decode(plain, pos, enc_key, ks), pos, enc_key, ks) == plain,
+    {
+        assert_bitvector_by({
+            // Both sides are `x ^ K ^ K` for the same mask K = enc_key ^ ks ^ pos_salt.
+        });
+    }
+
+    /// Theorem: two different keystream bytes strictly change the decoded opcode.
+    ///
+    /// This is what makes the sponge width observable: a decoder whose keystream
+    /// collided for two distinct states would decode both to the same opcode.
+    pub proof fn lemma_sponge_keystream_divergence(raw_byte: u8, pos: usize, enc_key: u8, ks_a: u8, ks_b: u8)
+        requires ks_a != ks_b
+        ensures sponge_decode(raw_byte, pos, enc_key, ks_a) != sponge_decode(raw_byte, pos, enc_key, ks_b),
+    {
+        assert_bitvector_by({});
+    }
+
+    // ========================================================================
     // 4. BOUNDED CYCLE EXECUTION NON-DIVERGENCE
     // ========================================================================
 
@@ -839,6 +887,46 @@ mod tests {
             enc_state_key, dec_state_key,
             "Encoder/Decoder state key divergence"
         );
+    }
+
+    /// Runtime counterpart of `lemma_sponge_roundtrip`: the production encoder
+    /// and the real 128-bit sponge decode back to the original bytecode.
+    #[test]
+    fn test_sponge_decoder_roundtrip_runtime() {
+        use crate::protector::tiny_vm::{encode_bytecode_with_keys, SpongeState};
+
+        let token = 0xDEAD_BEEF_CAFE_BABE_u64;
+        let vm_key = 0x5A_u8;
+        let enc_key = 0x6E_u8;
+
+        let plain: Vec<u8> = (0..64u16)
+            .map(|i| (i.wrapping_mul(37) ^ 0x5C) as u8)
+            .collect();
+        let encoded = encode_bytecode_with_keys(&plain, enc_key, token, vm_key);
+
+        // Decode by replaying the sponge exactly as the VM does.
+        let mut sponge = SpongeState::new(token, vm_key, enc_key, 0);
+        for (i, &raw) in encoded.iter().enumerate() {
+            let ks = sponge.byte();
+            let decoded = exec_decode_byte_sponge(raw, i, enc_key, ks);
+            assert_eq!(decoded, plain[i], "Sponge roundtrip failed at index {i}");
+            sponge.absorb(raw);
+        }
+
+        // Distinct keystream values must decode to distinct opcodes.
+        for &raw in &[0x00u8, 0x42, 0xFF] {
+            for &pos in &[0usize, 3, 17] {
+                let a = exec_decode_byte_sponge(raw, pos, enc_key, 0x11);
+                let b = exec_decode_byte_sponge(raw, pos, enc_key, 0x12);
+                assert_ne!(a, b, "Distinct keystream bytes must diverge the opcode");
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn exec_decode_byte_sponge(raw_byte: u8, pos: usize, enc_key: u8, ks: u8) -> u8 {
+        let pos_salt = (pos as u8).wrapping_mul(7);
+        raw_byte ^ enc_key ^ ks ^ pos_salt
     }
 
     #[test]

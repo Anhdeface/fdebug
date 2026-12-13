@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 
 use verification_suite::bolero_harnesses::test_decoy_system::ref_polynomial_checksum;
 use verification_suite::bolero_harnesses::test_enhanced_veh::ref_evaluate_veh_phase1;
+use verification_suite::protector::tiny_vm::encode_bytecode;
 use verification_suite::protector::{
     anti_debug, anti_dump,
     global_state::{
@@ -118,20 +119,7 @@ fn prop_defect_flaw01_peb_being_debugged_bypass() {
         plain_bc.push(VmOp::op_early_bird());
         plain_bc.push(VmOp::op_exit());
 
-        let mut encoded = Vec::with_capacity(plain_bc.len());
-        let mut state_key = 0u8;
-        let integrity_val = pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed) as u8;
-        let global_entropy = global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Relaxed);
-
-        for (vip, &plain) in plain_bc.iter().enumerate() {
-            let pos_salt = (vip as u8).wrapping_mul(0x7);
-            let raw_byte = plain.wrapping_sub(pos_salt) ^ enc_key ^ state_key ^ integrity_val;
-            encoded.push(raw_byte);
-
-            state_key = state_key.wrapping_add(raw_byte).wrapping_mul(0x1F);
-            state_key ^= state_key.rotate_right(3) ^ 0x3C;
-            state_key ^= global_entropy;
-        }
+        let encoded = encode_bytecode(&plain_bc, enc_key);
 
         let result = vm_execute(&encoded, enc_key, 0);
 
@@ -309,22 +297,9 @@ fn prop_defect_flaw06_tinyvm_heartbeat_token_mutation() {
         plain_bc.push(VmOp::op_dup());
         plain_bc.push(VmOp::op_exit());
 
-        // Encoder takes a single snapshot of INTEGRITY_TOKEN at VIP 0
-        let token_snapshot = pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed) as u8;
-        let global_entropy = global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Relaxed);
-
-        let mut encoded = Vec::with_capacity(plain_bc.len());
-        let mut state_key = 0u8;
-
-        for (vip, &plain) in plain_bc.iter().enumerate() {
-            let pos_salt = (vip as u8).wrapping_mul(0x7);
-            let raw_byte = plain.wrapping_sub(pos_salt) ^ enc_key ^ state_key ^ token_snapshot;
-            encoded.push(raw_byte);
-
-            state_key = state_key.wrapping_add(raw_byte).wrapping_mul(0x1F);
-            state_key ^= state_key.rotate_right(3) ^ 0x3C;
-            state_key ^= global_entropy;
-        }
+        // Encoder and VM share one snapshot of INTEGRITY_TOKEN, taken at entry:
+        // the sponge absorbs on-disk bytes, so no mid-stream mutation can occur.
+        let encoded = encode_bytecode(&plain_bc, enc_key);
 
         // Execute TinyVM: In remediated code, vip=3 successfully decodes op_exit without hitting op_trap
         let result = vm_execute(&encoded, enc_key, 0);

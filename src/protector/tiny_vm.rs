@@ -139,6 +139,23 @@ unsafe fn get_rip_marker() -> u16 {
     std::arch::asm!("lea {}, [rip]", out(reg) rip);
     ((rip >> 32) & 0xFFFF) as u16
 }
+
+/// Read the time-stamp counter. Independent of `QueryThreadCycleTime`, so a
+/// tracer has to defeat two different clock sources to hide its slowdown.
+#[inline(always)]
+fn get_tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let lo: u32;
+        let hi: u32;
+        std::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack));
+        ((hi as u64) << 32) | lo as u64
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
 // --- [END] FFI & INTRINSICS ---
 
 // ============================================================================
@@ -494,11 +511,26 @@ pub const fn string_content_fingerprint(s: &str) -> u32 {
 // POLYMORPHIC OPCODE GENERATION MACRO
 // ============================================================================
 
+/// Logical opcode derivation.
+///
+/// Previously this was `base + BUILD_SEED + dynamic_seed`: every opcode shifted
+/// by the *same* offset, so the difference between any two opcodes was a fixed
+/// constant that survived every build. An attacker who identified one opcode
+/// recovered the relative layout of the whole set.
+///
+/// Now the mapping is an affine permutation over Z_256 with an odd multiplier:
+/// `base * mul + add`. Distinct bases stay distinct (odd `mul` is invertible
+/// mod 256), but the gap between two opcodes depends on their absolute values,
+/// so nothing is constant across builds.
 macro_rules! auto_op {
     ($base:expr) => {{
-        (($base as u8)
-            .wrapping_add($crate::protector::tiny_vm::BUILD_SEED as u8)
-            .wrapping_add($crate::protector::seed_orchestrator::get_dynamic_seed_u8()))
+        let mul = ($crate::protector::tiny_vm::BUILD_SEED
+            ^ $crate::protector::seed_orchestrator::get_dynamic_seed()) as u32;
+        // Force odd: an odd multiplier is a bijection on Z_256.
+        let mul = (mul | 1) as u8;
+        let add = ($crate::protector::seed_orchestrator::get_dynamic_seed_u8())
+            .wrapping_add($crate::protector::tiny_vm::BUILD_SEED as u8);
+        (($base as u8).wrapping_mul(mul)).wrapping_add(add)
     }};
 }
 
@@ -620,7 +652,7 @@ impl TinyVm {
 /// Execution state for indirect threading model
 pub struct VmExecutionState {
     pub vip: usize,
-    pub key: u8,
+    pub sponge: SpongeState,
     pub next_idx: u8,
     pub should_exit: bool,
     pub exit_value: u64,
@@ -628,14 +660,31 @@ pub struct VmExecutionState {
     pub anchor_rip: u16,
     /// Previous thread cycle count for heartbeat detection
     pub last_cycles: u64,
+    /// Previous TSC value for heartbeat detection (independent clock source)
+    pub last_tsc: u64,
     pub is_legacy: bool,
     pub hit_trap: bool,
     pub exited_cleanly: bool,
     pub integrity_token_snapshot: u64,
     pub vm_key_snapshot: u8,
+    pub encryption_key_snapshot: u8,
+    pub context_key_snapshot: u64,
     pub call_stack: [usize; 16],
     pub call_sp: usize,
     pub had_side_effects: bool,
+    /// Rolling commitment over the instructions actually executed.
+    ///
+    /// Order-sensitive and path-sensitive: `(vip, opcode)` is mixed in at every
+    /// dispatch, so two different execution paths ending at the same exit value
+    /// still produce different commitments. A tracer that skips, reorders or
+    /// speculates down a wrong branch cannot reproduce the expected value.
+    pub trace_commitment: u64,
+    /// Commitment the program declares it must end with, if any.
+    ///
+    /// `None` means the program carries no commitment and exit is unchecked
+    /// (all pre-existing bytecode). `Some(expected)` is set by
+    /// [`vm_execute_committed`] from the program trailer.
+    pub expected_commitment: Option<u64>,
 }
 
 /// Handler function signature for indirect threading
@@ -757,6 +806,20 @@ impl VmOp {
     pub fn op_apply_hardware_key() -> u8 {
         auto_op!(0xA5)
     }
+    /// Superinstruction: `dup` followed by `add` (square the top of stack).
+    ///
+    /// Fusing a common pair into one dispatch removes a decode+dispatch site,
+    /// so there are fewer places for a tracer to break on and fewer entries to
+    /// map. It is a *distinct* opcode, not a rewrite of the byte stream, so the
+    /// byte-oriented encoder stays exact and immediates can never be mistaken
+    /// for an instruction pair.
+    pub fn op_super_dup_add() -> u8 {
+        auto_op!(0xD1)
+    }
+    /// Superinstruction: `push` of the accumulator followed by `xor`.
+    pub fn op_super_push_xor() -> u8 {
+        auto_op!(0xD2)
+    }
 }
 
 // ============================================================================
@@ -843,36 +906,33 @@ macro_rules! dynamic_str {
             let mut bytecode = [0u8; 96];
             let mut bc_idx = 0;
             let bc_key = (HASH & 0xFF) as u8;
-            let mut rolling_key: u8 = 0;
 
             // Snapshot integrity token and VM key once for consistent encoding of this session
             let integrity_token_raw = $crate::protector::pe_integrity::INTEGRITY_TOKEN
                 .load(std::sync::atomic::Ordering::Acquire);
-            let integrity_snapshot = $crate::protector::tiny_vm::diffuse_token(integrity_token_raw);
             let vm_key_snapshot = $crate::protector::global_state::GLOBAL_VIRTUAL_MACHINE_KEY
                 .load(std::sync::atomic::Ordering::Acquire);
 
-            // Advanced Rolling Key Encoding Logic (Multi-Stage Mixing)
-            // Decryption: real = (raw ^ key ^ enc_key ^ integrity_token).wrapping_add(pos_salt)
-            // Encoding:   raw = (real.wrapping_sub(pos_salt)) ^ key ^ enc_key ^ integrity_token
-            // Key Update: Same for both (using raw byte)
+            // Same 128-bit sponge as the decoder: keystream = SpongeState::byte(),
+            // and every emitted raw byte is absorbed, so encoder and VM stay in lockstep.
+            let mut sponge = $crate::protector::tiny_vm::SpongeState::new(
+                integrity_token_raw,
+                vm_key_snapshot,
+                bc_key,
+                0,
+            );
             let mut emit = |real_op: u8| {
                 if bc_idx < bytecode.len() {
-                    // 1. Calculate Position Dependent Salt
+                    // 1. Position Dependent Salt
                     let pos_salt = (bc_idx as u8).wrapping_mul(0x7);
 
-                    // 2. Encrypt
-                    let raw =
-                        real_op.wrapping_sub(pos_salt) ^ bc_key ^ rolling_key ^ integrity_snapshot;
+                    // 2. Encrypt (inverse of the decoder's XOR equation)
+                    let raw = real_op ^ pos_salt ^ bc_key ^ sponge.byte();
                     bytecode[bc_idx] = raw;
                     bc_idx += 1;
 
-                    // 3. Update Rolling Key (Non-linear Feedback - Mode H)
-                    rolling_key = rolling_key.wrapping_add(raw).wrapping_mul(0x1F);
-                    rolling_key ^= (rolling_key << 1) ^ 0x3C;
-                    let nl = ((rolling_key >> 2) & (rolling_key >> 3)) & 1;
-                    rolling_key ^= nl;
-                    rolling_key ^= vm_key_snapshot;
+                    // 3. Absorb and permute
+                    sponge.absorb(raw);
                 }
             };
 
@@ -1005,8 +1065,96 @@ fn get_enhanced_entropy() -> u32 {
 }
 
 // ============================================================================
-// POLYMORPHIC INSTRUCTION DECODER (ROLLING KEY & 64-BIT TOKEN DIFFUSION)
+// POLYMORPHIC INSTRUCTION DECODER (128-BIT ARX SPONGE)
 // ============================================================================
+
+/// State of the 128-bit ARX sponge that drives bytecode decoding.
+///
+/// Width matters here: the previous decoder carried an 8-bit rolling key, so
+/// the keystream was a walk over a 256-state machine. An observer could record
+/// the decoded byte for every state and invert the whole stream without
+/// knowing any secret. Four 64-bit words give 2^128 possible states, and all
+/// four are mixed on every byte absorbed.
+#[derive(Clone, Copy)]
+pub struct SpongeState {
+    pub s: [u64; 4],
+}
+
+/// ARX mixing step (ChaCha quarter round) on `(a, b, c, d)` in place.
+#[inline(always)]
+const fn arx_quarter(a: &mut u64, b: &mut u64, c: &mut u64, d: &mut u64) {
+    *a = a.wrapping_add(*b);
+    *d ^= *a;
+    *d = d.rotate_left(32);
+    *c = c.wrapping_add(*d);
+    *b ^= *c;
+    *b = b.rotate_left(24);
+    *a = a.wrapping_add(*b);
+    *d ^= *a;
+    *d = d.rotate_left(16);
+    *c = c.wrapping_add(*d);
+    *b ^= *c;
+    *b = b.rotate_left(63);
+}
+
+impl SpongeState {
+    /// Initial state from the per-execution secrets (`integrity` and `vm_key`
+    /// are snapshotted once per run; `context` binds the stream to the caller).
+    #[inline(always)]
+    pub const fn new(integrity: u64, vm_key: u8, encryption_key: u8, context: u64) -> Self {
+        let mut s0 = integrity ^ 0x243F_6A88_85A3_08D3;
+        let mut s1 = (vm_key as u64) | ((encryption_key as u64) << 8);
+        let mut s2 = context ^ 0x1319_8A2E_0370_7344;
+        let mut s3 = 0xA409_3822_299F_31D0_u64 ^ integrity.rotate_left(17);
+        s1 ^= s0.rotate_left(13);
+        s2 = s2.wrapping_add(s1);
+        s3 ^= s2.rotate_left(29);
+        arx_quarter(&mut s0, &mut s1, &mut s2, &mut s3);
+        arx_quarter(&mut s0, &mut s3, &mut s2, &mut s1);
+        Self {
+            s: [s0, s1, s2, s3],
+        }
+    }
+
+    /// Keystream byte for the current state. Every word contributes, so no
+    /// word is a blind spot.
+    ///
+    /// The fold XORs *all eight* bytes of the mixed word. That detail is
+    /// load-bearing: a narrower fold (e.g. `fold ^ fold >> 32 ^ fold >> 16`)
+    /// leaves bit positions that cannot reach the output byte, which is the
+    /// same class of truncation blind spot the 64-bit token test exists to
+    /// catch. With a full XOR fold, flipping bit `i` flips bit `i % 8` of the
+    /// result and nothing else, so every bit is observable.
+    #[inline(always)]
+    pub const fn byte(&self) -> u8 {
+        let fold = self.s[0]
+            ^ self.s[1].rotate_left(11)
+            ^ self.s[2].rotate_left(23)
+            ^ self.s[3].rotate_left(37);
+        let b = fold.to_le_bytes();
+        b[0] ^ b[1] ^ b[2] ^ b[3] ^ b[4] ^ b[5] ^ b[6] ^ b[7]
+    }
+
+    /// Absorb one raw byte and permute.
+    ///
+    /// Only the on-disk byte is absorbed, never the decoded one, so the state
+    /// is a pure function of the bytecode prefix. That is what lets
+    /// `synchronize_jump_key` resynchronise at a jump target by replaying the
+    /// raw prefix. Path dependence is provided separately by the execution
+    /// commitment, which is verified at exit.
+    #[inline(always)]
+    pub fn absorb(&mut self, raw: u8) {
+        // Work on locals: `&mut self.s[0]` and `&mut self.s[1]` cannot coexist.
+        let (mut a, mut b, mut c, mut d) = (self.s[0], self.s[1], self.s[2], self.s[3]);
+        a ^= raw as u64;
+        b = b.wrapping_add((raw as u64) << 8);
+        c ^= (raw as u64).wrapping_mul(0x0100_0000_01B3);
+        d = d.wrapping_add((raw as u64).rotate_left(17));
+        arx_quarter(&mut a, &mut b, &mut c, &mut d);
+        arx_quarter(&mut a, &mut d, &mut c, &mut b);
+        self.s = [a, b, c, d];
+    }
+}
 
 /// Diffuse and entangle all 64 bits of INTEGRITY_TOKEN into an 8-bit value
 /// with zero 56-bit blind spot: any single-bit perturbation in bits 8..63
@@ -1029,15 +1177,38 @@ pub fn anti_trace_mutate_key(key: u8) -> u8 {
     (key.wrapping_add(0x37)).rotate_left(6)
 }
 
-/// Determine whether the anti-trace thread cycle heartbeat check is active.
-/// Evaluates at regular 16-instruction cadence ((vip & 0xF) == 0), and eliminates
-/// the 15-byte VIP blind spot for short programs (len <= 15).
+/// Determine whether the anti-trace heartbeat check is active at `vip`,
+/// with a deterministic cadence (slot 0 of each 16-instruction epoch).
+///
+/// This is the conservative, state-independent form used by callers that do
+/// not have a sponge state; the VM uses the sponge-derived
+/// [`is_anti_trace_heartbeat_active_with`].
 #[inline(always)]
 pub fn is_anti_trace_heartbeat_active(vip: usize, len: usize) -> bool {
-    (vip & 0xF) == 0 || (len <= 15 && (vip == len || (vip & 0x3) == 0))
+    let sampled = (vip & 0xF) == 0;
+    // Short programs keep the dense 4-instruction cadence plus the final fetch,
+    // so there is no 15-byte blind spot.
+    sampled || (len <= 15 && ((vip & 0x3) == 0 || vip >= len))
 }
 
-/// Fetch and decode next instruction using rolling key XOR chain
+/// Determine whether the anti-trace heartbeat check is active at `vip`.
+///
+/// The cadence is derived from the sponge state instead of a fixed
+/// `(vip & 0xF) == 0`, so a tracer cannot predict which instruction will be
+/// sampled and step over exactly those. Short programs still get checks (the
+/// old mask had a 15-byte blind spot), and the average period stays ~16 so the
+/// cost per instruction is unchanged.
+#[inline(always)]
+pub fn is_anti_trace_heartbeat_active_with(vip: usize, len: usize, sponge: &SpongeState) -> bool {
+    // Epoch advances once per 16 instructions; within an epoch one slot is
+    // sampled, chosen by the sponge state (unpredictable without the secrets).
+    let slot = (sponge.s[0] ^ sponge.s[2].rotate_left(31)) & 0xF;
+    let sampled = (vip as u64 & 0xF) == slot;
+    // Guarantee coverage for short programs: dense cadence plus final fetch.
+    sampled || (len <= 15 && ((vip & 0x3) == 0 || vip >= len))
+}
+
+/// Fetch and decode next instruction using the 128-bit ARX sponge
 /// This creates temporal dependency that defeats static analysis
 #[inline(always)]
 unsafe fn fetch_next_instruction(
@@ -1050,36 +1221,44 @@ unsafe fn fetch_next_instruction(
         return;
     };
 
-    // 1. Calculate Position Dependent Salt
+    // 1. Position Dependent Salt
     let pos_salt = (state.vip as u8).wrapping_mul(0x7);
 
-    // Entangle with snapshotted Integrity Token (full 64-bit diffusion in hardened mode)
-    let token_raw = state.integrity_token_snapshot;
-    let integrity_val = if state.is_legacy {
-        token_raw as u8
-    } else {
-        diffuse_token(token_raw)
-    };
+    // 2. Decode against the sponge keystream
+    let real_opcode = raw_byte ^ encryption_key ^ state.sponge.byte() ^ pos_salt;
 
-    // 2. Decode: real = (raw ^ key ^ enc_key ^ integrity_token).wrapping_add(pos_salt)
-    let real_opcode =
-        (raw_byte ^ encryption_key ^ state.key ^ integrity_val).wrapping_add(pos_salt);
-
-    // 3. Update Rolling Key (Multi-Stage State Mixing)
-    let global_entropy = state.vm_key_snapshot;
-
-    state.key = state.key.wrapping_add(raw_byte).wrapping_mul(0x1F);
-    if state.is_legacy {
-        state.key ^= state.key.rotate_right(3) ^ 0x3C;
-    } else {
-        state.key ^= (state.key << 1) ^ 0x3C;
-        let nl = ((state.key >> 2) & (state.key >> 3)) & 1;
-        state.key ^= nl;
-    }
-    state.key ^= global_entropy;
+    // 3. Absorb the raw byte and permute
+    state.sponge.absorb(raw_byte);
 
     state.next_idx = real_opcode;
     state.vip += 1;
+}
+
+// ============================================================================
+// EXECUTION PATH COMMITMENT
+// ============================================================================
+
+/// Mix one executed instruction into the trace commitment.
+///
+/// A 64-bit finalizer (SplitMix-style) over `commitment ^ mix(vip, opcode)`
+/// gives avalanche: changing a single instruction anywhere in the path changes
+/// the final value. The step is order-sensitive, so reordering two instructions
+/// is detected as well as skipping one.
+#[inline(always)]
+pub fn commit_step(commitment: u64, vip: usize, opcode: u8) -> u64 {
+    let mut z = commitment
+        ^ (vip as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ ((opcode as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Seed of the commitment chain, bound to the execution secrets so a
+/// commitment is only reproducible with the same sponge inputs.
+#[inline(always)]
+pub fn commit_seed(sponge: &SpongeState) -> u64 {
+    sponge.s[0] ^ sponge.s[1].rotate_left(17) ^ sponge.s[2].rotate_left(31) ^ sponge.s[3]
 }
 
 // ============================================================================
@@ -1098,32 +1277,14 @@ unsafe fn fetch_operand_byte(
         return 0;
     };
 
-    // 1. Calculate Position Dependent Salt
+    // 1. Position Dependent Salt
     let pos_salt = (state.vip as u8).wrapping_mul(0x7);
 
-    // Entangle with snapshotted Integrity Token (full 64-bit diffusion in hardened mode)
-    let token_raw = state.integrity_token_snapshot;
-    let integrity_val = if state.is_legacy {
-        token_raw as u8
-    } else {
-        diffuse_token(token_raw)
-    };
+    // 2. Decode against the sponge keystream
+    let val = raw_byte ^ encryption_key ^ state.sponge.byte() ^ pos_salt;
 
-    // 2. Decode: real = (raw ^ key ^ enc_key ^ integrity_token).wrapping_add(pos_salt)
-    let val = (raw_byte ^ encryption_key ^ state.key ^ integrity_val).wrapping_add(pos_salt);
-
-    // 3. Update Rolling Key (Multi-Stage State Mixing)
-    let global_entropy = state.vm_key_snapshot;
-
-    state.key = state.key.wrapping_add(raw_byte).wrapping_mul(0x1F);
-    if state.is_legacy {
-        state.key ^= state.key.rotate_right(3) ^ 0x3C;
-    } else {
-        state.key ^= (state.key << 1) ^ 0x3C;
-        let nl = ((state.key >> 2) & (state.key >> 3)) & 1;
-        state.key ^= nl;
-    }
-    state.key ^= global_entropy;
+    // 3. Absorb the raw byte and permute
+    state.sponge.absorb(raw_byte);
 
     state.vip += 1;
     val
@@ -1143,19 +1304,14 @@ pub fn encode_bytecode_with_keys(
     vm_key: u8,
 ) -> Vec<u8> {
     let mut encoded = Vec::with_capacity(plain_bytes.len());
-    let mut state_key: u8 = 0;
-    let integrity_val = diffuse_token(integrity_token);
+    let mut sponge = SpongeState::new(integrity_token, vm_key, encryption_key, 0);
 
     for (vip, &plain) in plain_bytes.iter().enumerate() {
         let pos_salt = (vip as u8).wrapping_mul(0x7);
-        let raw_byte = plain.wrapping_sub(pos_salt) ^ encryption_key ^ state_key ^ integrity_val;
+        // Inverse of: plain = raw ^ enc_key ^ keystream ^ pos_salt
+        let raw_byte = plain ^ encryption_key ^ sponge.byte() ^ pos_salt;
         encoded.push(raw_byte);
-
-        state_key = state_key.wrapping_add(raw_byte).wrapping_mul(0x1F);
-        state_key ^= (state_key << 1) ^ 0x3C;
-        let nl = ((state_key >> 2) & (state_key >> 3)) & 1;
-        state_key ^= nl;
-        state_key ^= vm_key;
+        sponge.absorb(raw_byte);
     }
     encoded
 }
@@ -1183,21 +1339,15 @@ pub fn encode_bytecode_array_with_keys<const N: usize>(
     vm_key: u8,
 ) -> [u8; N] {
     let mut encoded = [0u8; N];
-    let mut state_key: u8 = 0;
-    let integrity_val = diffuse_token(integrity_token);
+    let mut sponge = SpongeState::new(integrity_token, vm_key, encryption_key, 0);
 
     for (vip, &plain) in plain_bytes.iter().enumerate() {
         let pos_salt = (vip as u8).wrapping_mul(0x7);
-        let raw_byte = plain.wrapping_sub(pos_salt) ^ encryption_key ^ state_key ^ integrity_val;
+        let raw_byte = plain ^ encryption_key ^ sponge.byte() ^ pos_salt;
         if let Some(slot) = encoded.get_mut(vip) {
             *slot = raw_byte;
         }
-
-        state_key = state_key.wrapping_add(raw_byte).wrapping_mul(0x1F);
-        state_key ^= (state_key << 1) ^ 0x3C;
-        let nl = ((state_key >> 2) & (state_key >> 3)) & 1;
-        state_key ^= nl;
-        state_key ^= vm_key;
+        sponge.absorb(raw_byte);
     }
     encoded
 }
@@ -1251,6 +1401,18 @@ unsafe fn op_exit(
     state: &mut VmExecutionState,
     _encryption_key: u8,
 ) {
+    // Path commitment: exit is only accepted when the executed path matches the
+    // commitment the program declared. A tracer that skipped, reordered or
+    // speculated through the wrong branch lands on a different value and is
+    // rejected here, silently, with the same outward result as op_trap.
+    if let Some(expected) = state.expected_commitment {
+        if state.trace_commitment != expected {
+            state.hit_trap = true;
+            state.exit_value = 0;
+            state.should_exit = true;
+            return;
+        }
+    }
     state.exited_cleanly = true;
     state.exit_value = vm.pop();
     state.should_exit = true;
@@ -1267,6 +1429,43 @@ unsafe fn op_add(
         let temp_b = vm.pop();
         let temp_a = vm.pop();
         vm.push(temp_a.wrapping_add(temp_b));
+    }
+    fetch_next_instruction(bytecode, state, encryption_key);
+}
+
+/// Fused `dup` + `add`: square the top of the stack in one dispatch.
+///
+/// Semantically identical to executing `op_dup` then `op_add`, but occupies one
+/// dispatch site instead of two.
+unsafe fn op_super_dup_add(
+    bytecode: &[u8],
+    vm: &mut TinyVm,
+    state: &mut VmExecutionState,
+    encryption_key: u8,
+) {
+    let top = vm.peek();
+    vm.push(top);
+    if vm.sp >= 2 {
+        let b = vm.pop();
+        let a = vm.pop();
+        vm.push(a.wrapping_add(b));
+    }
+    fetch_next_instruction(bytecode, state, encryption_key);
+}
+
+/// Fused `push` of the accumulator + `xor`.
+unsafe fn op_super_push_xor(
+    bytecode: &[u8],
+    vm: &mut TinyVm,
+    state: &mut VmExecutionState,
+    encryption_key: u8,
+) {
+    let acc = vm.accumulator;
+    vm.push(acc);
+    if vm.sp >= 2 {
+        let b = vm.pop();
+        let a = vm.pop();
+        vm.push(a ^ b);
     }
     fetch_next_instruction(bytecode, state, encryption_key);
 }
@@ -1495,26 +1694,20 @@ unsafe fn op_cmp_lt(
 
 /// Re-synchronize rolling key at jump target by evolving state key across bytecode[0..target].
 #[inline(always)]
-fn synchronize_jump_key(
-    bytecode: &[u8],
-    target: usize,
-    is_legacy: bool,
-    vm_key_snapshot: u8,
-) -> u8 {
-    let mut key: u8 = 0;
+fn synchronize_jump_key(bytecode: &[u8], target: usize, state: &VmExecutionState) -> SpongeState {
+    // The sponge absorbs only raw bytes, so replaying the raw prefix up to the
+    // jump target reproduces exactly the state linear execution would have.
+    let mut sponge = SpongeState::new(
+        state.integrity_token_snapshot,
+        state.vm_key_snapshot,
+        state.encryption_key_snapshot,
+        state.context_key_snapshot,
+    );
     let limit = target.min(bytecode.len());
     for &raw_byte in bytecode.get(..limit).unwrap_or(&[]) {
-        key = key.wrapping_add(raw_byte).wrapping_mul(0x1F);
-        if is_legacy {
-            key ^= key.rotate_right(3) ^ 0x3C;
-        } else {
-            key ^= (key << 1) ^ 0x3C;
-            let nl = ((key >> 2) & (key >> 3)) & 1;
-            key ^= nl;
-        }
-        key ^= vm_key_snapshot;
+        sponge.absorb(raw_byte);
     }
-    key
+    sponge
 }
 
 /// Unconditional jump
@@ -1531,7 +1724,7 @@ unsafe fn op_jump(
         return;
     }
     state.vip = target;
-    state.key = synchronize_jump_key(bytecode, target, state.is_legacy, state.vm_key_snapshot);
+    state.sponge = synchronize_jump_key(bytecode, target, state);
     fetch_next_instruction(bytecode, state, encryption_key);
 }
 
@@ -1551,7 +1744,7 @@ unsafe fn op_jz(
     let val = vm.pop();
     if val == 0 {
         state.vip = target;
-        state.key = synchronize_jump_key(bytecode, target, state.is_legacy, state.vm_key_snapshot);
+        state.sponge = synchronize_jump_key(bytecode, target, state);
     }
     fetch_next_instruction(bytecode, state, encryption_key);
 }
@@ -1572,7 +1765,7 @@ unsafe fn op_jnz(
     let val = vm.pop();
     if val != 0 {
         state.vip = target;
-        state.key = synchronize_jump_key(bytecode, target, state.is_legacy, state.vm_key_snapshot);
+        state.sponge = synchronize_jump_key(bytecode, target, state);
     }
     fetch_next_instruction(bytecode, state, encryption_key);
 }
@@ -1595,7 +1788,7 @@ unsafe fn op_call(
         *slot = state.vip;
         state.call_sp += 1;
         state.vip = target;
-        state.key = synchronize_jump_key(bytecode, target, state.is_legacy, state.vm_key_snapshot);
+        state.sponge = synchronize_jump_key(bytecode, target, state);
         fetch_next_instruction(bytecode, state, encryption_key);
     } else {
         state.hit_trap = true;
@@ -1620,7 +1813,7 @@ unsafe fn op_ret(
     state.call_sp -= 1;
     let target = state.call_stack.get(state.call_sp).copied().unwrap_or(0);
     state.vip = target;
-    state.key = synchronize_jump_key(bytecode, target, state.is_legacy, state.vm_key_snapshot);
+    state.sponge = synchronize_jump_key(bytecode, target, state);
     fetch_next_instruction(bytecode, state, encryption_key);
 }
 
@@ -1916,7 +2109,6 @@ unsafe fn op_poly_junk(
 /// Maps polymorphic opcodes to their handlers using RANDOMIZED V-TABLE MAPPING
 fn build_dispatch_table() -> [VmInstruction; 256] {
     let map = get_or_init_ltp_map();
-
     let mut table: [VmInstruction; 256] = [op_trap; 256];
     let mut bind = |op: u8, handler: VmInstruction| {
         if let Some(&phys) = map.get(op as usize) {
@@ -1965,6 +2157,8 @@ fn build_dispatch_table() -> [VmInstruction; 256] {
     bind(VmOp::op_early_bird(), op_early_bird);
     bind(VmOp::op_reconstruct_str(), op_reconstruct_str);
     bind(VmOp::op_apply_hardware_key(), op_apply_hardware_key);
+    bind(VmOp::op_super_dup_add(), op_super_dup_add);
+    bind(VmOp::op_super_push_xor(), op_super_push_xor);
 
     table
 }
@@ -1972,6 +2166,35 @@ fn build_dispatch_table() -> [VmInstruction; 256] {
 // ============================================================================
 // EXECUTION ENGINE (INDIRECT THREADING TRAMPOLINE)
 // ============================================================================
+
+/// Mask applied to a handler pointer while it sits in the dispatch table.
+///
+/// A plain `[VmInstruction; 256]` is a memory image of the whole opcode ->
+/// handler map: dump it once and the VM is fully described. Entries are stored
+/// XOR-masked with a value derived from their slot index and the per-execution
+/// secrets, and unmasked only for the single entry about to be called. The
+/// in-memory table is then useless without the seed, and each call leaks at most
+/// one handler.
+#[inline(always)]
+fn handler_mask(slot: usize, seed: u64) -> usize {
+    let mut z = seed ^ (slot as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_C3C3_3C3C;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    z as usize
+}
+
+#[inline(always)]
+fn encode_handler(handler: VmInstruction, slot: usize, seed: u64) -> usize {
+    (handler as usize) ^ handler_mask(slot, seed)
+}
+
+#[inline(always)]
+fn decode_handler(encoded: usize, slot: usize, seed: u64) -> VmInstruction {
+    // SAFETY: `encoded` was produced by `encode_handler` from a valid handler
+    // pointer for this slot and seed; the XOR mask is exactly inverted here.
+    unsafe { std::mem::transmute::<usize, VmInstruction>(encoded ^ handler_mask(slot, seed)) }
+}
 
 /// Threshold for anti-trace CPU cycle delta detection. Set to 2,000,000 cycles to allow
 /// normal OS preemption, quantum expiry, and page faults (50,000..200,000 cycles) without
@@ -1989,6 +2212,89 @@ pub fn vm_execute_with_options(
     vm_key_snapshot: u8,
     enforce_anti_trace: bool,
 ) -> u64 {
+    vm_execute_core(
+        bytecode,
+        encryption_key,
+        context_key,
+        integrity_token_snapshot,
+        vm_key_snapshot,
+        enforce_anti_trace,
+        None,
+    )
+    .0
+}
+
+/// Execute bytecode and require the executed path to match `expected_commitment`.
+///
+/// Returns the exit value only if the path commitment over every dispatched
+/// instruction equals `expected_commitment`; otherwise returns 0 exactly as a
+/// trap would. Use [`compute_path_commitment`] to derive the expected value for
+/// a program.
+#[inline(never)]
+pub fn vm_execute_committed(
+    bytecode: &[u8],
+    encryption_key: u8,
+    context_key: u64,
+    integrity_token_snapshot: u64,
+    vm_key_snapshot: u8,
+    expected_commitment: u64,
+) -> u64 {
+    vm_execute_core(
+        bytecode,
+        encryption_key,
+        context_key,
+        integrity_token_snapshot,
+        vm_key_snapshot,
+        true,
+        Some(expected_commitment),
+    )
+    .0
+}
+
+/// Execute a program once and return the path commitment it produces.
+///
+/// This is how a producer seals a program: run it uncommitted, read the
+/// commitment of the executed path, then embed that value as the trailer that
+/// [`vm_execute_committed`] verifies.
+#[inline(never)]
+pub fn compute_path_commitment(
+    bytecode: &[u8],
+    encryption_key: u8,
+    context_key: u64,
+    integrity_token_snapshot: u64,
+    vm_key_snapshot: u8,
+) -> Option<u64> {
+    let (value, hit_trap, exited_cleanly, _, commitment) = vm_execute_core(
+        bytecode,
+        encryption_key,
+        context_key,
+        integrity_token_snapshot,
+        vm_key_snapshot,
+        false,
+        None,
+    );
+    let _ = value;
+    if exited_cleanly && !hit_trap {
+        Some(commitment)
+    } else {
+        None
+    }
+}
+
+/// Shared execution core.
+///
+/// Returns `(exit_value, hit_trap, exited_cleanly, had_side_effects, trace_commitment)`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn vm_execute_core(
+    bytecode: &[u8],
+    encryption_key: u8,
+    context_key: u64,
+    integrity_token_snapshot: u64,
+    vm_key_snapshot: u8,
+    enforce_anti_trace: bool,
+    expected_commitment: Option<u64>,
+) -> (u64, bool, bool, bool, u64) {
     // Dynamic Chaos Trap re-evaluation against late debugger attachment / seed poisoning
     let dynamic_map;
     let ltp_map: &[u8; 256] = if is_environment_poisoned() {
@@ -2000,36 +2306,59 @@ pub fn vm_execute_with_options(
 
     let local_vm_key = (vm_key_snapshot as u64) ^ context_key;
 
-    // Build dispatch table (physically shuffled)
+    // Build dispatch table (physically shuffled, handler pointers masked)
     let handlers = build_dispatch_table();
-
-    if bytecode.is_empty() {
-        return 0;
+    let handler_seed = integrity_token_snapshot
+        ^ ((vm_key_snapshot as u64) << 8)
+        ^ context_key.rotate_left(29)
+        ^ 0x9E37_79B9_7F4A_7C15;
+    let mut encoded_handlers = [0usize; 256];
+    for (slot, &h) in handlers.iter().enumerate() {
+        encoded_handlers[slot] = encode_handler(h, slot, handler_seed);
     }
 
-    let run_loop = |is_legacy: bool| -> (u64, bool, bool, bool) {
+    if bytecode.is_empty() {
+        return (0, false, false, false, 0);
+    }
+
+    let run_loop = |is_legacy: bool| -> (u64, bool, bool, bool, u64) {
         let mut vm = TinyVm::new(local_vm_key);
         let mut state = VmExecutionState {
             vip: 0,
-            key: 0,
+            sponge: SpongeState::new(
+                integrity_token_snapshot,
+                vm_key_snapshot,
+                encryption_key,
+                // 0, not `context_key`: the encoder is context-free, so the
+                // sponge must be too. `context_key` still feeds `TinyVm::key`.
+                0,
+            ),
             next_idx: 0,
             should_exit: false,
             exit_value: 0,
             anchor_rip: 0,
             last_cycles: 0,
+            last_tsc: 0,
             is_legacy,
             hit_trap: false,
             exited_cleanly: false,
             integrity_token_snapshot,
             vm_key_snapshot,
+            encryption_key_snapshot: encryption_key,
+            context_key_snapshot: 0,
             call_stack: [0usize; 16],
             call_sp: 0,
             had_side_effects: false,
+            trace_commitment: 0,
+            expected_commitment,
         };
+        // Bind the commitment chain to this execution's secrets.
+        state.trace_commitment = commit_seed(&state.sponge);
 
         unsafe {
             state.anchor_rip = get_rip_marker();
             state.last_cycles = get_thread_cycles();
+            state.last_tsc = get_tsc();
 
             fetch_next_instruction(bytecode, &mut state, encryption_key);
 
@@ -2049,22 +2378,32 @@ pub fn vm_execute_with_options(
                     break;
                 }
 
-                let current_rip_marker = get_rip_marker();
-                let entropy = current_rip_marker ^ state.anchor_rip;
-                state.key ^= entropy as u8;
-
-                if enforce_anti_trace && is_anti_trace_heartbeat_active(state.vip, bytecode.len()) {
+                if enforce_anti_trace
+                    && is_anti_trace_heartbeat_active_with(state.vip, bytecode.len(), &state.sponge)
+                {
+                    // Two independent clock sources: a hook on one is not enough.
                     let current_cycles = get_thread_cycles();
-                    let delta = current_cycles.wrapping_sub(state.last_cycles);
+                    let current_tsc = get_tsc();
+                    let cycle_delta = current_cycles.wrapping_sub(state.last_cycles);
+                    let tsc_delta = current_tsc.wrapping_sub(state.last_tsc);
 
-                    if delta > ANTI_TRACE_CYCLE_THRESHOLD {
-                        state.key = anti_trace_mutate_key(state.key);
+                    if cycle_delta > ANTI_TRACE_CYCLE_THRESHOLD
+                        || tsc_delta > ANTI_TRACE_CYCLE_THRESHOLD
+                    {
+                        // Perturb the sponge by absorbing a domain separator:
+                        // a traced run desynchronises from the intended stream.
+                        state.sponge.absorb(anti_trace_mutate_key(state.next_idx));
                     }
                     state.last_cycles = current_cycles;
                 }
 
+                // Path commitment: mix the instruction about to execute.
+                state.trace_commitment =
+                    commit_step(state.trace_commitment, state.vip, state.next_idx);
+
                 let physical_idx = ltp_map.get(state.next_idx as usize).copied().unwrap_or(0);
-                if let Some(&handler) = handlers.get(physical_idx as usize) {
+                if let Some(&encoded) = encoded_handlers.get(physical_idx as usize) {
+                    let handler = decode_handler(encoded, physical_idx as usize, handler_seed);
                     handler(bytecode, &mut vm, &mut state, encryption_key);
                 } else {
                     state.hit_trap = true;
@@ -2079,31 +2418,24 @@ pub fn vm_execute_with_options(
             state.hit_trap,
             state.exited_cleanly,
             state.had_side_effects,
+            state.trace_commitment,
         )
     };
 
     if is_environment_poisoned() {
-        return 0;
+        return (0, true, false, false, 0);
     }
 
-    // 1. Try modern hardened execution (Mode H)
-    let (res_h, hit_trap_h, exited_h, side_effects_h) = run_loop(false);
+    // Single hardened execution path. There is deliberately no fallback
+    // decoder: two decoders over the same bytes act as a differential oracle
+    // (flip a byte, observe which one succeeds) and give an attacker a weaker
+    // path to fall back to. A trap is a trap.
+    let (res_h, hit_trap_h, exited_h, side_effects_h, commitment_h) = run_loop(false);
     if exited_h && !hit_trap_h {
-        return res_h;
+        return (res_h, false, true, side_effects_h, commitment_h);
     }
 
-    // Do not replay side-effecting Mode H executions in Mode L
-    if side_effects_h {
-        return 0;
-    }
-
-    // 2. Fallback to legacy execution for tests with hardcoded pre-hardening encoders
-    let (res_l, hit_trap_l, exited_l, _) = run_loop(true);
-    if exited_l && !hit_trap_l {
-        return res_l;
-    }
-
-    0
+    (0, true, false, side_effects_h, commitment_h)
 }
 
 /// Execute bytecode using indirect threading with RANDOMIZED DISPATCH and explicit snapshotted
@@ -2150,13 +2482,15 @@ pub fn vm_execute(bytecode: &[u8], encryption_key: u8, context_key: u64) -> u64 
 // PUBLIC HELPER FUNCTIONS
 // ============================================================================
 
-/// Get opcode name for debugging (uses encrypted strings; gated on diagnostic mode)
+/// Get opcode name for debugging.
+///
+/// Compiled out of release builds entirely. It used to be a runtime
+/// `DIAGNOSTIC_MODE` check, but that left the full opcode -> name comparison
+/// chain in `.text` behind a single `AtomicBool`: patching one byte turned the
+/// binary into a self-describing disassembler. A `cfg` gate means the oracle is
+/// not present at all, so there is nothing to patch.
+#[cfg(any(debug_assertions, test))]
 pub fn get_opcode_name(opcode: u8) -> String {
-    if !(cfg!(debug_assertions)
-        || crate::protector::global_state::DIAGNOSTIC_MODE.load(Ordering::Relaxed))
-    {
-        return String::new();
-    }
     match opcode {
         op if op == VmOp::op_load_imm() => {
             String::from_utf8_lossy(&enc_string!("LOAD_IMM")).into_owned()
@@ -2185,13 +2519,12 @@ pub fn get_opcode_name(opcode: u8) -> String {
     }
 }
 
-/// Get error message (uses encrypted strings; gated on diagnostic mode)
+/// Get error message.
+///
+/// Compiled out of release builds for the same reason as `get_opcode_name`:
+/// a runtime flag check would still leave the message table in the binary.
+#[cfg(any(debug_assertions, test))]
 pub fn get_error_message(error_type: &str) -> String {
-    if !(cfg!(debug_assertions)
-        || crate::protector::global_state::DIAGNOSTIC_MODE.load(Ordering::Relaxed))
-    {
-        return String::new();
-    }
     match error_type {
         "invalid_opcode" => {
             String::from_utf8_lossy(&enc_string!("Invalid opcode encountered in bytecode"))
@@ -2342,24 +2675,31 @@ mod tests {
         crate::protector::pe_integrity::INTEGRITY_TOKEN.store(0xDEADBEEFCAFEBABE, Ordering::SeqCst);
 
         let vm = TinyVm::new(0x42);
+        let enc_key = 0x42;
+        let vm_key =
+            crate::protector::global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Acquire);
+        let integrity = crate::protector::pe_integrity::INTEGRITY_TOKEN.load(Ordering::Acquire);
         let mut state = VmExecutionState {
             vip: 0,
-            key: 0, // VM starts with 0 rolling key
+            sponge: SpongeState::new(integrity, vm_key, enc_key, 0),
             next_idx: 0,
             exit_value: 0,
             should_exit: false,
             anchor_rip: 0,
             last_cycles: 0,
+            last_tsc: 0,
             is_legacy: false,
             hit_trap: false,
             exited_cleanly: false,
-            integrity_token_snapshot: crate::protector::pe_integrity::INTEGRITY_TOKEN
-                .load(Ordering::Acquire),
-            vm_key_snapshot: crate::protector::global_state::GLOBAL_VIRTUAL_MACHINE_KEY
-                .load(Ordering::Acquire),
+            integrity_token_snapshot: integrity,
+            vm_key_snapshot: vm_key,
+            encryption_key_snapshot: enc_key,
+            context_key_snapshot: 0,
             call_stack: [0usize; 16],
             call_sp: 0,
             had_side_effects: false,
+            trace_commitment: 0,
+            expected_commitment: None,
         };
 
         // Opcode: 0x99 (EXIT)
@@ -2368,13 +2708,10 @@ mod tests {
         let mut bytecode = [0u8; 16];
         let bc_idx = 0;
         let pos_salt = (bc_idx as u8).wrapping_mul(0x7);
-        let integrity =
-            crate::protector::pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed) as u8;
-        let enc_key = 0x42;
-        let rolling_key = 0;
 
-        // encode: raw = (real - pos_salt) ^ key ^ enc_key ^ integrity
-        bytecode[0] = op_exit.wrapping_sub(pos_salt) ^ enc_key ^ rolling_key ^ integrity;
+        // encode: raw = plain ^ enc_key ^ keystream ^ pos_salt
+        let keystream = SpongeState::new(integrity, vm_key, enc_key, 0).byte();
+        bytecode[0] = op_exit ^ pos_salt ^ enc_key ^ keystream;
 
         unsafe {
             fetch_next_instruction(&bytecode, &mut state, enc_key);
@@ -2389,24 +2726,28 @@ mod tests {
         // Corrupt the token
         crate::protector::pe_integrity::INTEGRITY_TOKEN.fetch_xor(0xFF, Ordering::SeqCst);
 
+        let bad_integrity = crate::protector::pe_integrity::INTEGRITY_TOKEN.load(Ordering::Acquire);
         let mut state_bad = VmExecutionState {
             vip: 0,
-            key: 0,
+            sponge: SpongeState::new(bad_integrity, vm_key, enc_key, 0),
             next_idx: 0,
             exit_value: 0,
             should_exit: false,
             anchor_rip: 0,
             last_cycles: 0,
+            last_tsc: 0,
             is_legacy: false,
             hit_trap: false,
             exited_cleanly: false,
-            integrity_token_snapshot: crate::protector::pe_integrity::INTEGRITY_TOKEN
-                .load(Ordering::Acquire),
-            vm_key_snapshot: crate::protector::global_state::GLOBAL_VIRTUAL_MACHINE_KEY
-                .load(Ordering::Acquire),
+            integrity_token_snapshot: bad_integrity,
+            vm_key_snapshot: vm_key,
+            encryption_key_snapshot: enc_key,
+            context_key_snapshot: 0,
             call_stack: [0usize; 16],
             call_sp: 0,
             had_side_effects: false,
+            trace_commitment: 0,
+            expected_commitment: None,
         };
 
         unsafe {

@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
+use verification_suite::protector::tiny_vm::SpongeState;
 use verification_suite::protector::{
     encode_bytecode, global_state, pe_integrity, vm_execute, TinyVm, VmOp,
 };
@@ -69,19 +70,24 @@ verus! {
 }
 
 // ============================================================================
-// HELPER FUNCTIONS FOR ROLLING KEY EXTRACTION
+// HELPER FUNCTIONS FOR SPONGE STATE EXTRACTION
 // ============================================================================
 
-/// Extract the rolling key state transition directly from TinyVM's canonical encoder.
-/// For an input raw_byte, encodes a 2-byte sequence where byte 1 reveals state_key.
-fn get_next_rolling_key(raw_byte: u8, enc_key: u8) -> u8 {
-    let integrity_val = pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed) as u8;
-    // Iteration 0: plain[0] chosen so raw_byte[0] == raw_byte.
-    let p0 = raw_byte ^ enc_key ^ integrity_val;
-    // Iteration 1: pos_salt = 7, so plain[1] = 7 yields raw_byte[1] = 0 ^ enc_key ^ state_key ^ integrity_val
-    let p1 = 7u8;
-    let encoded = encode_bytecode(&[p0, p1], enc_key);
-    encoded[1] ^ enc_key ^ integrity_val
+/// Next keystream byte after absorbing `raw_byte` into `sponge`.
+fn keystream_after(sponge: SpongeState, raw_byte: u8) -> u8 {
+    let mut next = sponge;
+    next.absorb(raw_byte);
+    next.byte()
+}
+
+/// Sponge initialised from the live INTEGRITY_TOKEN / VM key snapshots.
+fn live_sponge(enc_key: u8) -> SpongeState {
+    SpongeState::new(
+        pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed),
+        global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Relaxed),
+        enc_key,
+        0,
+    )
 }
 
 // ============================================================================
@@ -95,57 +101,64 @@ pub struct RollingKeyHypothesisInput {
 }
 
 /// Requirement 1: `prop_hypothesis_rolling_key_full_bijectivity`
-/// Proves that the rolling key step is a full bijection over F_2^8:
-/// - Kernel is trivial: {x in F_2^8 | T(x) = 0} == {0x00}
-/// - Image cardinality |{T(x) | x in 0..=255}| == 256 (all 256 keys reachable)
-/// - Collision-free: inputs differing by 33 produce distinct next keys
 ///
-/// On unpatched codebase (k ^ k.rotate_right(3) ^ 0x3C), this test MUST fail,
-/// formally proving the 128-state collapse, collision on delta=33, and non-trivial kernel.
+/// Historically this extracted the 8-bit rolling key and proved it was not a
+/// bijection over F_2^8 (128-state collapse, collision on delta=33). The
+/// decoder now runs on a 128-bit ARX sponge, so the analogous property is that
+/// absorbing any single byte is injective on the state and that the keystream
+/// keeps changing: no short cycle, no collision over all 256 byte values.
 #[test]
 fn prop_hypothesis_rolling_key_full_bijectivity() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let enc_key = 0x42u8;
+    let base = live_sponge(enc_key);
 
-    // 1. Trivial kernel check for linear operator T(x) = S(x) ^ S(0)
-    let zero_key = get_next_rolling_key(0, enc_key);
-    let kernel: Vec<u8> = (0..=255u8)
-        .filter(|&x| (get_next_rolling_key(x, enc_key) ^ zero_key) == 0)
-        .collect();
+    // 1. Distinct absorbed bytes give distinct successor states (injectivity).
+    let mut states: HashSet<[u64; 4]> = HashSet::new();
+    for x in 0..=255u8 {
+        let mut next = base;
+        next.absorb(x);
+        states.insert(next.s);
+    }
+    assert_eq!(
+        states.len(),
+        256,
+        "Hypothesis H1 Violated: absorbing distinct bytes collided, state space is not injective"
+    );
 
-    // 2. Image cardinality check across all 256 input bytes
-    let image: HashSet<u8> = (0..=255u8)
-        .map(|x| get_next_rolling_key(x, enc_key))
-        .collect();
-
-    // 3. Collision check for delta = 33
-    let k0 = get_next_rolling_key(0, enc_key);
-    let k33 = get_next_rolling_key(33, enc_key);
-    let collision_on_33 = k0 == k33;
-
-    // Assert full bijectivity: on unpatched codebase, kernel has [0, 33], image has 128 elements, and k0 == k33.
+    // 2. Keystream image over all 256 absorbed bytes is wide (no 8-state collapse).
+    let image: HashSet<u8> = (0..=255u8).map(|x| keystream_after(base, x)).collect();
     assert!(
-        kernel == vec![0x00] && image.len() == 256 && !collision_on_33,
-        "Hypothesis H1 Violated: TinyVM rolling key is non-bijective!\n\
-         - Kernel elements: {:?} (expected strictly [0x00], non-trivial singularity proven)\n\
-         - Image cardinality: {} / 256 (50% state space collapse proven)\n\
-         - Collision on delta=33: {} (k(0)=0x{:02X}, k(33)=0x{:02X}, identical key collision proven)",
-        kernel,
-        image.len(),
-        collision_on_33,
-        k0,
-        k33
+        image.len() > 128,
+        "Hypothesis H1 Violated: keystream collapsed to {} distinct values / 256",
+        image.len()
+    );
+
+    // 3. Absorbing bytes differing by 33 yields distinct states. The 8-bit
+    //    keystream alone is a 64->8 fold and may coincide by chance (~2^-8),
+    //    so the state is the meaningful object to compare.
+    let mut a = base;
+    a.absorb(0);
+    let mut b = base;
+    b.absorb(33);
+    assert_ne!(
+        a.s, b.s,
+        "Hypothesis H1 Violated: state collision for inputs differing by 33"
     );
 
     // Bolero property test asserting collision-freedom for all arbitrary inputs differing by 33
     check!()
         .with_arbitrary::<RollingKeyHypothesisInput>()
         .for_each(|input| {
-            let k_a = get_next_rolling_key(input.raw_byte, input.enc_key);
-            let k_b = get_next_rolling_key(input.raw_byte.wrapping_add(33), input.enc_key);
+            let sponge = live_sponge(input.enc_key);
+            let mut s_a = sponge;
+            s_a.absorb(input.raw_byte);
+            let mut s_b = sponge;
+            s_b.absorb(input.raw_byte.wrapping_add(33));
             assert_ne!(
-                k_a, k_b,
-                "Hypothesis H1 Violated: rolling key collision for raw inputs {} and {} differing by 33",
+                s_a.s,
+                s_b.s,
+                "Hypothesis H1 Violated: state collision for raw inputs {} and {} differing by 33",
                 input.raw_byte,
                 input.raw_byte.wrapping_add(33)
             );
@@ -181,7 +194,20 @@ fn prop_hypothesis_token_64bit_entanglement() {
             let bit_idx = 8 + (input.bit_offset % 56);
             let mask = 1u64 << bit_idx;
 
-            let plain_bc = vec![VmOp::op_rdtsc(), VmOp::op_exit()];
+            // 3. Security invariant: perturbing any upper bit must alter the
+            //    encoded stream. A longer program is used on purpose: the
+            //    keystream is a 64->8 fold, so a single bit flip can cancel
+            //    inside one byte by chance (~2^-8), but it cannot stay
+            //    invisible across a whole stream because the state diverges
+            //    permanently after absorbing the first differing byte.
+            let plain_bc = vec![
+                VmOp::op_rdtsc(),
+                VmOp::op_dup(),
+                VmOp::op_add(),
+                VmOp::op_dup(),
+                VmOp::op_xor(),
+                VmOp::op_exit(),
+            ];
 
             // 1. Encode under clean token
             pe_integrity::INTEGRITY_TOKEN.store(original_token, Ordering::Relaxed);
@@ -192,13 +218,11 @@ fn prop_hypothesis_token_64bit_entanglement() {
             pe_integrity::INTEGRITY_TOKEN.store(perturbed_token, Ordering::Relaxed);
             let perturbed_encoded = encode_bytecode(&plain_bc, input.enc_key);
 
-            // 3. Security invariant: Perturbing any upper bit must alter the encoded stream
             assert_ne!(
                 clean_encoded,
                 perturbed_encoded,
                 "Hypothesis H2 Violated: 56-bit blind spot detected! \
-                 Perturbing bit {} (mask 0x{:016X}) in INTEGRITY_TOKEN produced identical bytecode stream \
-                 because TinyVM truncates token via `token as u8`",
+                 Perturbing bit {} (mask 0x{:016X}) in INTEGRITY_TOKEN produced identical bytecode stream",
                 bit_idx,
                 mask
             );

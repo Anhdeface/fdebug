@@ -18,6 +18,7 @@ use std::thread;
 use verification_suite::bolero_harnesses::test_global_state::{
     is_active_shard_ref, mix_seed_to_u64_ref,
 };
+use verification_suite::protector::tiny_vm::encode_bytecode;
 use verification_suite::protector::{
     global_state::{
         self, get_shard_mask, initialize_veh_protection, recalculate_global_integrity,
@@ -30,23 +31,13 @@ use verification_suite::protector::{
 
 static SUITE_MUTEX: Mutex<()> = Mutex::new(());
 
-/// Helper to encode bytecode using the production TinyVM rolling key algorithm
+/// Encode bytecode with the production TinyVM sponge encoder.
+///
+/// This used to be a local copy of the rolling-key algorithm. Keeping a copy in
+/// the test meant the test could silently drift from production (and did: it
+/// kept passing against a decoder that no longer exists). Always delegate.
 fn encode_bytecode_stream(plain_bytes: &[u8], encryption_key: u8) -> Vec<u8> {
-    let mut encoded = Vec::with_capacity(plain_bytes.len());
-    let mut state_key: u8 = 0;
-    let integrity_val = pe_integrity::INTEGRITY_TOKEN.load(Ordering::Relaxed) as u8;
-    let global_entropy = global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Relaxed);
-
-    for (vip, &plain) in plain_bytes.iter().enumerate() {
-        let pos_salt = (vip as u8).wrapping_mul(0x7);
-        let raw_byte = plain.wrapping_sub(pos_salt) ^ encryption_key ^ state_key ^ integrity_val;
-        encoded.push(raw_byte);
-
-        state_key = state_key.wrapping_add(raw_byte).wrapping_mul(0x1F);
-        state_key ^= state_key.rotate_right(3) ^ 0x3C;
-        state_key ^= global_entropy;
-    }
-    encoded
+    encode_bytecode(plain_bytes, encryption_key)
 }
 
 // ============================================================================

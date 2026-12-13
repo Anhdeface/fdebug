@@ -150,8 +150,11 @@ fn test_adversarial_manual_bytecode_mode_h_and_legacy_fallback() {
         "Modern Mode H execution must compute 123 + 456 = 579"
     );
 
-    // Test 2: Arithmetic sequence in Legacy Mode L (encoded with legacy rotation)
-    // [load_imm 100, load_imm 250, add, exit] -> 350
+    // Test 2: There is no legacy fallback decoder.
+    //
+    // A bytecode encoded with the old rolling-key scheme must NOT execute. Two
+    // decoders over the same bytes would act as a differential oracle and give
+    // an attacker a weaker path to fall back to, so the fallback was removed.
     let mut plain_l = Vec::new();
     plain_l.push(VmOp::op_load_imm());
     plain_l.extend_from_slice(&(100u64.to_le_bytes()));
@@ -162,31 +165,31 @@ fn test_adversarial_manual_bytecode_mode_h_and_legacy_fallback() {
 
     let encoded_l = encode_manual_legacy(&plain_l, enc_key);
     let result_l = vm_execute(&encoded_l, enc_key, 0);
-    assert_eq!(
+    assert_ne!(
         result_l, 350,
-        "Legacy Mode L fallback must compute 100 + 250 = 350"
+        "Legacy-encoded bytecode must not execute: the legacy fallback decoder is gone"
     );
 
-    // Test 3: Legacy jumping bytecode (Mode L fallback must also synchronize jump keys)
-    // [load_imm 0, jz target(vip 14), load_imm 999, exit, target: load_imm 777, exit] -> 777
-    let mut jump_l = Vec::new();
-    jump_l.push(VmOp::op_load_imm());
-    jump_l.extend_from_slice(&(0u64.to_le_bytes())); // vip 0..9
-    jump_l.push(VmOp::op_jz()); // vip 9
-    jump_l.push(21u8); // target operand: vip 10 -> jumps to vip 21
-    jump_l.push(VmOp::op_load_imm()); // vip 11
-    jump_l.extend_from_slice(&(999u64.to_le_bytes())); // vip 12..20
-    jump_l.push(VmOp::op_exit()); // vip 20
-                                  // vip 21 target:
-    jump_l.push(VmOp::op_load_imm()); // vip 21
-    jump_l.extend_from_slice(&(777u64.to_le_bytes())); // vip 22..30
-    jump_l.push(VmOp::op_exit()); // vip 30
+    // Test 3: Jump-target resynchronisation under the sponge.
+    // [load_imm 0, jz target(vip 21), load_imm 999, exit, target: load_imm 777, exit] -> 777
+    let mut jump = Vec::new();
+    jump.push(VmOp::op_load_imm());
+    jump.extend_from_slice(&(0u64.to_le_bytes())); // vip 0..9
+    jump.push(VmOp::op_jz()); // vip 9
+    jump.push(21u8); // target operand: vip 10 -> jumps to vip 21
+    jump.push(VmOp::op_load_imm()); // vip 11
+    jump.extend_from_slice(&(999u64.to_le_bytes())); // vip 12..20
+    jump.push(VmOp::op_exit()); // vip 20
+                                // vip 21 target:
+    jump.push(VmOp::op_load_imm()); // vip 21
+    jump.extend_from_slice(&(777u64.to_le_bytes())); // vip 22..30
+    jump.push(VmOp::op_exit()); // vip 30
 
-    let encoded_jump_l = encode_manual_legacy(&jump_l, enc_key);
-    let result_jump_l = vm_execute(&encoded_jump_l, enc_key, 0);
+    let encoded_jump = encode_bytecode(&jump, enc_key);
+    let result_jump = vm_execute(&encoded_jump, enc_key, 0);
     assert_eq!(
-        result_jump_l, 777,
-        "Legacy jump must execute target at vip=21 and return 777"
+        result_jump, 777,
+        "Jump must resynchronise the sponge at vip=21 and return 777"
     );
 }
 

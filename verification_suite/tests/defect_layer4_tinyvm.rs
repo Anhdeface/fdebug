@@ -34,6 +34,9 @@ use bolero::check;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
+use verification_suite::protector::tiny_vm::{
+    commit_step, compute_path_commitment, vm_execute_committed,
+};
 use verification_suite::protector::{
     anti_trace_mutate_key, diffuse_token, encode_bytecode, global_state,
     is_anti_trace_heartbeat_active, pe_integrity, vm_execute, TinyVm, VmOp,
@@ -523,4 +526,174 @@ fn defect_ltp_map_oncelock_debugger_inertia() {
                 poisoned_res
             );
         });
+}
+
+// ============================================================================
+// HARDENING U4: EXECUTION PATH COMMITMENT (ANTI-TRACE)
+// ============================================================================
+
+#[derive(Arbitrary, Debug, Clone)]
+pub struct PathCommitmentInput {
+    pub enc_key: u8,
+    pub a: u8,
+    pub b: u8,
+}
+
+/// U4: the exit-path commitment rejects any execution path other than the one
+/// the program was sealed against.
+///
+/// Threat model: an attacker re-implements TinyVM in Python, runs the bytecode
+/// under a tracer, and reads the result. A commitment over `(vip, opcode)` for
+/// every dispatched instruction means a re-implementation must reproduce the
+/// *exact* path, including every branch taken, to produce the accepted exit
+/// value. Skipping, reordering or speculating down a wrong branch yields a
+/// different commitment and is rejected exactly like a trap.
+#[test]
+fn hardening_u4_path_commitment_rejects_divergent_traces() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    check!()
+        .with_arbitrary::<PathCommitmentInput>()
+        .for_each(|input| {
+            let enc_key = if input.enc_key == 0 {
+                0x5A
+            } else {
+                input.enc_key
+            };
+            let integrity = pe_integrity::INTEGRITY_TOKEN.load(Ordering::Acquire);
+            let vm_key = global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::Acquire);
+
+            // A program with a data-dependent branch: jz over a block.
+            let mut plain = Vec::new();
+            plain.push(VmOp::op_load_imm());
+            plain.extend_from_slice(&(input.a as u64).to_le_bytes());
+            plain.push(VmOp::op_jz()); // if a == 0, jump
+            let jz_operand_idx = plain.len();
+            plain.push(0); // patched below
+            plain.push(VmOp::op_load_imm());
+            plain.extend_from_slice(&(input.b as u64).to_le_bytes());
+            plain.push(VmOp::op_add());
+            plain.push(VmOp::op_exit());
+            let target = plain.len() as u8;
+            plain[jz_operand_idx] = target;
+            plain.push(VmOp::op_load_imm());
+            plain.extend_from_slice(&(0u64).to_le_bytes());
+            plain.push(VmOp::op_exit());
+
+            let encoded = encode_bytecode(&plain, enc_key);
+
+            // Seal: derive the commitment of the real execution path.
+            let expected = compute_path_commitment(&encoded, enc_key, 0, integrity, vm_key)
+                .expect("sealed program must execute cleanly");
+
+            // 1. The correct path is accepted.
+            let ok = vm_execute_committed(&encoded, enc_key, 0, integrity, vm_key, expected);
+            let plain_ok = vm_execute(&encoded, enc_key, 0);
+            assert_eq!(
+                ok, plain_ok,
+                "Commitment must not change the exit value of the correct path"
+            );
+
+            // 2. Any other commitment is rejected, even if the exit value would match.
+            let wrong = expected ^ 0x1;
+            let rejected = vm_execute_committed(&encoded, enc_key, 0, integrity, vm_key, wrong);
+            assert_eq!(
+                rejected, 0,
+                "U4 Violated: a divergent path commitment must be rejected"
+            );
+
+            // 3. Flipping a single instruction byte changes the commitment, so a
+            //    tracer that patches out an instruction cannot reuse the seal.
+            let mut tampered = encoded.clone();
+            if let Some(first) = tampered.first_mut() {
+                *first ^= 0x01;
+            }
+            let tampered_commitment =
+                compute_path_commitment(&tampered, enc_key, 0, integrity, vm_key);
+            assert_ne!(
+                tampered_commitment,
+                Some(expected),
+                "U4 Violated: a tampered program reproduced the sealed commitment"
+            );
+        });
+}
+
+/// U6: a fused superinstruction is semantically identical to the sequence it
+/// replaces, so fusing cannot change a program's meaning.
+#[test]
+fn hardening_u6_superinstruction_equivalence() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    check!()
+        .with_arbitrary::<PathCommitmentInput>()
+        .for_each(|input| {
+            let enc_key = if input.enc_key == 0 {
+                0x33
+            } else {
+                input.enc_key
+            };
+            let x = input.a as u64;
+
+            // Sequence form: load_imm x, dup, add, exit  ->  x + x
+            let mut seq = Vec::new();
+            seq.push(VmOp::op_load_imm());
+            seq.extend_from_slice(&x.to_le_bytes());
+            seq.push(VmOp::op_dup());
+            seq.push(VmOp::op_add());
+            seq.push(VmOp::op_exit());
+
+            // Fused form: load_imm x, super_dup_add, exit  ->  x + x
+            let mut fused = Vec::new();
+            fused.push(VmOp::op_load_imm());
+            fused.extend_from_slice(&x.to_le_bytes());
+            fused.push(VmOp::op_super_dup_add());
+            fused.push(VmOp::op_exit());
+
+            let seq_res = vm_execute(&encode_bytecode(&seq, enc_key), enc_key, 0);
+            let fused_res = vm_execute(&encode_bytecode(&fused, enc_key), enc_key, 0);
+
+            assert_eq!(
+                seq_res, fused_res,
+                "U6 Violated: super_dup_add diverged from dup+add for x = {x}"
+            );
+            assert_eq!(
+                seq_res,
+                x.wrapping_add(x),
+                "U6 Violated: dup+add is not the square of the operand"
+            );
+        });
+}
+
+/// U4: the commitment is order-sensitive and instruction-sensitive.
+///
+/// This is the property that makes it a trace check rather than a checksum of
+/// the final state: two paths that execute the same *set* of instructions in a
+/// different order, or skip one, must not collide.
+#[test]
+fn hardening_u4_commitment_is_order_and_skip_sensitive() {
+    let seed = 0x1234_5678_9ABC_DEF0u64;
+
+    // Order sensitivity: executing (op A at vip 1, op B at vip 2) differs from
+    // (op B at vip 1, op A at vip 2).
+    let ab = commit_step(commit_step(seed, 1, 0x10), 2, 0x20);
+    let ba = commit_step(commit_step(seed, 1, 0x20), 2, 0x10);
+    assert_ne!(ab, ba, "U4 Violated: commitment is order-insensitive");
+
+    // Skip sensitivity: dropping an instruction changes the result.
+    let skipped = commit_step(seed, 2, 0x20);
+    assert_ne!(ab, skipped, "U4 Violated: commitment is skip-insensitive");
+
+    // Vip sensitivity: the same opcode at a different address differs.
+    assert_ne!(
+        commit_step(seed, 1, 0x10),
+        commit_step(seed, 2, 0x10),
+        "U4 Violated: commitment ignores the instruction address"
+    );
+
+    // Opcode sensitivity: the same address with a different opcode differs.
+    assert_ne!(
+        commit_step(seed, 1, 0x10),
+        commit_step(seed, 1, 0x11),
+        "U4 Violated: commitment ignores the opcode"
+    );
 }

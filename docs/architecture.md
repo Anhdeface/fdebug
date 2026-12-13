@@ -197,12 +197,17 @@ Registered via `AddVectoredExceptionHandler(1, Some(master_veh_handler))`:
 
 ---
 
-## 7. Layer 4: TinyVM 2.0 Execution (`tiny_vm.rs`)
+## 7. Layer 4: TinyVM 3.0 Execution (`tiny_vm.rs`)
 
-- **256-Entry Indirect Threading Dispatch Table**: Eliminates predictable `match`/`switch` jump tables; logical opcodes map through `LTP_MAP.get_or_init(...)` (Fisher-Yates shuffled) or a per-execution chaotic map when `is_environment_poisoned()` is `true`.
-- **Mode H Rolling-Key Stream Cipher**: Evolves `state.key` with non-linear bit-0 feedback `((K >> 2) & (K >> 3)) & 1`, `RIP` marker entanglement, and entry snapshots (`integrity_token_snapshot`, `vm_key_snapshot`).
+- **256-Entry Indirect Threading Dispatch Table**: Eliminates predictable `match`/`switch` jump tables; logical opcodes map through `LTP_MAP.get_or_init(...)` (Fisher-Yates shuffled) or a per-execution chaotic map when `is_environment_poisoned()` is `true`. Handler pointers are stored XOR-masked per slot (`handler_mask`), so a memory dump of the table does not describe the VM and each dispatch unmasks exactly one entry.
+- **128-bit ARX Sponge Decoder (`SpongeState`)**: `plain = raw ^ enc_key ^ keystream ^ (vip * 7)`; the keystream comes from four 64-bit words mixed by ChaCha-style quarter rounds on every absorbed byte, with the full 64-bit `INTEGRITY_TOKEN` and VM key in the initial state. Absorbing only on-disk bytes keeps the state a function of the bytecode prefix, which is what lets `synchronize_jump_key` resynchronise at a jump target. This replaced an 8-bit rolling key whose 256-state walk was invertible by observation alone.
+- **Single Decoder Path**: The legacy rolling-key fallback decoder was removed. Two decoders over the same bytes act as a differential oracle and offer an attacker a weaker path; a trap is now a trap.
+- **Execution Path Commitment (`commit_step`, `vm_execute_committed`)**: Every dispatched instruction mixes `(vip, opcode)` into a rolling commitment seeded from the sponge. `op_exit` accepts the exit only when the commitment equals the value the program was sealed against, so a re-implemented or traced VM must reproduce the exact path, including every branch, or be rejected exactly as a trap would.
+- **Position-Polymorphic Opcodes (`auto_op!`)**: `base * mul + add` with an odd (invertible) multiplier derived from the build/dynamic seed. Opcodes stay distinct, but the gap between any two is no longer a build-invariant constant.
+- **Superinstructions**: `op_super_dup_add` and `op_super_push_xor` fuse common pairs into one dispatch, reducing dispatch sites without rewriting the byte stream (so immediates can never be mistaken for an instruction pair).
+- **Multi-Source Anti-Trace Watchdog (`vm_execute_with_options`)**: Samples on a sponge-derived cadence rather than a fixed `vip & 0xF`, and compares both `QueryThreadCycleTime` and `RDTSC` against `ANTI_TRACE_CYCLE_THRESHOLD` (`2_000_000` cycles). `verify_digest_via_vm` passes `enforce_anti_trace = policy.enable_timing_checks` so CI scheduling preemption never causes false mutations during `verify_secret`.
 - **Bounds & Safety**: Guards stack depth (`STACK_CAPACITY = 32`, `call_stack: [usize; 16]`), `MAX_VM_STEPS = 10_000`, multi-region `VirtualQuery` memory validation, and unaligned-safe byte-wise memory reads.
-- **Configurable Anti-Trace Watchdog (`vm_execute_with_options`)**: `verify_digest_via_vm` passes `enforce_anti_trace = policy.enable_timing_checks` so standard/CI OS scheduling preemption never triggers `ANTI_TRACE_CYCLE_THRESHOLD` (`2_000_000` cycles) false mutations during `verify_secret`, while `vm_execute_with_keys` keeps anti-trace enabled for explicit VM integrity checks.
+- **No Opcode Oracle in Release**: `get_opcode_name` / `get_error_message` are `cfg`-gated out of release builds rather than hidden behind a runtime `DIAGNOSTIC_MODE` flag, so the opcode-name table is not present to be re-enabled by patching one byte.
 - **RAII Scrubbing (`SecureBuffer<N>`)**: Performs a 2-pass scramble + `write_volatile` zero scrub with an unconstrained `asm!` memory barrier.
 
 ---

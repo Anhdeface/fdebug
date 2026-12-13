@@ -3530,7 +3530,9 @@ fn tier2_f12_05_r2_hardening_doc_contract_probe() {
         }
 
         let readme = fs::read_to_string(root.join("README.md")).expect("readable README.md");
-        assert!(readme.contains("## M1–M3 Hardening & Defect Audit Summary"));
+        // README is an introduction and usage guide only; the audit detail lives
+        // in docs/formal_verification.md (asserted above via `lower`).
+        assert!(readme.contains("## Documentation"));
         assert!(readme.contains("docs/formal_verification.md"));
     });
 }
@@ -4036,8 +4038,11 @@ fn tier4_s06_r2_r3_docs_and_examples_contract() {
 
         let readme_txt = fs::read_to_string(root.join("README.md")).expect("read README.md");
         assert!(!readme_txt.trim().is_empty());
-        assert!(readme_txt.contains("## M1–M3 Hardening & Defect Audit Summary"));
-        assert!(readme_txt.contains("SecretCommitment"));
+        // README stays an introduction + usage guide; the hardening ledger is
+        // documented in docs/formal_verification.md, not duplicated here.
+        assert!(readme_txt.contains("## Usage"));
+        assert!(readme_txt.contains("docs/formal_verification.md"));
+        assert!(readme_txt.contains("SecretCommitment") || readme_txt.contains("VerifiedCapability"));
         assert!(readme_txt.contains("EnvironmentPolicy"));
 
         // R3: All 5 baseline docs and all 5 examples present and aligned
