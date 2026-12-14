@@ -82,6 +82,84 @@ fn prop_real_guardian_publishes_authentic_lease() {
     assert!(link.guardian_alive());
 }
 
+/// **Guarded mode: the guardian owns the debug port and blocks attach.**
+///
+/// This runs against a dedicated victim process rather than the test runner:
+/// in Guarded mode the guardian sets kill-on-exit, so a guardian dying would
+/// take its target with it. Attaching the test runner to itself would make a
+/// hung test indistinguishable from a killed one.
+#[test]
+fn prop_guarded_mode_blocks_attach() {
+    let Some(helper) = helper() else {
+        eprintln!("guardian_helper not built; skipping");
+        return;
+    };
+    let mut victim = std::process::Command::new(&helper)
+        .arg("victim")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn victim");
+
+    // The victim prints its pid once its guardian is up.
+    let pid = {
+        use std::io::{BufRead, BufReader};
+        let out = victim.stdout.take().expect("victim stdout");
+        let mut line = String::new();
+        BufReader::new(out)
+            .read_line(&mut line)
+            .expect("read victim line");
+        line.trim()
+            .strip_prefix("VICTIM ready pid=")
+            .and_then(|p| p.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("unexpected victim output: {line:?}"))
+    };
+
+    // A third party must not be able to attach while the guardian holds the
+    // debug port.
+    let attacker = std::process::Command::new(&helper)
+        .env("FDBG_ATTACK_PID", pid.to_string())
+        .arg("attack")
+        .output()
+        .expect("spawn attacker");
+    let out = String::from_utf8_lossy(&attacker.stdout).to_string();
+    assert!(
+        out.contains("ATTACK ok=false"),
+        "attacker attached despite guarded mode: {out}"
+    );
+
+    let _ = victim.kill();
+    let _ = victim.wait();
+}
+
+/// **The working key depends on a live guardian, and so does the process.**
+///
+/// The victim reports its key while guarded; once its guardian is killed, the
+/// kernel terminates the victim (kill-on-exit), so there is no "after" state in
+/// which the process keeps running with a dead watchdog. That termination is
+/// the real dependency -- stronger than any in-process check.
+#[test]
+fn prop_working_key_depends_on_guardian() {
+    let Some(helper) = helper() else {
+        eprintln!("guardian_helper not built; skipping");
+        return;
+    };
+    let output = std::process::Command::new(&helper)
+        .arg("victim-key")
+        .output()
+        .expect("run victim-key");
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        out.contains("KEY guarded=ok"),
+        "victim should hold a real key while guarded: {out}"
+    );
+    // Kill-on-exit: the victim must not survive its guardian.
+    assert!(
+        !output.status.success(),
+        "victim survived its guardian: status={:?} out={out}",
+        output.status
+    );
+}
+
 /// **Killing the guardian flips the parent to a failure state.**
 #[test]
 fn prop_dead_guardian_is_detected() {

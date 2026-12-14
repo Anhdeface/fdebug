@@ -642,6 +642,16 @@ impl DetectionVector {
         }
         let is_debugger_present = being_debugged != 0;
 
+        // Guarded mode: the process is legitimately debugged by its own
+        // guardian. Suppress *only* the debug-port signal, and only while the
+        // recorded guardian identity still matches a live process -- see
+        // `watchdog::legit_guardian`.
+        if is_debugger_present
+            && crate::protector::watchdog::legit_guardian::is_legitimate_debugger()
+        {
+            return true;
+        }
+
         // Enhanced detection with multiple checks to reduce false positives
         // Some legitimate applications or system configurations may set these flags
         // so we need to be more nuanced in our interpretation

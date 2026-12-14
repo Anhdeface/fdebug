@@ -44,6 +44,14 @@ pub use watchdog::{
     LeaseError, LeaseFrame, LeaseValidator,
 };
 
+/// Key-binding surface: the guardian lease is folded into every working key.
+#[cfg(target_os = "windows")]
+pub use watchdog::{derive_working_key, guarded_key, GuardedKey, SessionIdentity, DEGRADED_SEED};
+
+/// Legitimate-debugger registry used by Guarded mode.
+#[cfg(target_os = "windows")]
+pub use watchdog::legit_guardian;
+
 /// Low-level anti-debug sensors.
 ///
 /// Internal by design. Raw sensor primitives (`erase_pe_header`,
@@ -722,11 +730,12 @@ impl Protector {
         self.policy
     }
 
-    /// Starts a guardian watchdog for this process (MonitorOnly mode).
+    /// Starts a guardian watchdog for this process.
     ///
-    /// The guardian is a separate process that watches *this* one and
-    /// publishes a signed lease. It never takes this process's debug port, so
-    /// no debugger-relationship APIs are involved.
+    /// Defaults to **Guarded** mode: the guardian owns this process's debug
+    /// port, so no other debugger can attach, and the kernel terminates this
+    /// process if the guardian dies. Falls back to MonitorOnly when the
+    /// platform refuses the attach.
     ///
     /// Returns `None` when a watchdog would be inappropriate or impossible:
     /// in CI, in a known-safe development environment, or when the platform
@@ -739,7 +748,7 @@ impl Protector {
         {
             return None;
         }
-        GuardianLink::spawn()
+        GuardianLink::spawn_guarded().or_else(GuardianLink::spawn)
     }
 
     pub fn assess_environment(&self) -> EnvironmentAssessment {

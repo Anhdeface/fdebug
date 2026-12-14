@@ -165,8 +165,105 @@ pub fn decode_frame(bytes: &[u8; FRAME_SIZE], key: &[u8; 32]) -> Result<LeaseFra
     Ok(frame)
 }
 
-/// Stateful freshness/replay checker held by the monitored process.
-#[derive(Clone, Debug)]
+/// What the monitored process needs to know about its guardian session.
+///
+/// Callers must never use this as "the old value": a failed lease yields a
+/// value that is *cryptographically unrelated* to the real one, so code that
+/// keeps running on a dead guardian operates on garbage instead of secrets.
+pub const DEGRADED_SEED: [u8; 32] = [0xA5; 32];
+
+/// What the monitored process needs to know about its guardian session.
+///
+/// All of it is folded into the working key, so a mismatch in *any* byte --
+/// wrong target, wrong guardian incarnation, wrong boot -- yields a different
+/// key rather than a rejected boolean an attacker could patch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionIdentity {
+    /// Guardian process id.
+    pub guardian_pid: u64,
+    /// Monitored process id.
+    pub target_pid: u64,
+    /// Windows boot id (`QueryUnbiasedInterruptTime` origin is per boot).
+    pub boot_id: u64,
+    /// Creation time of the monitored process, in 100ns since 1601.
+    pub target_created: u64,
+    /// Guardian incarnation; bumps when the guardian is restarted.
+    pub generation: u64,
+}
+
+impl SessionIdentity {
+    fn encode(&self) -> [u8; 40] {
+        let mut out = [0u8; 40];
+        out[0..8].copy_from_slice(&self.guardian_pid.to_le_bytes());
+        out[8..16].copy_from_slice(&self.target_pid.to_le_bytes());
+        out[16..24].copy_from_slice(&self.boot_id.to_le_bytes());
+        out[24..32].copy_from_slice(&self.target_created.to_le_bytes());
+        out[32..40].copy_from_slice(&self.generation.to_le_bytes());
+        out
+    }
+}
+
+/// Derives the working key for one lease frame.
+///
+/// This is the "not one byte off" rule in code: the key is
+///
+/// ```text
+/// HKDF-ish HMAC(session_key, identity || frame_body)
+/// ```
+///
+/// so the value depends on every byte of the frame *and* on the identity of
+/// the session that produced it. Two consequences matter:
+///
+/// - A single flipped bit anywhere yields an unrelated 32-byte key, not a
+///   slightly wrong one.
+/// - A replayed frame from a previous guardian incarnation, or from a
+///   different target process, yields an unrelated key even if its HMAC over
+///   the frame alone would verify.
+pub fn derive_working_key(
+    session_key: &[u8; 32],
+    identity: &SessionIdentity,
+    frame: &LeaseFrame,
+) -> [u8; 32] {
+    let mut msg = [0u8; 72];
+    msg[0..40].copy_from_slice(&identity.encode());
+    msg[40..72].copy_from_slice(&frame.body());
+    hmac_sha256(session_key, &msg)
+}
+
+/// Result of checking the guardian: either a usable working key or garbage.
+///
+/// The `Err` variant deliberately still carries 32 bytes ([`DEGRADED_SEED`]
+/// mixed with the failure reason) so that call sites cannot accidentally
+/// `unwrap_or_default()` their way back to a working key.
+pub type GuardedKey = Result<[u8; 32], [u8; 32]>;
+
+/// Turns a validation outcome into a working key.
+pub fn guarded_key(
+    session_key: &[u8; 32],
+    identity: &SessionIdentity,
+    outcome: Result<LeaseFrame, LeaseError>,
+) -> GuardedKey {
+    match outcome {
+        Ok(frame) => Ok(derive_working_key(session_key, identity, &frame)),
+        Err(e) => {
+            // Mix the reason into the garbage so the degraded value differs per
+            // failure mode, while remaining useless.
+            let mut msg = [0u8; 41];
+            msg[0..32].copy_from_slice(&DEGRADED_SEED);
+            msg[32] = match e {
+                LeaseError::Empty => 1,
+                LeaseError::Torn => 2,
+                LeaseError::Forged => 3,
+                LeaseError::Stale => 4,
+                LeaseError::Rollback => 5,
+                LeaseError::Degraded(_) => 6,
+            };
+            Err(hmac_sha256(session_key, &msg))
+        }
+    }
+}
+
+/// Stateful freshness/replay checker held by the monitored process.#[derive(Clone, Debug)]
 pub struct LeaseValidator {
     max_age: u64,
     last_tick: Option<u64>,
@@ -216,6 +313,83 @@ impl LeaseValidator {
 }
 
 // ============================================================================
+// Legitimate-debugger registry
+// ============================================================================
+
+/// Remembers the one debugger this process is *supposed* to have: its guardian.
+///
+/// # Why this is not just a boolean
+///
+/// The obvious implementation -- a global `IS_GUARDED: AtomicBool` -- is a
+/// single byte an attacker flips to silence every debug-port sensor. Instead
+/// the exemption stores the guardian's pid *and* creation timestamp, and the
+/// check re-reads the live process table entry for that pid: if the pid now
+/// belongs to a different process (recycled), the creation time will not
+/// match and the exemption does not apply.
+///
+/// # What it still is not
+///
+/// An attacker who controls this process can pass the same check by starting
+/// their own process and claiming it. That is why the exemption only suppresses
+/// the *debug-port* signal in Guarded mode: the cryptographic dependency on the
+/// lease ([`derive_working_key`]) is what actually protects secrets.
+pub mod legit_guardian {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static GUARDIAN_PID: AtomicU64 = AtomicU64::new(0);
+    static GUARDIAN_CREATED: AtomicU64 = AtomicU64::new(0);
+
+    /// Records the guardian identity. Called once, by the monitored process.
+    pub fn install(pid: u64, created: u64) {
+        GUARDIAN_CREATED.store(created, Ordering::SeqCst);
+        GUARDIAN_PID.store(pid, Ordering::SeqCst);
+    }
+
+    /// Clears the exemption (used by tests).
+    pub fn clear() {
+        GUARDIAN_PID.store(0, Ordering::SeqCst);
+        GUARDIAN_CREATED.store(0, Ordering::SeqCst);
+    }
+
+    /// The recorded guardian, if any.
+    pub fn recorded() -> Option<(u64, u64)> {
+        let pid = GUARDIAN_PID.load(Ordering::SeqCst);
+        if pid == 0 {
+            return None;
+        }
+        Some((pid, GUARDIAN_CREATED.load(Ordering::SeqCst)))
+    }
+
+    /// Whether a debugger currently attached to us is our guardian.
+    ///
+    /// Verifies the recorded pid still refers to the *same* process by
+    /// comparing creation times, so a recycled pid is rejected.
+    #[cfg(target_os = "windows")]
+    pub fn is_legitimate_debugger() -> bool {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION};
+        let Some((pid, created)) = recorded() else {
+            return false;
+        };
+        // SAFETY: opening a pid with query rights; failure is handled below.
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid as u32) })
+        else {
+            return false;
+        };
+        let actual = super::win::process_created(handle);
+        // SAFETY: `handle` was opened above and is closed exactly once here.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+        }
+        actual != 0 && actual == created
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn is_legitimate_debugger() -> bool {
+        recorded().is_some()
+    }
+}
+
+// ============================================================================
 // Windows plumbing
 // ============================================================================
 
@@ -244,6 +418,7 @@ mod win {
         MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
     };
     use windows::Win32::System::Pipes::CreatePipe;
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcessId,
         InitializeProcThreadAttributeList, OpenProcess, UpdateProcThreadAttribute,
@@ -279,6 +454,43 @@ mod win {
         t
     }
 
+    /// Wall-clock time in 100ns since 1601, used only for identity binding.
+    pub fn filetime_now() -> u64 {
+        // SAFETY: no preconditions; the call returns a value type.
+        let ft = unsafe { GetSystemTimeAsFileTime() };
+        ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
+    }
+
+    /// Identifies the current boot.
+    ///
+    /// `QueryUnbiasedInterruptTime` is measured from boot, so subtracting it
+    /// from wall-clock time yields a stable per-boot constant. A lease minted
+    /// before a reboot therefore cannot validate after one.
+    fn boot_id() -> u64 {
+        filetime_now().wrapping_sub(unbiased_now())
+    }
+
+    /// Creation time of the current process, in 100ns since 1601.
+    ///
+    /// PID alone is forgeable by starting a process with a recycled pid; the
+    /// creation time is not.
+    pub(super) fn process_created(handle: HANDLE) -> u64 {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::GetProcessTimes;
+        let (mut c, mut e, mut k, mut u) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        // SAFETY: all four out-pointers are valid; `handle` has query rights.
+        let ok = unsafe { GetProcessTimes(handle, &mut c, &mut e, &mut k, &mut u) };
+        if ok.is_err() {
+            return 0;
+        }
+        ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64
+    }
+
     /// Per-run HMAC key: hardware entropy mixed with the process id and a
     /// stack address, so two runs never share a key.
     fn derive_run_key() -> [u8; 32] {
@@ -295,6 +507,8 @@ mod win {
     }
 
     const ARG_ROLE: &str = "--fdbg-guardian";
+    /// Present when the guardian should own the target's debug port.
+    const ARG_GUARDED: &str = "--fdbg-guarded";
 
     /// Whether this process was launched as a guardian.
     ///
@@ -325,6 +539,50 @@ mod win {
         let pipe = args.get(idx + 3)?.parse().ok()?;
         let generation = args.get(idx + 4).and_then(|g| g.parse().ok()).unwrap_or(1);
         Some((map, target, pipe, generation))
+    }
+
+    /// Drains debug events for the attached target.
+    ///
+    /// A debugger that stops calling `ContinueDebugEvent` freezes the target,
+    /// so this must run on its own thread from attach until detach.
+    fn debug_event_pump() {
+        use windows::Win32::Foundation::{DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED};
+        use windows::Win32::System::Diagnostics::Debug::{
+            ContinueDebugEvent, WaitForDebugEvent, DEBUG_EVENT, EXCEPTION_DEBUG_EVENT,
+            EXIT_PROCESS_DEBUG_EVENT,
+        };
+
+        // The very first breakpoint is the attach notification, not a program
+        // exception: the target has no handler for it, so passing it through
+        // (`DBG_EXCEPTION_NOT_HANDLED`) would terminate the target. Every later
+        // exception is passed through so the target's own VEH still runs.
+        let mut seen_initial_breakpoint = false;
+        loop {
+            let mut event: DEBUG_EVENT = unsafe { std::mem::zeroed() };
+            if unsafe { WaitForDebugEvent(&mut event, u32::MAX) }.is_err() {
+                return;
+            }
+            let status = if event.dwDebugEventCode == EXCEPTION_DEBUG_EVENT {
+                let code = unsafe { event.u.Exception.ExceptionRecord.ExceptionCode };
+                let is_breakpoint = code == windows::Win32::Foundation::EXCEPTION_BREAKPOINT;
+                if is_breakpoint && !seen_initial_breakpoint {
+                    seen_initial_breakpoint = true;
+                    DBG_CONTINUE
+                } else {
+                    DBG_EXCEPTION_NOT_HANDLED
+                }
+            } else {
+                DBG_CONTINUE
+            };
+            let exiting = event.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT;
+            // SAFETY: the event we just received is the one being continued.
+            unsafe {
+                let _ = ContinueDebugEvent(event.dwProcessId, event.dwThreadId, status);
+            }
+            if exiting {
+                return;
+            }
+        }
     }
 
     fn guardian_loop() {
@@ -363,6 +621,8 @@ mod win {
             return;
         }
         let target = HANDLE(target_raw as isize);
+
+        let guarded = std::env::args().any(|a| a == ARG_GUARDED);
 
         let mut seq: u64 = 0;
         loop {
@@ -418,11 +678,47 @@ mod win {
                 std::ptr::copy_nonoverlapping(encoded.as_ptr(), base, FRAME_SIZE);
             }
 
+            // Attach only after the first lease is published: attaching freezes
+            // the target, so it must never be waiting on a lease we have not
+            // written yet.
+            if guarded && seq == 2 {
+                attach_guarded(target);
+            }
+
             if !alive {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(LEASE_PERIOD_MS));
         }
+    }
+
+    /// Takes the target's debug port and arms kill-on-exit.
+    ///
+    /// This is the one enforcement an attacker cannot patch out of user mode:
+    /// with `DebugSetProcessKillOnExit(TRUE)` the kernel terminates the target
+    /// when this guardian exits, however it exits.
+    ///
+    /// Attach and the event loop must run on the *same* thread: Windows
+    /// delivers debug events only to the thread that called
+    /// `DebugActiveProcess`. Attaching here and waiting elsewhere leaves the
+    /// target frozen forever, so the whole sequence lives in the worker.
+    fn attach_guarded(target: HANDLE) {
+        use windows::Win32::System::Threading::GetProcessId;
+        // SAFETY: `target` is an inherited handle with query rights.
+        let target_pid = unsafe { GetProcessId(target) };
+        std::thread::spawn(move || {
+            use windows::Win32::System::Diagnostics::Debug::{
+                DebugActiveProcess, DebugSetProcessKillOnExit,
+            };
+            // SAFETY: attaching to the target we were handed; failure is
+            // non-fatal and simply downgrades us to MonitorOnly.
+            unsafe {
+                if DebugActiveProcess(target_pid).is_ok() {
+                    let _ = DebugSetProcessKillOnExit(windows::Win32::Foundation::TRUE);
+                    debug_event_pump();
+                }
+            }
+        });
     }
 
     /// What the parent sees when it checks the lease.
@@ -441,6 +737,11 @@ mod win {
         key: [u8; 32],
         validator: LeaseValidator,
         generation: u64,
+        guardian_pid: u64,
+        guardian_created: u64,
+        target_pid: u64,
+        boot_id: u64,
+        target_created: u64,
     }
 
     // The raw HANDLEs and mapping pointer are owned by this struct and only
@@ -459,12 +760,37 @@ mod win {
             Self::spawn_with_exe(&exe)
         }
 
+        /// Spawns a guardian that owns this process's debug port (Guarded mode).
+        ///
+        /// This is the strongest enforcement available in user mode: while the
+        /// guardian lives, no other debugger can attach; and because the
+        /// guardian sets `DebugSetProcessKillOnExit`, the kernel terminates
+        /// this process when the guardian dies. An attacker who kills the
+        /// watchdog therefore kills the application.
+        ///
+        /// The cost is that this process *is* being debugged, so
+        /// [`crate::protector::anti_debug`] sensors will report a debug port
+        /// until the guardian is recognized as legitimate.
+        pub fn spawn_guarded() -> Option<Self> {
+            let exe = std::env::current_exe().ok()?;
+            Self::spawn_inner(&exe, true)
+        }
+
+        /// [`Self::spawn_guarded`] against an explicit guardian executable.
+        pub fn spawn_guarded_with_exe(exe: &std::path::Path) -> Option<Self> {
+            Self::spawn_inner(exe, true)
+        }
+
         /// [`Self::spawn`] against an explicit guardian executable.
         ///
         /// Exposed so the verification suite can drive the real plumbing
         /// (inherited handles, key pipe, process lifetime) with a helper
         /// binary instead of the production entry point.
         pub fn spawn_with_exe(exe: &std::path::Path) -> Option<Self> {
+            Self::spawn_inner(exe, false)
+        }
+
+        fn spawn_inner(exe: &std::path::Path, guarded: bool) -> Option<Self> {
             // SAFETY: standard Win32 object creation; handles are checked below.
             unsafe {
                 let sa = SECURITY_ATTRIBUTES {
@@ -538,13 +864,19 @@ mod win {
                 );
 
                 let generation = 1u64;
+                let guarded_arg = if guarded {
+                    format!(" {ARG_GUARDED}")
+                } else {
+                    String::new()
+                };
                 let mut cmdline: Vec<u16> = format!(
-                    "\"{}\" {ARG_ROLE} {} {} {} {}",
+                    "\"{}\" {ARG_ROLE} {} {} {} {}{}",
                     exe.display(),
                     map.0 as usize,
                     target.0 as usize,
                     key_read.0 as usize,
-                    generation
+                    generation,
+                    guarded_arg
                 )
                 .encode_utf16()
                 .chain(std::iter::once(0))
@@ -595,6 +927,11 @@ mod win {
                     key,
                     validator: LeaseValidator::default(),
                     generation,
+                    guardian_pid: pi.dwProcessId as u64,
+                    guardian_created: process_created(pi.hProcess),
+                    target_pid: pid as u64,
+                    boot_id: boot_id(),
+                    target_created: process_created(target),
                 })
             }
         }
@@ -619,6 +956,49 @@ mod win {
 
         /// Reads and validates the current lease.
         pub fn check(&mut self) -> Result<GuardianStatus, LeaseError> {
+            let frame = self.read_frame()?;
+            Ok(GuardianStatus {
+                quiet: frame.status & (STATUS_DEBUG_PORT | STATUS_HW_BREAKPOINT) == 0,
+                generation: frame.generation,
+            })
+        }
+
+        /// Reads, validates and *binds* the current lease into a working key.
+        ///
+        /// This is the real dependency: the returned key is an HMAC over the
+        /// session identity and every byte of the frame. If the guardian is
+        /// dead, the frame is stale, or any byte was altered, the `Err`
+        /// variant carries unrelated garbage -- there is no path that falls
+        /// back to the previous key.
+        pub fn working_key(&mut self) -> GuardedKey {
+            let identity = self.identity();
+            let outcome = self.read_frame();
+            guarded_key(&self.key, &identity, outcome)
+        }
+
+        /// The session identity folded into every working key.
+        pub fn identity(&self) -> SessionIdentity {
+            SessionIdentity {
+                guardian_pid: self.guardian_pid,
+                target_pid: self.target_pid,
+                boot_id: self.boot_id,
+                target_created: self.target_created,
+                generation: self.generation,
+            }
+        }
+
+        /// Registers this guardian as the legitimate debugger of this process.
+        ///
+        /// In Guarded mode the process *is* being debugged -- by its own
+        /// guardian -- so the anti-debug sensors would otherwise flag it. The
+        /// exemption is keyed on the guardian's pid *and* its creation time,
+        /// both re-read from the kernel at check time: an attacker who tries to
+        /// reuse this path has to occupy both values, which pid recycling alone
+        /// does not give them.
+        pub fn register_as_legitimate_debugger(&self) {
+            legit_guardian::install(self.guardian_pid, self.guardian_created);
+        }
+        fn read_frame(&mut self) -> Result<LeaseFrame, LeaseError> {
             if !self.guardian_alive() {
                 return Err(LeaseError::Stale);
             }
@@ -633,10 +1013,7 @@ mod win {
             }
             let frame = decode_frame(&bytes, &self.key)?;
             self.validator.validate(frame, unbiased_now())?;
-            Ok(GuardianStatus {
-                quiet: frame.status & (STATUS_DEBUG_PORT | STATUS_HW_BREAKPOINT) == 0,
-                generation: frame.generation,
-            })
+            Ok(frame)
         }
     }
 
