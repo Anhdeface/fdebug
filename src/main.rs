@@ -7,6 +7,10 @@ use fuckDebug::protector::{
 /// Entry point - demonstrates non-invertible capability verification,
 /// authenticated payload sealing, and opt-in environment assessment.
 fn main() {
+    // Must be first: the guardian is a re-execution of this binary, and it
+    // exits here before any application code (or a second guardian) runs.
+    fuckDebug::protector::guardian_entry();
+
     #[cfg(debug_assertions)]
     std::panic::set_hook(Box::new(|info| {
         if let Ok(mut file) = std::fs::File::create("crash.log") {

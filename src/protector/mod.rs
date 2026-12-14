@@ -40,8 +40,8 @@ pub mod watchdog;
 /// Guardian watchdog surface: out-of-process liveness witness.
 #[cfg(target_os = "windows")]
 pub use watchdog::{
-    guardian_requested, run_guardian_if_requested, spawn_guardian, GuardianLink, GuardianStatus,
-    LeaseError, LeaseFrame, LeaseValidator,
+    guardian_entry, guardian_requested, run_guardian_if_requested, spawn_guardian, GuardianLink,
+    GuardianSession, GuardianStatus, LeaseError, LeaseFrame, LeaseValidator, ProtectionLevel,
 };
 
 /// Key-binding surface: the guardian lease is folded into every working key.
@@ -110,9 +110,8 @@ pub mod prelude {
     };
     #[cfg(target_os = "windows")]
     pub use super::{
-        encode_bytecode, get_detection_details, get_suspicion_score, spawn_guardian, vm_execute,
-        vm_execute_committed, DetectionDetails, GuardianLink, GuardianStatus, LeaseError,
-        LeaseFrame, LeaseValidator, VmOp,
+        encode_bytecode, get_detection_details, get_suspicion_score, guardian_entry, vm_execute,
+        vm_execute_committed, DetectionDetails, GuardianSession, ProtectionLevel, VmOp,
     };
 }
 
@@ -749,6 +748,39 @@ impl Protector {
             return None;
         }
         GuardianLink::spawn_guarded().or_else(GuardianLink::spawn)
+    }
+
+    /// Starts a guardian and returns the session that owns it.
+    ///
+    /// This is the recommended entry point: it attaches the strongest
+    /// available protection, registers the guardian as the legitimate
+    /// debugger, and reports what was *actually* achieved rather than what was
+    /// requested. It never fails, so callers have no error path to get wrong.
+    ///
+    /// ```ignore
+    /// let mut session = Protector::new(seed).guard();
+    /// let key = session.working_key();
+    /// ```
+    pub fn guard(&self) -> GuardianSession {
+        GuardianSession::attach()
+    }
+
+    /// Runs `body` under the strongest protection available, with the leased
+    /// working key handed to it.
+    ///
+    /// The guardian lives exactly as long as `body` runs, so a process cannot
+    /// accidentally keep running after its watchdog is gone. In Guarded mode
+    /// the kernel enforces that even if `body` ignores the key.
+    ///
+    /// Call [`guardian_entry`] first in `main`: the guardian is a re-execution
+    /// of this same binary, and it must return before any application code
+    /// runs.
+    pub fn protected_main<F, R>(&self, body: F) -> R
+    where
+        F: FnOnce(&mut GuardianSession) -> R,
+    {
+        let mut session = self.guard();
+        body(&mut session)
     }
 
     pub fn assess_environment(&self) -> EnvironmentAssessment {

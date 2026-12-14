@@ -395,7 +395,8 @@ pub mod legit_guardian {
 
 #[cfg(target_os = "windows")]
 pub use win::{
-    guardian_requested, run_guardian_if_requested, unbiased_now, GuardianLink, GuardianStatus,
+    guardian_requested, run_guardian_if_requested, self_has_debug_port, unbiased_now, GuardianLink,
+    GuardianSession, GuardianStatus, ProtectionLevel,
 };
 
 /// Convenience alias for [`GuardianLink::spawn`].
@@ -403,6 +404,30 @@ pub use win::{
 pub fn spawn_guardian() -> Option<GuardianLink> {
     GuardianLink::spawn()
 }
+
+/// Must be the first thing `main` does.
+///
+/// The guardian is a re-execution of the same binary with a role argument, so
+/// without this call a spawned guardian would run the application a second
+/// time (and spawn its own guardian, recursively). When this process *is* the
+/// guardian, the guardian loop runs to completion and the process exits here.
+///
+/// ```ignore
+/// fn main() {
+///     fuckDebug::protector::guardian_entry();
+///     // ... application
+/// }
+/// ```
+#[cfg(target_os = "windows")]
+pub fn guardian_entry() {
+    if run_guardian_if_requested() {
+        std::process::exit(0);
+    }
+}
+
+/// No-op where the guardian is unavailable.
+#[cfg(not(target_os = "windows"))]
+pub fn guardian_entry() {}
 
 #[cfg(target_os = "windows")]
 mod win {
@@ -443,6 +468,30 @@ mod win {
     const PROCESS_DEBUG_PORT: u32 = 7;
     /// `ProcessDebugObjectHandle`.
     const PROCESS_DEBUG_OBJECT: u32 = 30;
+
+    /// Whether this process currently has a populated debug port.
+    ///
+    /// Used to report the *actual* protection level rather than the requested
+    /// one: in Guarded mode the guardian's attach is asynchronous, so claiming
+    /// "guarded" before verifying would be exactly the kind of silent
+    /// overstatement this API is meant to remove.
+    pub fn self_has_debug_port() -> bool {
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut port: usize = 0;
+        let mut ret = 0u32;
+        // SAFETY: pseudo-handle is always valid; the out-buffer is sized for
+        // this information class.
+        let st = unsafe {
+            NtQueryInformationProcess(
+                GetCurrentProcess(),
+                PROCESS_DEBUG_PORT,
+                &mut port as *mut usize as *mut c_void,
+                std::mem::size_of::<usize>() as u32,
+                &mut ret,
+            )
+        };
+        st >= 0 && port != 0
+    }
 
     /// Monotonic 100ns clock that does not advance while the machine sleeps.
     pub fn unbiased_now() -> u64 {
@@ -726,6 +775,137 @@ mod win {
     pub struct GuardianStatus {
         pub quiet: bool,
         pub generation: u64,
+    }
+
+    /// How strongly a process is currently protected.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ProtectionLevel {
+        /// A guardian owns the debug port: attach is blocked and the kernel
+        /// kills this process if the guardian dies.
+        Guarded,
+        /// A guardian witnesses this process but does not hold its debug port.
+        Monitored,
+        /// No guardian: CI, a safe development environment, or a platform
+        /// refusal. Protection is knowingly reduced, never silently assumed.
+        Unwitnessed,
+    }
+
+    /// Owns the guardian and hands out the lease-bound working key.
+    ///
+    /// This is the ergonomic surface: it is impossible to forget to register
+    /// the guardian as a legitimate debugger, or to check the lease before
+    /// deriving a key, because the type does both.
+    pub struct GuardianSession {
+        link: Option<GuardianLink>,
+        level: ProtectionLevel,
+        /// Process-local key used only when [`ProtectionLevel::Unwitnessed`],
+        /// so CI and unit tests still function without pretending to be
+        /// protected.
+        local_key: [u8; 32],
+    }
+
+    impl GuardianSession {
+        /// Attaches a guardian if the environment warrants one.
+        ///
+        /// Never fails: in CI, in a safe development environment, or when the
+        /// platform refuses, the session is simply [`ProtectionLevel::Unwitnessed`].
+        pub fn attach() -> Self {
+            // Per-session nonce: `derive_run_key` is deterministic within a
+            // process, so without this two independent sessions would share a
+            // key and one could decode the other's data.
+            let local_key = {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                let n = NEXT.fetch_add(1, Ordering::SeqCst);
+                let mut material = [0u8; 40];
+                material[0..32].copy_from_slice(&derive_run_key());
+                material[32..40].copy_from_slice(&n.to_le_bytes());
+                crate::protector::verification::sha256(&material)
+            };
+            if guardian_requested() || is_ci_or_dev() {
+                return Self {
+                    link: None,
+                    level: ProtectionLevel::Unwitnessed,
+                    local_key,
+                };
+            }
+            if let Some(link) = GuardianLink::spawn_guarded() {
+                link.register_as_legitimate_debugger();
+                let level = if wait_for_debug_port(std::time::Duration::from_millis(500)) {
+                    ProtectionLevel::Guarded
+                } else {
+                    // The guardian runs but never took the port: report what is
+                    // true, not what was asked for.
+                    ProtectionLevel::Monitored
+                };
+                return Self {
+                    link: Some(link),
+                    level,
+                    local_key,
+                };
+            }
+            if let Some(link) = GuardianLink::spawn() {
+                link.register_as_legitimate_debugger();
+                return Self {
+                    link: Some(link),
+                    level: ProtectionLevel::Monitored,
+                    local_key,
+                };
+            }
+            Self {
+                link: None,
+                level: ProtectionLevel::Unwitnessed,
+                local_key,
+            }
+        }
+
+        pub fn level(&self) -> ProtectionLevel {
+            self.level
+        }
+
+        /// The key to encrypt/decrypt with.
+        ///
+        /// While witnessed this is an HMAC over the session identity and the
+        /// live lease, so it changes if the guardian dies. When unwitnessed
+        /// (CI/dev only) it is a process-local secret, which keeps tests
+        /// working without pretending a guardian exists.
+        pub fn working_key(&mut self) -> GuardedKey {
+            match self.link.as_mut() {
+                Some(link) => link.working_key(),
+                None => Ok(self.local_key),
+            }
+        }
+
+        /// Whether the guardian is alive and reporting a clean lease.
+        pub fn check(&mut self) -> Result<GuardianStatus, LeaseError> {
+            match self.link.as_mut() {
+                Some(link) => link.check(),
+                None => Err(LeaseError::Empty),
+            }
+        }
+
+        /// The underlying link, for callers that need to terminate or inspect
+        /// the guardian.
+        pub fn link(&mut self) -> Option<&mut GuardianLink> {
+            self.link.as_mut()
+        }
+    }
+
+    fn is_ci_or_dev() -> bool {
+        crate::protector::is_ci_environment()
+            || crate::protector::anti_debug::is_safe_development_environment()
+    }
+
+    /// Polls until this process has a debug port, or the budget elapses.
+    fn wait_for_debug_port(budget: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + budget;
+        while std::time::Instant::now() < deadline {
+            if self_has_debug_port() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        self_has_debug_port()
     }
 
     /// Parent-side handle to the guardian and its lease.
