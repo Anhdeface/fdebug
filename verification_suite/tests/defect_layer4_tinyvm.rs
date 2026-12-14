@@ -1,4 +1,4 @@
-﻿#![allow(unused_imports, dead_code)]
+#![allow(unused_imports, dead_code)]
 
 //! # Defect Layer 4 (TinyVM 2.0) Verification Suite
 //!
@@ -35,10 +35,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use verification_suite::protector::tiny_vm::{
-    commit_step, compute_path_commitment, vm_execute_committed,
+    anti_trace_mutate_key, diffuse_token, is_anti_trace_heartbeat_active,
 };
 use verification_suite::protector::tiny_vm::{
-    anti_trace_mutate_key, diffuse_token, is_anti_trace_heartbeat_active,
+    commit_step, compute_path_commitment, vm_execute_committed,
 };
 use verification_suite::protector::{
     encode_bytecode, global_state, pe_integrity, vm_execute, VmOp,

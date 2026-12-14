@@ -48,7 +48,27 @@ struct ShardTable {
     base_address: usize,
     text_rva: u32,
     text_size: u32,
+    /// Snapshot of the `.text` shards taken from live memory at init.
     hashes: Vec<u32>,
+    /// Hashes of the shards as they appear in the **on-disk** image.
+    ///
+    /// `hashes` is a snapshot of mutable memory taken at init, so an attacker
+    /// who patches memory before the snapshot is adopted as "clean". These
+    /// values come from a different artifact (the file), so a memory-only patch
+    /// cannot satisfy both. If the two disagree at init, init fails closed.
+    disk_hashes: Vec<u32>,
+    /// Whether the on-disk reference could be obtained. False means the check
+    /// is unavailable and callers must treat integrity as failed.
+    disk_reference_valid: bool,
+    /// `.text` `PointerToRawData` / `SizeOfRawData`, needed to re-read the file
+    /// at verification time.
+    text_raw_ptr: u32,
+    text_raw_size: u32,
+    /// Every other read-only, file-backed section (`.rdata`, `.pdata`,
+    /// `.reloc`, ...). `.text` alone is not enough: the constants an attacker
+    /// wants to change (`expected_digest`, `salt`, `iterations`) live in
+    /// `.rdata`, so patching code is optional for them.
+    regions: Vec<Region>,
 }
 
 /// Global immutable table of reference hashes calculated at startup
@@ -61,6 +81,43 @@ static SHARD_TABLE: OnceLock<ShardTable> = OnceLock::new();
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> *mut u8;
+}
+
+/// Reads a whole file into memory. Used to obtain the on-disk `.text` bytes,
+/// which are an artifact independent of the running image's mutable memory.
+fn read_whole_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    std::fs::read(path).ok()
+}
+
+/// Computes per-shard FNV-1a hashes over the on-disk `.text` raw bytes.
+///
+/// Returns `None` if the file cannot be read or the raw range is out of bounds,
+/// so callers can fail closed instead of silently trusting memory.
+fn disk_shard_hashes(raw_ptr: u32, raw_size: u32, text_size: u32) -> Option<Vec<u32>> {
+    let exe = std::env::current_exe().ok()?;
+    let file = read_whole_file(&exe)?;
+    let start = raw_ptr as usize;
+    let end = start.checked_add(raw_size as usize)?;
+    if end > file.len() {
+        return None;
+    }
+    let raw = &file[start..end];
+
+    let num_shards = (text_size as usize).div_ceil(SHARD_SIZE);
+    let mut out = Vec::with_capacity(num_shards);
+    for i in 0..num_shards {
+        let offset = i * SHARD_SIZE;
+        let remaining = text_size as usize - offset;
+        let chunk = std::cmp::min(remaining, SHARD_SIZE);
+        // Bytes beyond SizeOfRawData are zero-filled by the loader.
+        let mut buf = vec![0u8; chunk];
+        if offset < raw.len() {
+            let avail = std::cmp::min(chunk, raw.len() - offset);
+            buf[..avail].copy_from_slice(&raw[offset..offset + avail]);
+        }
+        out.push(fnv1a_hash(&buf));
+    }
+    Some(out)
 }
 
 // ============================================================================
@@ -110,7 +167,36 @@ struct IMAGE_SECTION_HEADER {
     virtual_address: u32,
     size_of_raw_data: u32,
     pointer_to_raw_data: u32,
-    _res: [u8; 16],
+    _relocs: [u8; 12],
+    characteristics: u32,
+}
+
+/// `IMAGE_SCN_MEM_WRITE`: the loader/program may legitimately modify the
+/// section at runtime, so it cannot be integrity-checked.
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+/// A read-only, file-backed region whose contents must never change.
+struct Region {
+    va: u32,
+    size: u32,
+    raw_ptr: u32,
+    raw_size: u32,
+    /// Shard hashes of live memory at init.
+    mem: Vec<u32>,
+    /// Shard hashes of the on-disk image at init.
+    disk: Vec<u32>,
+}
+
+/// Computes per-shard FNV-1a hashes over `size` bytes, reading via `get`.
+fn shard_hashes(size: u32, get: impl Fn(usize, usize) -> u32) -> Vec<u32> {
+    let num_shards = (size as usize).div_ceil(SHARD_SIZE);
+    let mut out = Vec::with_capacity(num_shards);
+    for i in 0..num_shards {
+        let offset = i * SHARD_SIZE;
+        let remaining = size as usize - offset;
+        out.push(get(offset, std::cmp::min(remaining, SHARD_SIZE)));
+    }
+    out
 }
 
 // ============================================================================
@@ -264,6 +350,8 @@ pub unsafe fn init_shard_table() -> bool {
     // 5. Find .text Section
     let mut text_rva = 0u32;
     let mut text_size = 0u32;
+    let mut text_raw_ptr = 0u32;
+    let mut text_raw_size = 0u32;
 
     for i in 0..num_sections {
         let sec = &*sections.add(i as usize);
@@ -273,7 +361,16 @@ pub unsafe fn init_shard_table() -> bool {
             && sec.virtual_address.checked_add(sec.virtual_size).is_some()
         {
             text_rva = sec.virtual_address;
-            text_size = sec.virtual_size;
+            // The loader maps up to `SizeOfRawData`, and the section carries
+            // IMAGE_SCN_MEM_EXECUTE, so [VirtualSize, SizeOfRawData) is
+            // executable memory. Hashing only `VirtualSize` would leave an
+            // unmonitored code cave: cover the whole mapped extent.
+            text_size = sec.virtual_size.max(sec.size_of_raw_data);
+            text_raw_ptr = sec.pointer_to_raw_data;
+            text_raw_size = sec.size_of_raw_data;
+            if sec.virtual_address.checked_add(text_size).is_none() {
+                return false;
+            }
             break;
         }
     }
@@ -282,7 +379,7 @@ pub unsafe fn init_shard_table() -> bool {
         return false;
     }
 
-    // 6. Calculate Hashes for each Shard
+    // 6. Calculate Hashes for each Shard (from live memory)
     let text_ptr = base.add(text_rva as usize);
     let mut hashes = Vec::new();
     let num_shards = (text_size as usize).div_ceil(SHARD_SIZE);
@@ -298,12 +395,107 @@ pub unsafe fn init_shard_table() -> bool {
         hashes.push(fnv1a_hash(chunk_slice));
     }
 
+    // 7. Read the on-disk image once: it is the reference for every region.
+    let exe_path = std::env::current_exe().ok();
+    let file_bytes = exe_path.as_ref().and_then(|p| read_whole_file(p));
+
+    // 8. Generic read-only region collection.
+    //
+    // `.text` is hashed above, but the constants an attacker actually wants to
+    // flip (`expected_digest`, `salt`, `iterations`, `integrity_bound`) are
+    // static data in `.rdata`. Patching code is therefore optional for them. Every
+    // read-only, file-backed section is snapshotted here as well. Writable
+    // sections are skipped: the loader and the program legitimately modify them,
+    // so a reference snapshot would produce false positives.
+    let mut regions: Vec<Region> = Vec::new();
+    for i in 0..num_sections {
+        let sec = &*sections.add(i as usize);
+        if sec.characteristics & IMAGE_SCN_MEM_WRITE != 0 {
+            continue;
+        }
+        if sec.virtual_address == 0 || sec.virtual_size == 0 || sec.size_of_raw_data == 0 {
+            continue;
+        }
+        // `.text` is handled separately (with its own bounded logic above).
+        if sec.name.get(..5) == Some(b".text".as_slice()) {
+            continue;
+        }
+        let Some(size) = sec.virtual_address.checked_add(sec.virtual_size) else {
+            continue;
+        };
+        let _ = size;
+        let size = sec.virtual_size;
+        let va = sec.virtual_address;
+        let raw_ptr = sec.pointer_to_raw_data;
+        let raw_size = sec.size_of_raw_data;
+
+        let region_base = base.add(va as usize);
+        let mem = shard_hashes(size, |offset, chunk| unsafe {
+            let slice = std::slice::from_raw_parts(region_base.add(offset), chunk);
+            fnv1a_hash(slice)
+        });
+
+        let Some(file) = file_bytes.as_ref() else {
+            POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
+            return false;
+        };
+        let start = raw_ptr as usize;
+        let end = start.saturating_add(raw_size as usize);
+        if end > file.len() {
+            POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
+            return false;
+        }
+        let disk = shard_hashes(size, |offset, chunk| {
+            let mut buf = vec![0u8; chunk];
+            if start + offset < end {
+                let avail = chunk.min(end - (start + offset));
+                buf[..avail].copy_from_slice(&file[start + offset..start + offset + avail]);
+            }
+            fnv1a_hash(&buf)
+        });
+
+        regions.push(Region {
+            va,
+            size,
+            raw_ptr,
+            raw_size,
+            mem,
+            disk,
+        });
+    }
+
+    // 9. Independent on-disk reference for `.text`.
+    //
+    // `hashes` above is a snapshot of mutable memory: an attacker who patches
+    // `.text` before this point is adopted as the reference state, and every
+    // later check agrees with itself. The file on disk is a different artifact,
+    // so cross-checking the two at init closes that ordering window for any
+    // memory-only patch. If the reference cannot be obtained we fail closed
+    // rather than trusting memory alone.
+    let disk_hashes = match disk_shard_hashes(text_raw_ptr, text_raw_size, text_size) {
+        Some(h) => h,
+        None => {
+            POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
+            return false;
+        }
+    };
+    if disk_hashes.len() != hashes.len() || disk_hashes != hashes {
+        // Memory disagrees with the file it was loaded from: tampered image.
+        POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
+        return false;
+    }
+
     SHARD_TABLE
         .set(ShardTable {
             base_address: base as usize,
             text_rva,
             text_size,
             hashes,
+            disk_hashes,
+            disk_reference_valid: true,
+            text_raw_ptr,
+            text_raw_size,
+            regions,
         })
         .ok();
 
@@ -512,8 +704,28 @@ pub fn verify_all_shards_integrity() -> Option<u64> {
     if table.hashes.is_empty() || table.text_size == 0 {
         return None;
     }
+    // Fail closed when the independent on-disk reference is unavailable: an
+    // integrity check that silently degrades to "trust memory" is worse than
+    // no check at all, because it reports success while proving nothing.
+    if !table.disk_reference_valid || table.disk_hashes.len() != table.hashes.len() {
+        POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
+        return None;
+    }
 
     let text_start = table.base_address.checked_add(table.text_rva as usize)?;
+
+    // Re-read the on-disk image at verification time. The cached disk hashes
+    // only prove the file was consistent at init; this catches an attacker who
+    // rewrites the file afterwards. Recomputed once, not per shard.
+    let fresh_disk =
+        match disk_shard_hashes(table.text_raw_ptr, table.text_raw_size, table.text_size) {
+            Some(h) => h,
+            None => {
+                POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
+                return None;
+            }
+        };
+
     let mut folded = 0x517C_C1B7_2722_0A95u64 ^ (table.hashes.len() as u64);
 
     for (shard_idx, &reference_hash) in table.hashes.iter().enumerate() {
@@ -524,7 +736,18 @@ pub fn verify_all_shards_integrity() -> Option<u64> {
             let slice = std::slice::from_raw_parts((text_start + offset) as *const u8, chunk_size);
             fnv1a_hash(slice)
         };
-        if current_hash != reference_hash {
+        // A shard is clean only if it matches ALL references: the init-time
+        // memory snapshot, the init-time disk image, and the disk image as it
+        // is right now. The snapshot alone is self-referential (it can encode
+        // a pre-init patch); the disk references alone would not catch
+        // post-init memory patches. Requiring all three means a patch has to be
+        // applied consistently to three views of the image.
+        let disk_at_init = table.disk_hashes.get(shard_idx).copied();
+        let disk_now = fresh_disk.get(shard_idx).copied();
+        if current_hash != reference_hash
+            || disk_at_init != Some(current_hash)
+            || disk_now != Some(current_hash)
+        {
             POISON_SEED.fetch_add(0xBAD_C0DE_DEAD_1337, Ordering::Relaxed);
             let mut current = INTEGRITY_TOKEN.load(Ordering::Acquire);
             loop {
@@ -542,6 +765,80 @@ pub fn verify_all_shards_integrity() -> Option<u64> {
             return None;
         }
         folded = evolve_token_match(folded ^ (shard_idx as u64), current_hash);
+    }
+
+    // Read-only data regions (.rdata, .pdata, .reloc, ...). Constants an
+    // attacker wants to rewrite live here, so they need the same treatment as
+    // code. Both the init-time memory snapshot and a freshly read on-disk image
+    // must agree with live memory.
+    let fresh_file = std::env::current_exe()
+        .ok()
+        .and_then(|p| read_whole_file(&p));
+    for region in table.regions.iter() {
+        let region_base = table.base_address.checked_add(region.va as usize)?;
+        let fresh = match fresh_file.as_ref() {
+            Some(file) => {
+                let start = region.raw_ptr as usize;
+                let end = start.saturating_add(region.raw_size as usize);
+                if end > file.len() {
+                    POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
+                    return None;
+                }
+                Some(shard_hashes(region.size, |offset, chunk| {
+                    let mut buf = vec![0u8; chunk];
+                    if start + offset < end {
+                        let avail = chunk.min(end - (start + offset));
+                        buf[..avail].copy_from_slice(&file[start + offset..start + offset + avail]);
+                    }
+                    fnv1a_hash(&buf)
+                }))
+            }
+            None => None,
+        };
+
+        for (shard_idx, &mem_at_init) in region.mem.iter().enumerate() {
+            let offset = shard_idx * SHARD_SIZE;
+            let remaining = (region.size as usize).saturating_sub(offset);
+            let chunk_size = std::cmp::min(remaining, SHARD_SIZE);
+            let current = unsafe {
+                let slice =
+                    std::slice::from_raw_parts((region_base + offset) as *const u8, chunk_size);
+                fnv1a_hash(slice)
+            };
+
+            let disk_at_init = region.disk.get(shard_idx).copied();
+            let disk_now = fresh.as_ref().and_then(|h| h.get(shard_idx).copied());
+            // Two invariants, both must hold:
+            //  1. live memory still equals the init-time snapshot (post-init
+            //     memory patches are caught);
+            //  2. the file on disk still equals the init-time file (post-init
+            //     file rewrites are caught).
+            //
+            // `current == disk_at_init` is deliberately NOT required: the loader
+            // applies relocations and fills the import address table inside
+            // `.rdata`, so memory legitimately differs from the raw file bytes.
+            // Residual limitation: a patch applied to *both* memory and file
+            // before init is not distinguishable here without a relocation-aware
+            // model of `.rdata`.
+            if current != mem_at_init || disk_now != disk_at_init {
+                POISON_SEED.fetch_add(0xBAD_C0DE_DEAD_1337, Ordering::Relaxed);
+                let mut cur = INTEGRITY_TOKEN.load(Ordering::Acquire);
+                loop {
+                    let next = evolve_token_mismatch(cur);
+                    match INTEGRITY_TOKEN.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                return None;
+            }
+            folded = evolve_token_match(folded ^ (region.va as u64), current);
+        }
     }
 
     Some(if folded == 0 { 1 } else { folded })
@@ -680,6 +977,7 @@ mod tests {
             .expect("PE header offsets must validate");
             let sections = base.add(sec_off) as *const IMAGE_SECTION_HEADER;
             let mut pe_text = None;
+            let mut pe_raw_size = 0u32;
             for i in 0..nt.file_header.number_of_sections {
                 let sec = &*sections.add(i as usize);
                 if sec.name.get(..5) == Some(b".text".as_slice())
@@ -687,6 +985,7 @@ mod tests {
                     && sec.virtual_size > 0
                 {
                     pe_text = Some((sec.virtual_address, sec.virtual_size));
+                    pe_raw_size = sec.size_of_raw_data;
                     break;
                 }
             }
@@ -695,9 +994,17 @@ mod tests {
                 rva, pe_rva,
                 "SHARD_TABLE must start at PE .text VirtualAddress"
             );
-            assert_eq!(
-                size, pe_size,
-                "SHARD_TABLE must span full PE .text VirtualSize"
+            // The covered extent is the whole *mapped* section, i.e. at least
+            // VirtualSize and at least SizeOfRawData: [VirtualSize,
+            // SizeOfRawData) is still executable memory (an unmonitored code
+            // cave if left unhashed).
+            assert!(
+                size as usize >= pe_size as usize,
+                "SHARD_TABLE must span at least PE .text VirtualSize"
+            );
+            assert!(
+                size >= pe_raw_size,
+                "SHARD_TABLE must span at least PE .text SizeOfRawData"
             );
         }
 

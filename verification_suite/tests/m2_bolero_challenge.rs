@@ -1,4 +1,4 @@
-﻿//! Milestone 2 Empirical Challenge and Stress Harness
+//! Milestone 2 Empirical Challenge and Stress Harness
 //! Comprehensive adversarial stress testing of Bolero property testing models,
 //! reference oracles, and target modules across all 10 modules.
 
@@ -6,7 +6,8 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::thread;
 
-use verification_suite::protector::tiny_vm::TinyVm;use verification_suite::protector::{
+use verification_suite::protector::tiny_vm::TinyVm;
+use verification_suite::protector::{
     global_state::{
         get_shard_mask, initialize_veh_protection, recalculate_global_integrity,
         validate_global_integrity, GLOBAL_INTEGRITY_HASH,
@@ -58,7 +59,11 @@ fn test_challenge_tinyvm_stack_deep_saturation() {
     // Push 100 values to TinyVm; verify sp stays clamped at 32
     for i in 1..=100u64 {
         vm.push(i);
-        assert!(vm.sp() <= 32, "Stack pointer overflowed 32: got {}", vm.sp());
+        assert!(
+            vm.sp() <= 32,
+            "Stack pointer overflowed 32: got {}",
+            vm.sp()
+        );
         assert_eq!(vm.sp(), std::cmp::min(i as usize, 32));
     }
 

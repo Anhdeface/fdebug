@@ -365,6 +365,12 @@ impl SecretCommitment {
     }
 
     /// Configures whether `.text` shard integrity is enforced and folded into verification.
+    ///
+    /// Retained for source compatibility, but integrity binding is no longer
+    /// optional: a caller that could switch it off would silently lose the
+    /// entire patch-resistance layer, and the failure mode is invisible
+    /// (verification still succeeds). Passing `false` is a hard error at
+    /// verification time rather than a quiet downgrade.
     pub const fn with_integrity_bound(mut self, bound: bool) -> Self {
         self.integrity_bound = bound;
         self
@@ -725,13 +731,17 @@ pub(crate) fn verify_commitment_coupled(
     let (integrity_digest, integrity_mask): (u64, u64) = {
         #[cfg(target_os = "windows")]
         {
-            if commitment.integrity_bound {
+            // Integrity binding is mandatory: `integrity_bound == false` is
+            // treated as a failure, not a silent downgrade to a software-only
+            // binding. Otherwise a single flag would disable all
+            // patch-resistance while verification still reported success.
+            if !commitment.integrity_bound {
+                (0, 1)
+            } else {
                 match pe_integrity::verify_all_shards_integrity() {
                     Some(digest) => (digest, 0),
                     None => (0, 1),
                 }
-            } else {
-                (software_binding_for_context(&commitment.context), 0)
             }
         }
         #[cfg(not(target_os = "windows"))]

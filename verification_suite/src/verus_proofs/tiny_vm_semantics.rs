@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 
 verus! {
 
@@ -998,7 +998,8 @@ mod tests {
             // Verify frame array invariance: all slots [0..i-1] are untouched
             for k in 0..i {
                 assert_eq!(
-                    vm.stack()[k], expected_stack[k],
+                    vm.stack()[k],
+                    expected_stack[k],
                     "Frame slot {k} mutated during push {i}"
                 );
             }
@@ -1008,7 +1009,8 @@ mod tests {
         for excess in 1000..1100u64 {
             vm.push(excess);
             assert_eq!(
-                vm.sp(), 32,
+                vm.sp(),
+                32,
                 "Stack pointer must remain clamped at 32 on excess push {excess}"
             );
             assert_eq!(
@@ -1020,7 +1022,8 @@ mod tests {
             // All 32 existing elements must remain strictly preserved
             for k in 0..32 {
                 assert_eq!(
-                    vm.stack()[k], expected_stack[k],
+                    vm.stack()[k],
+                    expected_stack[k],
                     "Frame slot {k} corrupted during clamp!"
                 );
             }
@@ -1037,7 +1040,8 @@ mod tests {
             let val = vm.pop();
             assert_eq!(val, 0, "Pop on empty stack must return 0 at iteration {i}");
             assert_eq!(
-                vm.sp(), 0,
+                vm.sp(),
+                0,
                 "Stack pointer must remain 0 on underflow at iteration {i}"
             );
             assert_eq!(
@@ -1062,7 +1066,8 @@ mod tests {
             let val = vm.pop();
             assert_eq!(val, 0, "Pop after drain must return 0 at iteration {i}");
             assert_eq!(
-                vm.sp(), 0,
+                vm.sp(),
+                0,
                 "Stack pointer must remain 0 after drain at iteration {i}"
             );
         }

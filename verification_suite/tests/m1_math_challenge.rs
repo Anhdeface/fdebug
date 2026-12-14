@@ -1,4 +1,4 @@
-﻿//! Empirical Adversarial Verification & Mathematical Proof Challenge Suite
+//! Empirical Adversarial Verification & Mathematical Proof Challenge Suite
 //! Milestone 1: m1_challenger_1
 //!
 //! Empirically challenges and stress-tests:
@@ -7,8 +7,8 @@
 //! 3. Golden Ratio Modular Inverse ((C * C^-1) mod 2^64 == 1, independent XGCD oracle, group automorphism)
 //! 4. 128-Shard Active/Decoy Partitioning (10,000 randomized seeds, exact 64/64 split, pair invariants, boundary bounds)
 
-use verification_suite::protector::vm_execute;
 use verification_suite::protector::tiny_vm::TinyVm;
+use verification_suite::protector::vm_execute;
 use verification_suite::verus_proofs::seed_orchestration::*;
 use verification_suite::verus_proofs::silent_corruption_math::*;
 use verification_suite::verus_proofs::tiny_vm_semantics::*;
@@ -62,7 +62,8 @@ fn test_challenge_tinyvm_100_pushes_saturation_bounds() {
 
         if i <= 32 {
             assert_eq!(
-                vm.sp(), i as usize,
+                vm.sp(),
+                i as usize,
                 "Stack pointer must linearly track pushes up to capacity 32 (at i={i})"
             );
             assert_eq!(
@@ -72,7 +73,8 @@ fn test_challenge_tinyvm_100_pushes_saturation_bounds() {
             );
         } else {
             assert_eq!(
-                vm.sp(), 32,
+                vm.sp(),
+                32,
                 "Stack pointer must saturate at capacity 32 for push #{i}"
             );
             assert_eq!(
@@ -83,7 +85,11 @@ fn test_challenge_tinyvm_100_pushes_saturation_bounds() {
         }
 
         // Memory integrity invariants: adjacent fields must NEVER be corrupted
-        assert_eq!(vm.accumulator(), 0, "vm.accumulator() corrupted at push #{i}");
+        assert_eq!(
+            vm.accumulator(),
+            0,
+            "vm.accumulator() corrupted at push #{i}"
+        );
         assert_eq!(vm.key(), initial_key, "vm.key() corrupted at push #{i}");
         assert_eq!(vm.vip(), 0, "vm.vip() corrupted at push #{i}");
     }
@@ -107,7 +113,8 @@ fn test_challenge_tinyvm_100_pops_underflow_safety() {
         let val = vm.pop();
         assert_eq!(val, 0, "Pop on empty stack must return 0 (iteration {i})");
         assert_eq!(
-            vm.sp(), 0,
+            vm.sp(),
+            0,
             "Stack pointer must not underflow below 0 (iteration {i})"
         );
     }
@@ -243,7 +250,8 @@ fn test_challenge_tinyvm_verus_model_conformance() {
         }
 
         assert_eq!(
-            runtime_vm.sp(), model_sp,
+            runtime_vm.sp(),
+            model_sp,
             "Stack pointer diverged from Verus model at step {step}"
         );
         assert_eq!(
@@ -291,7 +299,8 @@ fn test_challenge_tinyvm_adversarial_sequence_100_ops_with_invalid_instructions(
                 let top_before = vm.peek();
                 // vm state remains completely unchanged by trapped opcode
                 assert_eq!(
-                    vm.sp(), sp_before,
+                    vm.sp(),
+                    sp_before,
                     "Stack pointer modified by invalid opcode trap"
                 );
                 assert_eq!(
@@ -319,11 +328,13 @@ fn test_challenge_tinyvm_adversarial_sequence_100_ops_with_invalid_instructions(
         // Global invariant check after every single operation:
         assert!(vm.sp() <= 32, "Invariant violation: vm.sp() > 32");
         assert_eq!(
-            vm.key(), 0x8888_4444_2222_1111,
+            vm.key(),
+            0x8888_4444_2222_1111,
             "vm.key() memory corruption detected"
         );
         assert_eq!(
-            vm.accumulator(), 0,
+            vm.accumulator(),
+            0,
             "vm.accumulator() memory corruption detected"
         );
     }

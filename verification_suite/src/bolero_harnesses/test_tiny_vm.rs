@@ -1,4 +1,4 @@
-﻿//! Bolero Property-Based Testing Harness: TinyVM Execution Engine
+//! Bolero Property-Based Testing Harness: TinyVM Execution Engine
 //! Target Module: test_tiny_vm.rs
 //! Covers: F5 (Opcode Execution across all 37 VmOps, Stack Safety, Mode H Rolling Key,
 //! LTP Permutation, Unaligned Memory Reads, Entry Snapshot Isolation, Mode L Side-Effect Guard,
@@ -147,7 +147,8 @@ fn prop_tiny_vm_stack_clamping_and_bounds() {
                         } else {
                             assert_eq!(vm.sp(), 32, "Clamped SP exceeded 32 on overflow push");
                             assert_eq!(
-                                vm.stack(), prev_stack,
+                                vm.stack(),
+                                prev_stack,
                                 "Overflow push must not alter clamped stack contents"
                             );
                         }
@@ -198,18 +199,21 @@ fn prop_tiny_vm_stack_clamping_and_bounds() {
                 );
                 for i in 0..vm.sp() {
                     assert_eq!(
-                        vm.stack()[i], shadow_stack[i],
+                        vm.stack()[i],
+                        shadow_stack[i],
                         "Stack value mismatch at slot {}",
                         i
                     );
                 }
                 assert_eq!(
-                    vm.key(), seq.initial_key,
+                    vm.key(),
+                    seq.initial_key,
                     "vm.key() corrupted by stack operation"
                 );
                 assert_eq!(vm.vip(), 0, "vm.vip() corrupted by stack operation");
                 assert_eq!(
-                    vm.accumulator(), 0,
+                    vm.accumulator(),
+                    0,
                     "vm.accumulator() corrupted by stack operation"
                 );
             }

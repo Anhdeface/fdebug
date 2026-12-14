@@ -1,6 +1,6 @@
-﻿# fuckDebug Integration Guide
+# fuckDebug Integration Guide
 
-Practical security engineering patterns, offline secret provisioning, environment/CI trade-offs, and testing rules for integrating `fuckDebug` (version 0.4.0) into Windows x86_64 applications.
+Practical security engineering patterns, offline secret provisioning, environment/CI trade-offs, and testing rules for integrating `fuckDebug` (version 0.4.1) into Windows x86_64 applications.
 
 ---
 
@@ -9,7 +9,7 @@ Practical security engineering patterns, offline secret provisioning, environmen
 ```toml
 # Cargo.toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.4.0" }
+fdebug = { package = "fuckDebug", version = "0.4.1" }
 ```
 
 - **Target Operating System**: Windows x86_64 (`x86_64-pc-windows-msvc` or `x86_64-pc-windows-gnu`), with portable compilation parity for `verification`, `environment`, and `Protector` secret verification on non-Windows targets.
@@ -25,7 +25,7 @@ Before wiring `fdebug` into authorization, licensing, or sensitive workflows, ap
 1. **Assume 100% static reverse engineering first**: Analysts inspect `.rdata`/`.data` strings, trace `xrefs` to verification routines, extract constants/immediates from `.text`, and patch 1-byte boolean jumps (`sete`, `jz`, `jnz`) **before** ever launching a debugger.
 2. **Never place invertible checks or raw secrets in the binary**:
    - Do **NOT** store `secret ^ MASK` alongside `MASK`.
-   - Do **NOT** call `SecretCommitment::from_secret(b"MY_LITERAL_SECRET", ...)` or `seal_with_secret(b"MY_LITERAL_SECRET", ...)` inside the shipped binaryâ€”doing so embeds the plaintext secret in `.rdata`.
+   - Do **NOT** call `SecretCommitment::from_secret(b"MY_LITERAL_SECRET", ...)` or `seal_with_secret(b"MY_LITERAL_SECRET", ...)` inside the shipped binary—doing so embeds the plaintext secret in `.rdata`.
    - Do **NOT** rely on outer anti-debug, anti-VM, or `TinyVM` wrappers to hide statically recoverable secrets.
 3. **Require a `VerifiedCapability` to unlock protected behavior**: Do not guard plaintext functionality with `if is_valid { ... }`. Seal sensitive banners, configuration, session keys, or lookup tables with `StaticSealedPayload` / `SealedPayload`, or derive downstream keys with `capability.derive_subkey(...)`, so bypassing a branch leaves `capability_key` corrupted and fails HMAC-SHA256 unsealing.
 4. **Enforce minimum entropy and KDF work factor**:
@@ -128,7 +128,7 @@ Use `EnvironmentPolicy` explicitly according to your deployment model:
 | `EnvironmentPolicy::strict_opt_in()` | VM, CI, Driver, Timing | Yes (`EnvironmentBlocked`) | High false-positive risk on corporate Hyper-V/VDI, cloud VMs, and CI pipelines. |
 
 **Best practices**:
-- Always handle `VerificationError::EnvironmentBlocked` separately from `VerificationError::InvalidCredential` in UI/telemetryâ€”never tell a legitimate VM/CI user their valid key is invalid.
+- Always handle `VerificationError::EnvironmentBlocked` separately from `VerificationError::InvalidCredential` in UI/telemetry—never tell a legitimate VM/CI user their valid key is invalid.
 - Use `protector.verify_secret(...)` when you want pure cryptographic + `.text` integrity + anti-debug verification without any VM/CI blocking.
 
 ---

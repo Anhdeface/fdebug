@@ -12,7 +12,7 @@ The package is named `fuckDebug`, so alias it on import:
 
 ```toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.4.0" }
+fdebug = { package = "fuckDebug", version = "0.4.1" }
 ```
 
 Requires Rust Edition 2021 and a Windows x86_64 target. The only external dependency is `windows = "0.51"`; all cryptography (SHA-256, HMAC, PBKDF2, CTR) is pure Rust.

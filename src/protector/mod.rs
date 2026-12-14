@@ -18,6 +18,13 @@ pub mod environment;
 pub mod seed_orchestrator;
 pub mod verification;
 
+/// Authenticode signer verification: the one anchor not on the attacker's disk.
+#[cfg(target_os = "windows")]
+pub mod authenticode;
+
+/// Build-time source digest: "built from what", paired with "built by whom".
+pub mod build_identity;
+
 // Re-export seed reconstruction functions for all platforms
 pub use crate::protector::seed_orchestrator::{get_dynamic_seed, get_dynamic_seed_u8};
 pub use environment::{
@@ -645,6 +652,9 @@ where
 pub struct Protector {
     _seed: u32,
     policy: EnvironmentPolicy,
+    /// Optional required Authenticode signer. `None` keeps the developer's
+    /// current behaviour; `Some` makes verification fail on a signer mismatch.
+    signer: Option<authenticode::Thumbprint>,
 }
 
 #[cfg(target_os = "windows")]
@@ -670,7 +680,32 @@ impl Protector {
         Protector {
             _seed: seed,
             policy,
+            signer: None,
         }
+    }
+
+    /// Requires the running image to be Authenticode-signed by `thumbprint`.
+    ///
+    /// This is the anchor that survives a pre-launch file patch: the private
+    /// key is not in the binary, so a patched rebuild cannot impersonate the
+    /// original signer. Opt-in on purpose -- see
+    /// [`authenticode::SignaturePolicy`].
+    pub fn require_signer(mut self, thumbprint: authenticode::Thumbprint) -> Self {
+        self.signer = Some(thumbprint);
+        self
+    }
+
+    /// The configured signer thumbprint, if any.
+    pub fn required_signer(&self) -> Option<authenticode::Thumbprint> {
+        self.signer
+    }
+
+    /// Inspects the running image's signature under the configured policy.
+    pub fn signature_verdict(&self) -> authenticode::SignatureVerdict {
+        let policy = self
+            .signer
+            .map(authenticode::SignaturePolicy::require_signer);
+        authenticode::inspect_current_image(policy.as_ref())
     }
 
     pub fn policy(&self) -> EnvironmentPolicy {
@@ -814,6 +849,16 @@ impl Protector {
         candidate: &[u8],
         commitment: &SecretCommitment,
     ) -> Result<VerifiedCapability, VerificationError> {
+        // Signer anchor first: it is the only check that survives a
+        // pre-launch file patch, so there is no point running the rest when
+        // the image is not the one the developer signed.
+        if !self.signature_verdict().is_trusted(
+            self.signer
+                .map(authenticode::SignaturePolicy::require_signer)
+                .as_ref(),
+        ) {
+            return Err(VerificationError::IntegrityTampered);
+        }
         verification::verify_commitment_coupled(
             candidate,
             commitment,

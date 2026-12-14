@@ -45,9 +45,36 @@ fn main() {
     )
     .unwrap();
 
+    // ---------------------------------------------------------------------
+    // Build-time source digest.
+    //
+    // This is option 2 of the "not on the attacker's disk" anchor pair. It is
+    // deliberately *not* a hash of the linked binary: build.rs runs before
+    // linking, so the final image does not exist yet. What it can pin is the
+    // source tree the binary claims to have been built from.
+    //
+    // Honest limitation: at runtime there is nothing to compare this against
+    // except itself or the binary, and an attacker who patches the binary can
+    // patch this constant too. Its value is that it makes the source identity
+    // *auditable* (a human or a server can check it), and that it lives in
+    // many small shards so a silent single-byte edit is unlikely to produce a
+    // coherent value.
+    // ---------------------------------------------------------------------
+    let source_digest = source_tree_digest();
+
+    let dest_path_src = Path::new(&out_dir).join("source_digest.rs");
+    let mut fsrc = File::create(&dest_path_src).unwrap();
+    writeln!(
+        fsrc,
+        "(0x{:016X}u64, 0x{:016X}u64)",
+        source_digest.0, source_digest.1
+    )
+    .unwrap();
+
     // Tell cargo to rerun this build script if something changes
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/protector/tiny_vm.rs");
+    println!("cargo:rerun-if-changed=src");
 
     // Deliberately allow pinning the secret for reproducible builds / tests.
     // Must be a 128-bit hex value; an invalid value is a hard error so a typo
@@ -169,6 +196,57 @@ fn splitmix64_finalize(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// Order-independent digest of every `.rs` file under `src/`.
+///
+/// Order-independent (XOR of per-file hashes) so it does not depend on
+/// directory iteration order, which is not stable across filesystems.
+/// Each file contributes a 128-bit value derived from its path and contents,
+/// so a rename and an edit are both visible.
+fn source_tree_digest() -> (u64, u64) {
+    use std::fs;
+
+    fn walk(dir: &Path, acc: &mut (u64, u64)) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, acc);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            // FNV-1a over path then contents, split into two lanes.
+            let mut h1: u64 = 0xCBF2_9CE4_8422_2325;
+            let mut h2: u64 = 0x9E37_79B9_7F4A_7C15;
+            for b in path.to_string_lossy().bytes().chain(bytes.iter().copied()) {
+                h1 = (h1 ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3);
+                h2 = (h2 ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+            acc.0 ^= splitmix64_finalize(h1);
+            acc.1 ^= splitmix64_finalize(h2);
+        }
+    }
+
+    let manifest = env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
+    let mut acc = (0u64, 0u64);
+    walk(&Path::new(&manifest).join("src"), &mut acc);
+    // Guard against the degenerate all-zero value.
+    if acc == (0, 0) {
+        (0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321)
+    } else {
+        // Final cross-lane mix so the two lanes are not independently forgeable.
+        let a = splitmix64_finalize(acc.0 ^ acc.1.rotate_left(17));
+        let b = splitmix64_finalize(acc.1 ^ a.rotate_left(29));
+        (a, b)
+    }
 }
 
 // Function to generate a pseudo-random 32-bit seed based on build environment
