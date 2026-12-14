@@ -341,17 +341,27 @@ fn prop_live_heartbeat_mismatch_branch_non_involution_and_poison() {
     assert!(!base.is_null(), "GetModuleHandleW returned null");
     let text_ptr = unsafe { base.add(text_rva as usize) };
 
-    // Tamper inside shard 0 (the shard `heartbeat_check(0)` re-hashes) but ONLY
-    // in compiler alignment filler, never in live instruction bytes - see
+    // Tamper inside a shard that `heartbeat_check(shard_idx)` re-hashes, but
+    // ONLY in compiler alignment filler, never in live instruction bytes - see
     // `find_safe_tamper_offset`.
+    //
+    // Which shard contains an INT3/zero fill run depends on code layout, and
+    // layout legitimately shifts whenever a module is added. Pinning shard 0
+    // made this test a layout canary rather than a proof of the mismatch
+    // branch, so search for the first shard that actually has filler and drive
+    // `heartbeat_check` with that shard's index instead.
     const SHARD_SIZE: usize = 1024;
-    let shard_len = std::cmp::min(SHARD_SIZE, text_size as usize);
-    let safe_off = unsafe { find_safe_tamper_offset(text_ptr, shard_len) }
-        .expect("shard 0 must contain an alignment fill run to tamper with");
-    assert!(
-        safe_off < SHARD_SIZE,
-        "safe tamper offset {safe_off} must stay inside shard 0"
-    );
+    let num_shards = (text_size as usize).div_ceil(SHARD_SIZE);
+    let (shard_idx, safe_off) = (0..num_shards)
+        .find_map(|i| {
+            let offset = i * SHARD_SIZE;
+            let shard_len = std::cmp::min(SHARD_SIZE, text_size as usize - offset);
+            // SAFETY: the shard lies inside `.text`, which is mapped readable.
+            let found = unsafe { find_safe_tamper_offset(text_ptr.add(offset), shard_len) };
+            found.map(|off| (i, offset + off))
+        })
+        .expect(".text must contain at least one alignment fill run to tamper with");
+    let shard_seed = shard_idx as u32;
     let target_ptr = unsafe { text_ptr.add(safe_off) };
     let mut old_protect = 0u32;
     let ok = unsafe {
@@ -382,8 +392,8 @@ fn prop_live_heartbeat_mismatch_branch_non_involution_and_poison() {
             let poison_before = POISON_SEED.load(Ordering::SeqCst);
             let hb_before = LAST_VM_HEARTBEAT.load(Ordering::SeqCst);
 
-            let tok1 = heartbeat_check(0);
-            let tok2 = heartbeat_check(0);
+            let tok1 = heartbeat_check(shard_seed);
+            let tok2 = heartbeat_check(shard_seed);
 
             assert_eq!(
                 tok1,

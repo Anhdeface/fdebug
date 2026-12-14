@@ -35,6 +35,15 @@ pub use verification::{
     VerifiedCapability,
 };
 
+pub mod watchdog;
+
+/// Guardian watchdog surface: out-of-process liveness witness.
+#[cfg(target_os = "windows")]
+pub use watchdog::{
+    guardian_requested, run_guardian_if_requested, spawn_guardian, GuardianLink, GuardianStatus,
+    LeaseError, LeaseFrame, LeaseValidator,
+};
+
 /// Low-level anti-debug sensors.
 ///
 /// Internal by design. Raw sensor primitives (`erase_pe_header`,
@@ -93,8 +102,9 @@ pub mod prelude {
     };
     #[cfg(target_os = "windows")]
     pub use super::{
-        encode_bytecode, get_detection_details, get_suspicion_score, vm_execute,
-        vm_execute_committed, DetectionDetails, VmOp,
+        encode_bytecode, get_detection_details, get_suspicion_score, spawn_guardian, vm_execute,
+        vm_execute_committed, DetectionDetails, GuardianLink, GuardianStatus, LeaseError,
+        LeaseFrame, LeaseValidator, VmOp,
     };
 }
 
@@ -710,6 +720,26 @@ impl Protector {
 
     pub fn policy(&self) -> EnvironmentPolicy {
         self.policy
+    }
+
+    /// Starts a guardian watchdog for this process (MonitorOnly mode).
+    ///
+    /// The guardian is a separate process that watches *this* one and
+    /// publishes a signed lease. It never takes this process's debug port, so
+    /// no debugger-relationship APIs are involved.
+    ///
+    /// Returns `None` when a watchdog would be inappropriate or impossible:
+    /// in CI, in a known-safe development environment, or when the platform
+    /// refuses to spawn it. `None` means "no witness", never "compromised" --
+    /// callers must not treat it as a detection.
+    pub fn attach_guardian(&self) -> Option<GuardianLink> {
+        if watchdog::guardian_requested()
+            || is_ci_environment()
+            || is_safe_development_environment()
+        {
+            return None;
+        }
+        GuardianLink::spawn()
     }
 
     pub fn assess_environment(&self) -> EnvironmentAssessment {
