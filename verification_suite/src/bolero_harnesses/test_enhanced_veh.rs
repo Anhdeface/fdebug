@@ -779,7 +779,21 @@ fn prop_enhanced_veh_full_text_phase1_and_synthetic_single_step() {
                     crate::protector::pe_integrity::get_text_section_bounds()
                         .expect("shard .text bounds must resolve");
                 assert_eq!(shard_rva, full_rva);
-                assert_eq!(shard_size, full_size);
+                // `pe_integrity` shards over `max(VirtualSize, SizeOfRawData)` so that
+                // loader-mapped alignment padding is covered too, while
+                // `get_full_text_section_bounds` reports `VirtualSize`. The shard table
+                // must cover the full section, not match it byte for byte.
+                assert!(
+                    shard_size >= full_size,
+                    "shard table must cover all of .text: shard {shard_size} < full {full_size}"
+                );
+                // The gap is loader alignment padding (`SizeOfRawData` rounding), never a
+                // whole extra region: anything larger means the two resolvers disagree
+                // about which section they are describing.
+                assert!(
+                    shard_size - full_size < 0x1000,
+                    "shard/full .text bounds differ by more than one page"
+                );
 
                 let (anchor_rva, anchor_size) =
                     crate::protector::pe_integrity::adjust_text_bounds_with_anchor(

@@ -1,6 +1,6 @@
 # fuckDebug Integration Guide
 
-Practical security engineering patterns, offline secret provisioning, environment/CI trade-offs, and testing rules for integrating `fuckDebug` (version 0.4.1) into Windows x86_64 applications.
+Practical security engineering patterns, offline secret provisioning, environment/CI trade-offs, and testing rules for integrating `fuckDebug` (version 0.4.2) into Windows x86_64 applications.
 
 ---
 
@@ -9,7 +9,7 @@ Practical security engineering patterns, offline secret provisioning, environmen
 ```toml
 # Cargo.toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.4.1" }
+fdebug = { package = "fuckDebug", version = "0.4.2" }
 ```
 
 - **Target Operating System**: Windows x86_64 (`x86_64-pc-windows-msvc` or `x86_64-pc-windows-gnu`), with portable compilation parity for `verification`, `environment`, and `Protector` secret verification on non-Windows targets.
@@ -199,6 +199,43 @@ pub fn compute_settlement(
 ### Pattern E: Memory Stealth & Indirect Syscalls (`anti_dump`)
 
 `setup_anti_debug!(seed)` and `Protector::new_with_policy(...)` automatically invoke `init_protector()`, which initializes `.text` `SHARD_TABLE`, Master VEH, hashed decoy baselines, opaque `PAGE_GUARD` decoy traps, indirect `NtProtectVirtualMemory` syscalls, and surgical PE header obfuscation (`STEALTH_BASELINE`). You may also call `anti_dump::init_anti_dump()` explicitly early in startup.
+
+---
+
+### Pattern F: Guardian Witness (Guarded by Default)
+
+The guardian is a second process that debugs the protected process. Because it holds the debug port, no third-party debugger can attach, and because it is created with `DebugSetProcessKillOnExit(TRUE)`, the kernel terminates the protected process if the guardian dies. The protected process also refuses to produce a usable key unless the guardian's authenticated lease is fresh.
+
+Two calls are required:
+
+```rust
+use fdebug::protector::{guardian_entry, Protector};
+
+fn main() {
+    guardian_entry(); // must be first: the guardian is a re-execution of this binary
+
+    let protector = Protector::new(0x5EED);
+
+    protector.protected_main(|session| {
+        // `session.level()` reports what actually happened:
+        //   Guarded     -- debug port observed, third-party attach blocked
+        //   Monitored   -- guardian alive, debug port not observed
+        //   Unwitnessed -- CI, safe dev environment, or platform refusal
+        let key = session.working_key();
+        // Use `key` to derive downstream keys. On lease failure it is garbage,
+        // not a previous or clean key: there is nothing to fall back to.
+        drop(key);
+    });
+}
+```
+
+Operational rules:
+
+- `guardian_entry()` **must** be the first statement in `main`. Without it, the re-executed guardian would run the application again and spawn its own guardian.
+- `working_key()` returns `Err(garbage)` when the lease is stale, replayed, rolled back, torn, or forged. Never substitute a cached key on error; that reintroduces exactly the bypass the lease exists to close.
+- `Unwitnessed` is not a detection. Treat it as "no witness available" and keep the rest of your integrity checks active.
+- The lease clock is `QueryUnbiasedInterruptTime`, so sleeping or suspending the machine does not falsely expire the lease, while a frozen guardian does.
+- Guarded mode sets the PEB `BeingDebugged` flag for the real guardian. `anti_debug` suppresses only the debug-port indicator, and only while `legit_guardian` matches both the guardian PID and its creation timestamp.
 
 ---
 

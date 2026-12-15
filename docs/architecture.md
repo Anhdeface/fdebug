@@ -2,7 +2,7 @@
 
 ## 1. Architectural Overview, Threat Model, and Defense Priority
 
-The `fdebug` protection engine (Cargo package `fuckDebug` v0.4.1) is a user-mode software protection, cryptographic verification, and anti-analysis framework engineered for 64-bit Windows platforms (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`, with portable `#[cfg(not(target_os = "windows"))]` compilation parity for core verification and environment modules).
+The `fdebug` protection engine (Cargo package `fuckDebug` v0.4.2) is a user-mode software protection, cryptographic verification, and anti-analysis framework engineered for 64-bit Windows platforms (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`, with portable `#[cfg(not(target_os = "windows"))]` compilation parity for core verification and environment modules).
 
 ### 1.1 Static-First Attacker Threat Model
 
@@ -34,6 +34,7 @@ Static analysis completely bypasses dynamic defenses (`RDTSC`, `CPUID`, PEB flag
    - Bypassing an `Err(...)` branch does not recover `capability_key`: downstream `unseal_authenticated`, `unseal_static`, and `derive_subkey` fail HMAC-SHA256 verification or yield corrupted subkeys.
 3. **Tier 3 — Dynamic Obfuscation & Anti-Analysis (Tertiary)**:
    - Master VEH, indirect syscalls, decoy traps, anti-dump header obfuscation, deterministic stream obfuscation, and 128-shard fail-poison telemetry impede *dynamic* debugging and patching.
+   - A separate guardian process (Section 8.1) can hold the single debug port, which both blocks third-party debuggers and gives the kernel a kill-on-exit handle over the protected process. Its lease authenticates the guardian rather than merely observing it.
    - **Invariant**: Outer anti-debug and anti-VM layers **never** protect statically recoverable secrets.
 
 ### 1.2 The Five-Layer Concentric Runtime Engine
@@ -217,8 +218,23 @@ Registered via `AddVectoredExceptionHandler(1, Some(master_veh_handler))`:
 - **128-Shard Threat Telemetry (`global_state.rs`)**: 64 Active and 64 Decoy `AtomicU32` shards partitioned by `compute_dynamic_pair_map`, masked with decoupled rotation shifts `(i ^ 1) % 32`, and protected by domain-separated SipHash-2-4 tags. Lock-free `try_add_suspicion()` drains `PENDING_VEH_SUSPICION` and `PRE_INIT_SUSPICION` under `IntegrityLockGuard` without VEH spin-deadlocks.
 - **STEALTH_BASELINE & Header Verification (`mod.rs`, `anti_dump.rs`)**: `init_protector()` initializes `pe_integrity`, `enhanced_veh`, `decoy_system`, and `anti_dump` (which surgically obfuscates `AddressOfEntryPoint` and `SizeOfImage` while preserving `0x00004550` so `.pdata` SEH unwinding and `.text` shard hashing remain intact), then captures `STEALTH_BASELINE`. `Protector::verify_stealth_state()` (`evaluate_stealth_header_state`) accepts matching `STEALTH_BASELINE` headers, full DOS + 264-byte `IMAGE_NT_HEADERS64` erasure (`erase_pe_header()`), or valid pre-init headers (`baseline == None`), rejecting tampering without false-poisoning clean runs.
 
+### 8.1 Guardian Watchdog Process (`watchdog.rs`)
+
+The guardian is a **separate process**, not a thread, so its liveness does not depend on anything an attacker does inside the protected process. It is orthogonal to the five layers rather than a sixth layer: it changes *who is allowed to observe the process*, while the layers change *what the process can be made to reveal*.
+
+- **Role inversion**: the binary re-executes itself with a guardian request marker. `guardian_entry()` (called first in `main`) detects that marker, runs the guardian loop, and never returns to application code in that process. Without this check the guardian would recursively spawn its own guardian.
+- **Debug port claim**: the guardian calls `DebugActiveProcess(target_pid)`. A process has exactly one debug port (`EPROCESS->DebugPort`), so x64dbg, IDA, WinDbg, and Cheat Engine fail to attach with `STATUS_PORT_ALREADY_SET` / `ERROR_ACCESS_DENIED` / `ERROR_INVALID_PARAMETER`. `DebugActiveProcess(GetCurrentProcessId())` on the process itself is *not* the mechanism: modern Windows returns `0x80070005` (`ACCESS_DENIED`) for self-attach.
+- **Kernel-enforced kill-on-exit**: after attaching, the guardian calls `DebugSetProcessKillOnExit(TRUE)`. If the guardian is killed, crashes, or exits, the kernel terminates the protected process. This is enforced by the kernel, not by a cooperative check in user mode.
+- **Event pump thread affinity**: `WaitForDebugEvent` / `ContinueDebugEvent` must run on the same thread that called `DebugActiveProcess`. The initial attach breakpoint (`EXCEPTION_BREAKPOINT`) is acknowledged with `DBG_CONTINUE`; later exceptions are forwarded with `DBG_EXCEPTION_NOT_HANDLED` so the target's own vectored handlers still see them.
+- **Authenticated lease (64-byte frame)**: the guardian publishes a frame into shared memory containing a seqlock sequence counter (odd = write in progress, even = stable), a monotonic `QueryUnbiasedInterruptTime` tick, a generation counter, bitfield status (`STATUS_DEBUG_PORT`, `STATUS_TARGET_ALIVE`, `STATUS_HW_BREAKPOINT`), and an HMAC-SHA256 tag. `QueryUnbiasedInterruptTime` does not advance while the machine sleeps or suspends, so suspend/resume does not falsely expire the lease, while a frozen guardian does.
+- **Working key binding**: `derive_working_key(session_key, identity, frame) = HMAC(session_key, identity || frame_body)` where `identity` binds `guardian_pid`, `target_pid`, `boot_id`, `target_created`, and `generation`. A single flipped bit yields an unrelated key, and a replayed older frame is rejected by both freshness (`DEFAULT_MAX_AGE_100NS`) and generation rollback checks.
+- **Fail-poison, not fail-open**: `LeaseError::{Empty, Torn, Forged, Stale, Rollback, Degraded}` all produce `Err(garbage)` derived from `DEGRADED_SEED`. There is deliberately no fallback to a previously valid or clean key, because such a fallback would restore exactly the bypass the lease exists to close.
+- **Legitimate-debugger whitelist (`legit_guardian`)**: in Guarded mode the PEB `BeingDebugged` flag is genuinely set. `anti_debug::check_peb_safety` consults `legit_guardian::is_legitimate_debugger()`, which matches **both** the guardian PID and its process creation timestamp, and suppresses *only* the debug-port indicator. All other sensors stay active, so a spoofed PID or a recycled PID cannot disable them.
+- **Reported level**: `ProtectionLevel` is measured, not requested. `Guarded` means the debug port was actually observed; `Monitored` means the guardian runs without it; `Unwitnessed` means CI, a known-safe development environment, or platform refusal. `Unwitnessed` is never reported as a detection.
+- **AV/EDR consideration**: the guardian uses documented Win32 debugging APIs (`DebugActiveProcess`, `DebugSetProcessKillOnExit`, `WaitForDebugEvent`) rather than process injection, memory writing, or hooking, which keeps it within the behavior profile of an ordinary debugger. This reduces -- but does not eliminate -- heuristic flagging; it is not a guarantee of invisibility.
+
 ---
 
 ## 9. Operational Boundaries
 
-`fdebug` operates strictly in Windows user mode (Ring 3). Ring 0 kernel debuggers/drivers, Ring -1 hardware hypervisors (EPT/VM-Exit), physical DMA hardware probes, and local `Administrator`/`SYSTEM` kernel manipulation lie outside Ring 3 guarantees. Likewise, static secrets embedded directly inside a binary remain recoverable regardless of Ring 3 anti-analysis; always keep secrets external or verified solely through `SecretCommitment` + `VerifiedCapability` + `StaticSealedPayload`.
+`fdebug` operates strictly in Windows user mode (Ring 3). Ring 0 kernel debuggers/drivers, Ring -1 hardware hypervisors (EPT/VM-Exit), physical DMA hardware probes, and local `Administrator`/`SYSTEM` kernel manipulation lie outside Ring 3 guarantees. The guardian's kill-on-exit is a kernel guarantee only against the guardian *dying*: a process with `SeDebugPrivilege` can still terminate the protected process or its guardian directly, which is a denial of service rather than a bypass, and the lease then degrades the working key rather than preventing execution. Likewise, static secrets embedded directly inside a binary remain recoverable regardless of Ring 3 anti-analysis; always keep secrets external or verified solely through `SecretCommitment` + `VerifiedCapability` + `StaticSealedPayload`.

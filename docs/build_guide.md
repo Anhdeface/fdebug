@@ -1,6 +1,6 @@
 # Build Guide
 
-This guide details compilation prerequisites, `[profile.release]` hardening, `DIAGNOSTIC_MODE` metadata minimization, offline secret provisioning builds, `build.rs` entropy generation, and troubleshooting for `fuckDebug` (version 0.4.1).
+This guide details compilation prerequisites, `[profile.release]` hardening, `DIAGNOSTIC_MODE` metadata minimization, offline secret provisioning builds, `build.rs` entropy generation, and troubleshooting for `fuckDebug` (version 0.4.2).
 
 Related documentation:
 - [Architecture Specification](architecture.md)
@@ -25,7 +25,7 @@ Related documentation:
   ```toml
   [package]
   name = "fuckDebug"
-  version = "0.4.1"
+  version = "0.4.2"
   edition = "2021"
   build = "build.rs"
 
@@ -41,8 +41,17 @@ Related documentation:
       "Win32_System_Kernel",
       "Win32_System_Threading",
       "Win32_System_Diagnostics_ToolHelp",
+      "Win32_Security_WinTrust",
+      "Win32_Security_Cryptography",
+      "Win32_Security_Cryptography_Catalog",
+      "Win32_Security_Cryptography_Sip",
+      "Win32_System_Pipes",
+      "Win32_System_IO",
+      "Win32_System_SystemInformation",
+      "Win32_System_WindowsProgramming",
   ] }
   ```
+  `Win32_System_Diagnostics_Debug` provides the guardian's debugging surface (`DebugActiveProcess`, `DebugSetProcessKillOnExit`, `WaitForDebugEvent`, `ContinueDebugEvent`); `Win32_System_Pipes` / `Win32_System_IO` provide the shared-memory mapping and events used for the lease; `Win32_System_SystemInformation` provides `QueryUnbiasedInterruptTime` and boot/creation timestamps.
   All cryptographic primitives (`sha256`, `hmac_sha256`, `derive_domain_key`, `sha256_ctr_xor`, `constant_time_eq`) are implemented in pure Rust `std` with **zero** extra external dependencies, keeping builds deterministic and offline-friendly.
 
 ---
@@ -146,7 +155,15 @@ cargo build --release --example crackme
 cargo test -- --test-threads=1
 cargo test --manifest-path verification_suite/Cargo.toml --lib -- --test-threads=1
 cargo test --manifest-path verification_suite/Cargo.toml --test e2e_hardening_suite -- --test-threads=1
+
+# Guardian proofs (lease, key binding, end-to-end watchdog)
+cargo test --manifest-path verification_suite/Cargo.toml --test defect_guardian_lease -- --test-threads=1
+cargo test --manifest-path verification_suite/Cargo.toml --test defect_guardian_binding -- --test-threads=1
+cargo test --manifest-path verification_suite/Cargo.toml --test defect_guardian_api -- --test-threads=1
+cargo test --manifest-path verification_suite/Cargo.toml --test defect_guardian_watchdog_e2e -- --test-threads=1
 ```
+
+> The end-to-end guardian tests spawn real processes and attach a real debug port. They require a normal interactive Windows session: they are skipped or degrade to `Unwitnessed` under restrictive CI sandboxes, and they must not be run concurrently with any other debugger attached to the test binary.
 
 ### Build Artifacts Layout
 

@@ -1,6 +1,6 @@
 # fuckDebug API Reference
 
-Authoritative technical reference for the public application programming interface (API) of crate `fuckDebug` (version 0.4.1).
+Authoritative technical reference for the public application programming interface (API) of crate `fuckDebug` (version 0.4.2).
 
 ---
 
@@ -8,7 +8,7 @@ Authoritative technical reference for the public application programming interfa
 
 ### 1.1 Package Identity
 - **Cargo Package Name**: `fuckDebug`
-- **Current Version**: `0.4.1`
+- **Current Version**: `0.4.2`
 - **Rust Edition**: `2021`
 - **Primary Target Platform**: Windows x86_64 (`target_os = "windows"`, `target_arch = "x86_64"`) with portable non-Windows compilation support for `verification`, `environment`, and `Protector` verification flows.
 - **External Dependencies**: `windows = "0.51"` only (zero external cryptographic crates).
@@ -18,7 +18,7 @@ Authoritative technical reference for the public application programming interfa
 #### Package Aliasing (Recommended)
 ```toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.4.1" }
+fdebug = { package = "fuckDebug", version = "0.4.2" }
 ```
 
 ```rust
@@ -32,7 +32,7 @@ use fdebug::protector::{
     SecureVault, StaticSealedPayload, VerificationError, VerifiedCapability,
 };```
 
-*(Direct import via `fuckDebug = "0.4.1"` is equally supported; `rustc` emits a benign `non_snake_case` lint unless aliased.)*
+*(Direct import via `fuckDebug = "0.4.2"` is equally supported; `rustc` emits a benign `non_snake_case` lint unless aliased.)*
 
 ---
 
@@ -52,6 +52,7 @@ The library root (`src/lib.rs`) exports `pub mod protector;`. Within `fuckDebug:
 - **`tiny_vm`** *(Windows)*: 256-entry indirect-threaded VM (`vm_execute`, `vm_execute_with_keys`, `vm_execute_with_options`), Mode H rolling-key cipher, `DIAGNOSTIC_MODE`-gated `get_opcode_name`/`get_error_message`, and `SecureBuffer<N>`.
 - **`decoy_system`** *(Windows)*: Compile-time FNV-1a hashed decoy probes (`const_fnv1a_bytes`, `detect_decoy_tampering_by_hash`) and x86-64 prologue tamper scanner.
 - **`enhanced_veh`** *(Windows)*: 5-phase Master VEH, TEB/unwind validation, and `#[unsafe(naked)]` `safe_exit_stub()`.
+- **`watchdog`** *(Windows for the process plumbing; the lease protocol is portable)*: Guardian-process witness. `GuardianSession` / `Protector::guard()` / `Protector::protected_main()` are the intended surface; `GuardianLink`, `LeaseFrame`, `LeaseValidator`, `SessionIdentity`, `derive_working_key`, and `guarded_key` are the lower-level pieces. `legit_guardian` records the one legitimate debugger so Guarded mode does not trip the `anti_debug` sensors.
 
 ---
 
@@ -229,6 +230,13 @@ Calls `init_protector()` on Windows and constructs `Protector::new($seed)` (whic
 - `run_coupled` (via `CoupledLogic<T>`): Runs `operation(token)` and applies `Corruptible::corrupt_if_needed(token)`.
 - `pub fn get_detection_details(&self) -> DetectionDetails`
 
+#### Guardian Witness Methods
+- `pub fn attach_guardian(&self) -> Option<GuardianLink>` — Spawns the guardian process, preferring Guarded (`spawn_guarded`) and falling back to MonitorOnly (`spawn`). Returns `None` in CI, in a known-safe development environment, when this process *is* a guardian, or when the platform refuses to spawn one. `None` means "no witness", never "compromised".
+- `pub fn guard(&self) -> GuardianSession` — Recommended entry point; equivalent to `GuardianSession::attach()`. Never fails.
+- `pub fn protected_main<F, R>(&self, body: F) -> R where F: FnOnce(&mut GuardianSession) -> R` — Runs `body` while the guardian lives, so the process cannot outlive its watchdog.
+
+Requires `guardian_entry()` at the top of `main`, because the guardian is a re-execution of the same binary.
+
 ### 6.2 `SecureVault<T>` & `SecureResult<T>`
 - `SecureVault::new(value: T)` / `vault.unlock(&protector, |val, key| ...)`
 - `SecureResult::new(value: T)` / `into_inner()` / `into_inner_specialized()` / `into_inner_unsafe()` (requires `T: ContextualCorruption` on `into_inner()`).
@@ -269,6 +277,38 @@ Calls `init_protector()` on Windows and constructs `Protector::new($seed)` (whic
 - `anti_dump`: `init_anti_dump() -> bool`, `register_decoy_region(base, size) -> bool`, `clear_decoy_regions()`, `read_decoy_regions_snapshot()`, `parse_ssn_from_stub(stub) -> Option<u32>`, `unsafe fn read_kuser_time_lock_free(base_addr) -> u64`, `unsafe fn check_system_liveness_via_kuser()`, `page_align_region(addr, size)`.
 - `tiny_vm`: `vm_execute(bc, enc, ctx) -> u64`, `vm_execute_with_keys(...) -> u64`, `vm_execute_with_options(..., enforce_anti_trace: bool) -> u64`, `get_opcode_name(op)` / `get_error_message(err)` (empty in release unless `DIAGNOSTIC_MODE` is enabled).
 - `decoy_system`: `const_fnv1a_bytes(bytes) -> u32`, `detect_decoy_tampering_by_hash(fn_hash: u32)`, `detect_decoy_tampering(function_name: &str)`, `is_decoy_payload_tampered(payload: &[u8]) -> bool`.
+
+### 8.5 `watchdog` (guardian process)
+
+Reachable as `protector::watchdog` and re-exported through `protector`. The guardian is a **second process**, not a thread, so its liveness is independent of anything an attacker does inside the protected process.
+
+#### Entry point (call first in `main`)
+- `pub fn guardian_entry()` — Runs the guardian loop and exits when this process was launched as a guardian, otherwise returns immediately. Without this call a spawned guardian would re-run the application (and spawn its own guardian) recursively.
+- `pub fn guardian_requested() -> bool` / `pub fn run_guardian_if_requested() -> bool` — Lower-level variants of the same check.
+
+#### High-level API (recommended)
+- `Protector::guard(&self) -> GuardianSession` — Attaches the strongest protection available and returns a session that owns the guardian and its lease-bound key together. Never fails.
+- `Protector::protected_main(&self, body)` — Runs `body(&mut GuardianSession)` with the guardian's lifetime scoped to the call.
+- `GuardianSession::level(&self) -> ProtectionLevel` — `Guarded` (debug port observed), `Monitored` (guardian runs without the port), or `Unwitnessed` (CI, safe development environment, or platform refusal).
+- `GuardianSession::working_key(&mut self) -> GuardedKey` — `Ok(key)` derived from the live lease, or `Err(garbage)` when the lease is invalid. There is no fallback to a previous key.
+- `GuardianSession::check(&mut self) -> Result<GuardianStatus, LeaseError>` and `GuardianSession::link(&mut self) -> Option<&mut GuardianLink>`.
+
+#### Low-level API
+- `GuardianLink::spawn() -> Option<GuardianLink>` (MonitorOnly) / `GuardianLink::spawn_guarded() -> Option<GuardianLink>` (Guarded).
+- `GuardianLink::check(&mut self) -> Result<GuardianStatus, LeaseError>`
+- `GuardianLink::working_key(&mut self) -> GuardedKey`
+- `GuardianLink::identity(&self) -> SessionIdentity`
+- `GuardianLink::register_as_legitimate_debugger(&self)` — Records the guardian in `legit_guardian`, keyed on pid **and** creation time.
+- `GuardianLink::guardian_alive(&self) -> bool` / `GuardianLink::terminate_guardian(&self)`
+- `pub fn self_has_debug_port() -> bool` / `pub fn unbiased_now() -> u64`
+
+#### Lease protocol (pure, platform-independent)
+- `encode_frame(&LeaseFrame, &[u8; 32]) -> [u8; 64]` / `decode_frame(&[u8; 64], &[u8; 32]) -> Result<LeaseFrame, LeaseError>`
+- `LeaseValidator::new(max_age)` / `LeaseValidator::validate(frame, now) -> Result<(), LeaseError>`
+- `derive_working_key(session_key, identity, frame) -> [u8; 32]` / `guarded_key(session_key, identity, outcome) -> GuardedKey`
+- `LeaseError`: `Empty`, `Torn`, `Forged`, `Stale`, `Rollback`, `Degraded(status)`
+- `SessionIdentity`: `guardian_pid`, `target_pid`, `boot_id`, `target_created`, `generation`
+- Constants: `FRAME_SIZE = 64`, `LEASE_PERIOD_MS = 200`, `DEFAULT_MAX_AGE_100NS` (5 s), `STATUS_DEBUG_PORT`, `STATUS_TARGET_ALIVE`, `STATUS_HW_BREAKPOINT`, `DEGRADED_SEED`.
 
 ---
 

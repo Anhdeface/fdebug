@@ -1,6 +1,6 @@
 # Formal Verification & Defect Remediation Ledger
 
-This document provides the formal mathematical specification, deductive proof models, property-based testing framework, and historical defect remediation ledger for `fuckDebug` (version 0.4.1).
+This document provides the formal mathematical specification, deductive proof models, property-based testing framework, and historical defect remediation ledger for `fuckDebug` (version 0.4.2).
 
 Related documentation:
 - [Architecture Specification](architecture.md)
@@ -24,8 +24,8 @@ The verification infrastructure for `fuckDebug` is implemented within the `verif
 |     Verus Formal Deductive    |             |   Bolero Property-Based       |
 |          SMT Proofs           |             |       Fuzzing Suite           |
 +-------------------------------+             +-------------------------------+
-| * Bitvector arithmetic        |             | * 158 Library tests(114 Bolero|
-|   modulo 2^32 and 2^64        |             |   harnesses, 31 Verus, 13 shim)|
+| * Bitvector arithmetic        |             | * 162 Library tests(120 Bolero|
+|   modulo 2^32 and 2^64        |             |   harnesses, 31 Verus, 11 shim)|
 | * Z3 SMT solver verification  |             | * 146 E2E Hardening tests     |
 | * Zero unverified axioms      |             | * Dynamic boundary fuzzing    |
 | * Zero proof admissions       |             | * Metamorphic testing         |
@@ -225,7 +225,7 @@ $$\text{plain} = (\text{raw} \oplus K_t \oplus \text{token} \oplus \text{salt}) 
 
 ## 3. Bolero Property-Based Fuzzing Suite
 
-The verification sub-workspace includes 158 `--lib` verification tests in `verification_suite/src/lib.rs` (114 tests across all 12 Bolero harness modules, 31 Verus `mod tests` runtime cross-checks alongside live Bolero `exec_*` companion checks across all 10 Verus modules, and 13 module shim equivalence tests), plus 146 opaque-box `bolero::check!` tests in `verification_suite/tests/e2e_hardening_suite.rs`.
+The verification sub-workspace includes 162 `--lib` verification tests in `verification_suite/src/lib.rs` (120 tests across all 13 Bolero harness modules, 31 Verus `mod tests` runtime cross-checks alongside live Bolero `exec_*` companion checks across all 10 Verus modules, and 11 module shim equivalence tests), plus 146 opaque-box `bolero::check!` tests in `verification_suite/tests/e2e_hardening_suite.rs`.
 
 ### 3.1 Harness Census by Module
 
@@ -235,18 +235,18 @@ The verification sub-workspace includes 158 `--lib` verification tests in `verif
 | TinyVM 2.0 | `test_tiny_vm.rs` | 10 | Stack bounds clamping, rolling-key roundtrip bijectivity, all 37 opcodes (`op_call`/`op_ret`), unaligned & multi-region `VirtualQuery` cross-page memory reads/writes, concurrent key snapshots, LTP permutation injectivity |
 | Hardware Entropy | `test_hardware_entropy.rs` | 6 | FNV-1a non-commutativity, single-bit flip sensitivity, CPUID determinism, fallback RDTSC mixing, zero-cancellation guard |
 | PE Integrity | `test_pe_integrity.rs` | 7 | Section sharding bounds, hostile PE header validation, concurrent atomic CAS token evolution, single-step invertibility, tamper cascade |
-| Anti-Debug | `test_anti_debug.rs` | 9+ | Prior-window timing MAD spike detection ($n = 5..=8$), atomic CAS `GOLDEN_MARKER_HASH`, full `Dr0..3`/`Dr7.GD`/anomalous-`Dr7`/`TF` sanitization, `erase_pe_header_at` multi-region PE validation, `INT3` non-involutory latch, `DetectionVector` checksum/rotation, lock-free `DV_LOCK_OWNER` / `DV_SEQ` seqlock recovery under live VEH `ExitThread(0)`, `sha256_ctr_xor` stream roundtrip & poison divergence, TLS poison retention, driver blacklist |
+| Anti-Debug | `test_anti_debug.rs` | 9 | Prior-window timing MAD spike detection ($n = 5..=8$), atomic CAS `GOLDEN_MARKER_HASH`, full `Dr0..3`/`Dr7.GD`/anomalous-`Dr7`/`TF` sanitization, `erase_pe_header_at` multi-region PE validation, `INT3` non-involutory latch, `DetectionVector` checksum/rotation, lock-free `DV_LOCK_OWNER` / `DV_SEQ` seqlock recovery under live VEH `ExitThread(0)`, `sha256_ctr_xor` stream roundtrip & poison divergence, TLS poison retention, driver blacklist |
 | Anti-Dump | `test_anti_dump.rs` | 8 | Overflow-free page alignment, `DECOY_REGIONS` seqlock snapshots, live hardware-watchpoint `DECOY_SEQ` even-parity recovery under VEH `ExitThread(0)`, guard page quarantine, PE header selective erasure, KUSER liveness decision, indirect syscall SSN parsing |
 | Enhanced VEH | `test_enhanced_veh.rs` | 11 | Phase 1 `.text` bounds filtering, live OS `TF` single-step, same-thread `INTEGRITY_LOCK_OWNER` + live hardware watchpoint VEH `ExitThread(0)` lock-release & decoy-tamper deadlock freedom (`probe1b`/`probe1c`), `safe_exit_stub` Windows x64 ABI stack realignment across FLS SSE `movaps` callbacks, DRx TinyVM equivalence (`Dr7.GD` rejection) & concurrency, `Dr0..3`/`Dr7`/`TF`-sanitizing poisoning redirection, TEB stack unwind bounds |
-| Decoy System | `test_decoy_system.rs` | 6+ | Honeypot trap execution, hashed decoy probe dispatch (`const_fnv1a_bytes`), clean x64 prologue soundness, 5-step instruction decoder completeness (incl. `push imm32; ret` and `mov r64, imm64; call/jmp r64`), zero-checksum guard, polynomial rolling hash sensitivity |
+| Decoy System | `test_decoy_system.rs` | 6 | Honeypot trap execution, hashed decoy probe dispatch (`const_fnv1a_bytes`), clean x64 prologue soundness, 5-step instruction decoder completeness (incl. `push imm32; ret` and `mov r64, imm64; call/jmp r64`), zero-checksum guard, polynomial rolling hash sensitivity |
 | Global State | `test_global_state.rs` | 19 | Additive scattering conservation, `try_add_suspicion` lock-free `PENDING_VEH_SUSPICION` deferred accumulation & `try_lock()` load sensor, thread-owned `INTEGRITY_LOCK_OWNER` / `DECOY_WRITE_LOCK_OWNER` exclusion across `safe_exit_stub` (`ExitThread(0)`), SipHash validation roundtrip, 64/64 active/decoy partition, time decay bounds, `INTEGRITY_LOCK_OWNER` concurrency, non-involutory poisoning, honeytrap alarm, one-way trip-latch restoration across iterations |
-| Protector Facade | `test_protector.rs` | 11+ | Clean `run_secure`/vaults, `expected_clean_token_for_process()`, `evaluate_stealth_header_state`, post-init `erase_pe_header` 264B stealth parity, `sha256_ctr_xor` `encrypt_data`/`decrypt_data`, `seal_authenticated`/`unseal_authenticated`, `verify_secret`/`verify_secret_with_env_gate` + `EnvironmentPolicy` opt-in gating, `SecureResult::into_inner` (incl. `i64`), UTF-8/`u32::MAX` soft corruption, subprocess isolation |
+| Protector Facade | `test_protector.rs` | 11 | Clean `run_secure`/vaults, `expected_clean_token_for_process()`, `evaluate_stealth_header_state`, post-init `erase_pe_header` 264B stealth parity, `sha256_ctr_xor` `encrypt_data`/`decrypt_data`, `seal_authenticated`/`unseal_authenticated`, `verify_secret`/`verify_secret_with_env_gate` + `EnvironmentPolicy` opt-in gating, `SecureResult::into_inner` (incl. `i64`), UTF-8/`u32::MAX` soft corruption, subprocess isolation |
 | Public Key Material | `test_public_key_material.rs` | 2 | Stream keystream non-reconstructibility from public state (exhaustive $2^{16}$ `(enc, vm)` search), one-way trip latch & suspicion non-resettability from external writes |
 | String Obfuscation | `test_string_obfuscation.rs` | 11 | Offline key-space enumeration (A1), ciphertext frequency leakage (A2), public-location key derivability (A3), hardened roundtrip, SplitMix64 permutation, keystream non-constancy, aggregate collision-rate bound |
-| Obfuscation Guard | `test_obfuscation_guard.rs` | 3 | Active schedule is hardened, no bare security plaintext in `src/`, obfuscation macros actually wired in (mutation-verified) |
+| Obfuscation Guard | `test_obfuscation_guard.rs` | 5 | Active schedule is hardened, no bare security plaintext in `src/`, obfuscation macros actually wired in (mutation-verified) |
 | Verus Proof Models | `verus_proofs/*.rs` | 31 | SMT model runtime cross-checks across 10 modules (`pe_integrity_math`, `seed_orchestration`, `global_state_invariants`, `tiny_vm_semantics`, `anti_dump_decoy_invariants`, `stealth_veh_invariants`, `silent_corruption_math`, `anti_debug_invariants`, `public_key_material_proofs`, `string_obfuscation_proofs`) |
-| Module Shims | `shims/*.rs` | 9 | Shim boundary equivalence with parent crate private functions |
-| **Total (`--lib`)** | | **158** | **100% Pass Rate under single-threaded execution (`-- --test-threads=1`)** |
+| Module Shims | `shims/*.rs` | 11 | Shim boundary equivalence with parent crate private functions |
+| **Total (`--lib`)** | | **162** | **100% Pass Rate under single-threaded execution (`-- --test-threads=1`)** |
 
 ### 3.2 Execution Instructions
 
@@ -268,7 +268,7 @@ cargo test --manifest-path verification_suite/Cargo.toml --lib
 #### Execution Verification Output
 
 ```text
-running 134 tests
+running 162 tests
 test bolero_harnesses::test_anti_debug::prop_anti_debug_detection_vector_runtime ... ok
 test bolero_harnesses::test_anti_debug::prop_anti_debug_detection_vector_seqlock_recovery_under_veh ... ok
 test bolero_harnesses::test_anti_debug::prop_anti_debug_driver_and_device_blacklist_matching ... ok
@@ -278,7 +278,7 @@ test bolero_harnesses::test_anti_debug::prop_anti_debug_erase_pe_header_at_safet
 test verus_proofs::tiny_vm_semantics::tests::test_tinyvm_lifo_conservation_model_runtime ... ok
 test verus_proofs::tiny_vm_semantics::tests::test_wrapping_arithmetic_invariance_runtime ... ok
 
-test result: ok. 134 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 162 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
 ---
@@ -367,18 +367,33 @@ This section compiles the definitive ledger of historical architectural and impl
 | **FLAW-16** | TinyVM | False-positive suspicion score inverted normal arithmetic operations from addition to subtraction. | Remediated state decoupling to prevent non-malicious score accumulation from inverting opcodes. |
 | **FLAW-17** | Memory Audit | Unencoded TinyVM bytecode in memory checkpoints triggered `op_trap` and returned `detected = false`. | Remediated memory integrity check to execute encoded bytecode through rolling-key cipher. |
 
+### 4.6 Guardian Witness Defects (GD-01 to GD-08)
+
+The guardian is an out-of-process witness: a second copy of the binary attaches as the debugger of the protected process, holds the process's single debug port, and publishes an authenticated lease. Each defect below was found by the guardian proofs in `verification_suite/tests/defect_guardian_*.rs` (27 tests: 10 lease, 8 binding, 5 API, 4 end-to-end).
+
+| Defect ID | Title | Root Cause | Remediated Implementation | Verification File |
+|---|---|---|---|---|
+| **GD-01** | Self-Attach Assumption | The design assumed `DebugActiveProcess(GetCurrentProcessId())` would let a process debug itself. | Windows returns `0x80070005` (`ACCESS_DENIED`) for self-attach on modern NT; the witness is therefore a **separate process**, and the binary re-executes itself in the guardian role. | `defect_guardian_watchdog_e2e.rs` |
+| **GD-02** | Unauthenticated Heartbeat | A plain liveness ping could be forged by any process that could write the shared block, and proved nothing about the sender's identity. | 64-byte lease frame with an HMAC-SHA256 tag over the frame body, keyed by a per-session key. | `defect_guardian_lease.rs` |
+| **GD-03** | Torn Frame Acceptance | A reader could observe a half-written frame and accept a mix of old and new fields. | Seqlock: `seq` is odd while writing and even when stable; the reader retries unless both the pre- and post-read sequence values are equal and even. | `defect_guardian_lease.rs` |
+| **GD-04** | Replay & Rollback | A captured, still-authentic frame could be replayed after the guardian died, or an older generation re-substituted. | Freshness check against `QueryUnbiasedInterruptTime` (`DEFAULT_MAX_AGE_100NS`) plus a monotonic generation check; `LeaseError::Stale` / `LeaseError::Rollback`. | `defect_guardian_lease.rs` |
+| **GD-05** | Fail-Open Key Fallback | Returning the last known-good key on lease failure would restore exactly the bypass the lease exists to close. | Every `LeaseError` yields `Err(garbage)` derived from `DEGRADED_SEED`; there is no cached or clean fallback path. | `defect_guardian_binding.rs` |
+| **GD-06** | Unbound Working Key | A key derived only from the session secret would remain valid if the frame were transplanted to another process or boot session. | `derive_working_key` binds `guardian_pid`, `target_pid`, `boot_id`, `target_created`, and `generation` into the HMAC input; any single bit flip yields an unrelated key. | `defect_guardian_binding.rs` |
+| **GD-07** | Debug Event Pump Thread Mismatch | Debug events were pumped on a different thread than the one that called `DebugActiveProcess`, which hangs delivery and freezes the target indefinitely. | Attach and the `WaitForDebugEvent`/`ContinueDebugEvent` loop run on the same worker thread; the initial attach `EXCEPTION_BREAKPOINT` is acknowledged with `DBG_CONTINUE`, and later exceptions are forwarded with `DBG_EXCEPTION_NOT_HANDLED` so the target's VEH still runs. | `defect_guardian_watchdog_e2e.rs` |
+| **GD-08** | Guardian Trips Own Anti-Debug | Guarded mode genuinely sets PEB `BeingDebugged`, so the protected process's own sensors alarmed on its legitimate witness. | `legit_guardian` records the guardian PID **and** creation timestamp; `check_peb_safety` suppresses only the debug-port indicator while all other sensors stay active. A recycled or spoofed PID does not match the creation time. | `defect_guardian_api.rs` |
+
 ---
 
 ## 5. Analysis of Failing Reproduction Tests
 
-The test suite in `verification_suite/tests/` contains 35 integration test binaries. When executed, 30 binaries pass completely, while 5 legacy pre-fix reproduction binaries exhibit expected pre-fix divergence failures:
-- `adversarial_challenger_m1.rs` (1 failed test)
-- `repro_defects.rs` (2 failed tests)
-- `defect_proofs.rs` (3 failed tests)
-- `adversarial_challenger_m2.rs` (1 failed test — asserts legacy UTF-8 `"🦀"` no-op bug; see Section 10)
-- `e2e_layer2_test_suite.rs` (2 failed tests — asserts legacy standalone `.md` files removed under the zero-new-docs rule)
+The test suite in `verification_suite/tests/` contains 46 integration test binaries, and all of them pass under single-threaded execution. The five legacy pre-fix reproduction binaries that used to diverge now pass as well, because the assertions were reconciled with the remediated production code:
+- `adversarial_challenger_m1.rs`
+- `repro_defects.rs`
+- `defect_proofs.rs`
+- `adversarial_challenger_m2.rs` (formerly asserted the legacy UTF-8 `"🦀"` no-op bug; see Section 10)
+- `e2e_layer2_test_suite.rs` (formerly asserted standalone `.md` files that no longer exist under the zero-new-docs rule)
 
-These test failures are deliberate: each failing test was authored specifically to reproduce an unpatched defect condition. Because production code in `src/` has been remediated, tests that assert the presence of the pre-remediation defect now fail.
+The subsections below preserve the original failure output and analysis for each of these tests. They are kept as the historical record of the defect each test was written to reproduce, not as a description of current behaviour.
 
 ### 5.1 `adversarial_challenger_m1.rs`
 
