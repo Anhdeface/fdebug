@@ -53,6 +53,8 @@ The library root (`src/lib.rs`) exports `pub mod protector;`. Within `fuckDebug:
 - **`decoy_system`** *(Windows)*: Compile-time FNV-1a hashed decoy probes (`const_fnv1a_bytes`, `detect_decoy_tampering_by_hash`) and x86-64 prologue tamper scanner.
 - **`enhanced_veh`** *(Windows)*: 5-phase Master VEH, TEB/unwind validation, and `#[unsafe(naked)]` `safe_exit_stub()`.
 - **`watchdog`** *(Windows for the process plumbing; the lease protocol is portable)*: Guardian-process witness. `GuardianSession` / `Protector::guard()` / `Protector::protected_main()` are the intended surface; `GuardianLink`, `LeaseFrame`, `LeaseValidator`, `SessionIdentity`, `derive_working_key`, and `guarded_key` are the lower-level pieces. `legit_guardian` records the one legitimate debugger so Guarded mode does not trip the `anti_debug` sensors.
+- **`authenticode`** *(Windows)*: Signer verification for the running image (`inspect_current_image`, `current_image_is_trusted`, `SignaturePolicy`, `SignatureVerdict`, `Thumbprint`). This answers "built by whom", which `.text` hashing cannot: a hash proves the bytes did not change, not who produced them.
+- **`build_identity`** *(all platforms)*: Build-time source digest (`SOURCE_TREE_DIGEST`, `source_tree_digest_hex`, `matches_expected_source_digest`). This answers "built from what".
 
 ---
 
@@ -203,6 +205,10 @@ Calls `init_protector()` on Windows and constructs `Protector::new($seed)` (whic
 - `pub fn policy(&self) -> EnvironmentPolicy`
 - `pub fn assess_environment(&self) -> EnvironmentAssessment`
 
+#### Signer Verification Methods *(Windows)*
+- `pub fn require_signer(self, thumbprint: authenticode::Thumbprint) -> Self` / `pub fn required_signer(&self) -> Option<authenticode::Thumbprint>`
+- `pub fn signature_verdict(&self) -> authenticode::SignatureVerdict`
+
 > `expected_clean_token()` and `is_clean_token(token)` were **removed**. Exposing both made
 > `is_clean_token(expected_clean_token())` a tautology, which reduced the capability model to a
 > no-op. Verification now yields a linear `VerifiedCapability` via `verify_secret()`.
@@ -228,6 +234,7 @@ Calls `init_protector()` on Windows and constructs `Protector::new($seed)` (whic
 #### Execution & Diagnostic Methods
 - `run_secure` (via `ShieldedExecution<T>`): Validates stealth state (`STEALTH_BASELINE`), runs `heartbeat()` (timing checks gated on `self.policy.enable_timing_checks`), and supplies `compute_runtime_token_from_state(score, poison)`.
 - `run_coupled` (via `CoupledLogic<T>`): Runs `operation(token)` and applies `Corruptible::corrupt_if_needed(token)`.
+- `run_guarded<F, T>(&self, operation: F) -> T` *(non-Windows targets only)*: Runs `operation` with the runtime transformation token after the same checks as `run_secure`. The token is for coupling only -- it is **not** a capability, and callers must not branch on its value. On Windows, use `run_secure` via `ShieldedExecution<T>` instead; `run_guarded` is not defined there.
 - `pub fn get_detection_details(&self) -> DetectionDetails`
 
 #### Guardian Witness Methods
@@ -270,6 +277,13 @@ Requires `guardian_entry()` at the top of `main`, because the guardian is a re-e
 ### 8.3 `global_state` & `anti_debug`
 - `DetectionSeverity` (`Low = 10`, `Medium = 30`, `High = 60`, `Critical = 100`), `DetectionDetails`
 - `get_suspicion_score() -> u32`, `get_combined_score() -> u64`, `add_suspicion(severity)`, `try_add_suspicion(severity) -> bool`, `add_suspicion_at(severity, id)`, `recalculate_global_integrity()`, `validate_global_integrity() -> bool`, `initialize_veh_protection()` (warm-ups core integrity/VEH only; does not auto-run VM/CI/timing/driver checks).
+
+Curated anti-debug detectors re-exported through `protector` (these read state; they never mutate it):
+- `check_drivers()`, `checkpoint_exception_handling()`, `checkpoint_hypervisor_detection()`, `checkpoint_integrity_self_hash() -> bool`, `checkpoint_memory_integrity()`, `checkpoint_timing_anomaly()`
+- `is_safe_development_environment() -> bool` -- consulted by `attach_guardian`; the guardian is not spawned in CI or on a known-safe development host.
+
+Curated TinyVM surface re-exported through `protector`: `encode_bytecode`, `encode_bytecode_array`, `encode_bytecode_array_with_keys`, `encode_bytecode_with_keys`, `vm_execute`, `vm_execute_committed`, `vm_execute_with_keys`, `vm_execute_with_options`, `VmOp`, `ANTI_TRACE_CYCLE_THRESHOLD`.
+
 - `anti_debug::encrypt_data(plaintext)` / `anti_debug::decrypt_data(ciphertext)` — Reachable via `protector::anti_debug`; `sha256_ctr_xor` with a deterministic domain nonce and poison-divergent keying. Same caveat as `Protector::obfuscate`: not a cipher, no integrity.
 - `anti_debug::checkpoint_integrity_self_hash() -> bool` — Verifies both marker bounds and `verify_code_range_integrity`.
 
@@ -309,6 +323,23 @@ Reachable as `protector::watchdog` and re-exported through `protector`. The guar
 - `LeaseError`: `Empty`, `Torn`, `Forged`, `Stale`, `Rollback`, `Degraded(status)`
 - `SessionIdentity`: `guardian_pid`, `target_pid`, `boot_id`, `target_created`, `generation`
 - Constants: `FRAME_SIZE = 64`, `LEASE_PERIOD_MS = 200`, `DEFAULT_MAX_AGE_100NS` (5 s), `STATUS_DEBUG_PORT`, `STATUS_TARGET_ALIVE`, `STATUS_HW_BREAKPOINT`, `DEGRADED_SEED`.
+
+### 8.6 `authenticode` *(Windows)* and `build_identity`
+
+These two modules answer the two questions that integrity hashing alone cannot: *who built this image*, and *from what source*.
+
+`authenticode`:
+- `pub type Thumbprint = [u8; 20]` / `pub struct SignaturePolicy { required_signer: Thumbprint }` / `SignaturePolicy::require_signer(thumbprint)`
+- `pub enum SignatureVerdict`: `Unsigned`, `SignedBy(Thumbprint)`, `SignedByOther { actual }`, `Invalid`, `Unavailable`
+- `SignatureVerdict::is_trusted(policy: Option<&SignaturePolicy>) -> bool` / `is_trusted_default() -> bool`
+- `inspect_current_image(policy: Option<&SignaturePolicy>) -> SignatureVerdict` / `current_image_is_trusted(policy: Option<&SignaturePolicy>) -> bool`
+
+Policy semantics worth knowing before relying on this: with `None`, an **unsigned** image is still accepted -- only a *present but broken* signature is rejected. `Invalid` is always rejected regardless of policy. The thumbprint is an identifier, not a security primitive; the signature itself is verified by the OS. On non-Windows targets the implementation reports `Unavailable`.
+
+`build_identity`:
+- `pub const SOURCE_TREE_DIGEST: (u64, u64)` -- generated by `build.rs` into `OUT_DIR/source_digest.rs`
+- `pub fn source_tree_digest_hex() -> String`
+- `pub fn matches_expected_source_digest(expected: (u64, u64)) -> bool`
 
 ---
 
