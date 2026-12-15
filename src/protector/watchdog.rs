@@ -61,6 +61,12 @@ pub const FRAME_SIZE: usize = 64;
 pub const LEASE_PERIOD_MS: u64 = 200;
 /// Default staleness budget before a lease is considered dead.
 pub const DEFAULT_MAX_AGE_100NS: u64 = 5 * 10_000_000; // 5 seconds
+/// Default budget for the gap between two consecutive frames.
+///
+/// The guardian publishes every [`LEASE_PERIOD_MS`] (200 ms). 1 second is five
+/// missed periods -- far beyond ordinary scheduler jitter, short enough that a
+/// debugger pausing the guardian is caught almost immediately.
+pub const DEFAULT_MAX_GAP_100NS: u64 = 10_000_000; // 1 second
 
 /// Guardian observed a populated debug port on the target.
 pub const STATUS_DEBUG_PORT: u32 = 1 << 0;
@@ -68,6 +74,20 @@ pub const STATUS_DEBUG_PORT: u32 = 1 << 0;
 pub const STATUS_TARGET_ALIVE: u32 = 1 << 1;
 /// Guardian observed an unexpected hardware breakpoint register state.
 pub const STATUS_HW_BREAKPOINT: u32 = 1 << 2;
+/// Guardian observed a debugger attached to *itself* (debug port/object, PEB
+/// flag, or armed hardware breakpoints on its own thread).
+///
+/// This is deliberately distinct from [`STATUS_DEBUG_PORT`], which describes
+/// the *target*: in Guarded mode the target is legitimately debugged by this
+/// guardian, while the guardian must never be debugged by anyone.
+pub const STATUS_GUARDIAN_DEBUGGED: u32 = 1 << 3;
+/// Guardian could not vouch for its own image (signature invalid, or not the
+/// signer the parent required).
+pub const STATUS_GUARDIAN_UNTRUSTED: u32 = 1 << 4;
+
+/// Every status bit that makes a lease unusable.
+pub const STATUS_DEGRADED_MASK: u32 =
+    STATUS_DEBUG_PORT | STATUS_HW_BREAKPOINT | STATUS_GUARDIAN_DEBUGGED | STATUS_GUARDIAN_UNTRUSTED;
 
 /// Why a lease frame was rejected (or accepted, for `Ok`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,7 +286,9 @@ pub fn guarded_key(
 /// Stateful freshness/replay checker held by the monitored process.#[derive(Clone, Debug)]
 pub struct LeaseValidator {
     max_age: u64,
+    max_gap: u64,
     last_tick: Option<u64>,
+    last_seq: u64,
     last_generation: u64,
 }
 
@@ -280,9 +302,26 @@ impl LeaseValidator {
     pub fn new(max_age: u64) -> Self {
         Self {
             max_age,
+            // A guardian publishes every LEASE_PERIOD_MS; allow generous
+            // scheduling slack but still notice a stall well before `max_age`.
+            max_gap: DEFAULT_MAX_GAP_100NS,
             last_tick: None,
+            last_seq: 0,
             last_generation: 0,
         }
+    }
+
+    /// Sets the budget for the gap *between* two accepted frames.
+    ///
+    /// `max_age` bounds how old a frame may be; `max_gap` bounds how long the
+    /// guardian may go quiet while the reader is watching. Both matter, and
+    /// they catch different things: a guardian suspended and then resumed
+    /// before the reader noticed still looks fresh by `max_age`, but the gap
+    /// between its frames gives the suspension away. Pass `u64::MAX` to
+    /// disable the cadence check.
+    pub fn with_max_gap(mut self, max_gap: u64) -> Self {
+        self.max_gap = max_gap;
+        self
     }
 
     /// Validates a frame against `now` (100ns units, monotonic).
@@ -298,14 +337,32 @@ impl LeaseValidator {
             if frame.tick < last {
                 return Err(LeaseError::Rollback);
             }
+            // Cadence: the guardian must keep publishing while we watch. A
+            // debugger that suspends the guardian -- even briefly -- shows up
+            // as a gap the guardian never intended, because it cannot control
+            // the clock while stopped. The frame is recorded first so a single
+            // stall is one error, not a permanent wedge.
+            if frame.tick.saturating_sub(last) > self.max_gap {
+                self.last_tick = Some(frame.tick);
+                self.last_seq = frame.seq;
+                self.last_generation = frame.generation;
+                return Err(LeaseError::Stale);
+            }
+        }
+        // Strictly older is a replay. An equal `seq` is the same frame read
+        // twice, which is legitimate: a reader may poll faster than the
+        // guardian publishes, and re-reading must not be an error.
+        if frame.seq < self.last_seq {
+            return Err(LeaseError::Rollback);
         }
         if frame.generation < self.last_generation {
             return Err(LeaseError::Rollback);
         }
         self.last_tick = Some(frame.tick);
+        self.last_seq = frame.seq;
         self.last_generation = frame.generation;
 
-        if frame.status & STATUS_DEBUG_PORT != 0 || frame.status & STATUS_HW_BREAKPOINT != 0 {
+        if frame.status & STATUS_DEGRADED_MASK != 0 {
             return Err(LeaseError::Degraded(frame.status));
         }
         Ok(())
@@ -468,6 +525,131 @@ mod win {
     const PROCESS_DEBUG_PORT: u32 = 7;
     /// `ProcessDebugObjectHandle`.
     const PROCESS_DEBUG_OBJECT: u32 = 30;
+    /// `ProcessDebugFlags`: 0 means "debugged"; 1 means "no debugger".
+    const PROCESS_DEBUG_FLAGS: u32 = 31;
+
+    /// Whether the *current* process has a debugger attached.
+    ///
+    /// Three independent kernel-side sources are checked, because each can be
+    /// absent in a different situation: the debug port is populated by classic
+    /// attach, the debug object handle exists for debugger-created processes,
+    /// and the flags word is zeroed whenever a debug object is present. The PEB
+    /// `BeingDebugged` byte is also read, since `DebugActiveProcess` sets it.
+    fn self_is_debugged() -> bool {
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let me = unsafe { GetCurrentProcess() };
+
+        let mut port: usize = 0;
+        let mut obj: usize = 0;
+        let mut flags: u32 = 1;
+        let mut ret = 0u32;
+        // SAFETY: pseudo-handle is always valid; each out-buffer is sized for
+        // its information class.
+        let (port, obj, flags) = unsafe {
+            let st_port = NtQueryInformationProcess(
+                me,
+                PROCESS_DEBUG_PORT,
+                &mut port as *mut usize as *mut c_void,
+                std::mem::size_of::<usize>() as u32,
+                &mut ret,
+            );
+            let st_obj = NtQueryInformationProcess(
+                me,
+                PROCESS_DEBUG_OBJECT,
+                &mut obj as *mut usize as *mut c_void,
+                std::mem::size_of::<usize>() as u32,
+                &mut ret,
+            );
+            let st_flags = NtQueryInformationProcess(
+                me,
+                PROCESS_DEBUG_FLAGS,
+                &mut flags as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+                &mut ret,
+            );
+            (
+                if st_port >= 0 { port } else { 0 },
+                if st_obj >= 0 { obj } else { 0 },
+                if st_flags >= 0 { flags } else { 1 },
+            )
+        };
+
+        // PEB.BeingDebugged: PEB at gs:[0x60], flag at +0x02.
+        //
+        // Reading gs:[0x62] directly would be wrong -- that is part of the PEB
+        // pointer itself, not the flag (this was FLAW-01).
+        let being_debugged: u8;
+        // SAFETY: gs:[0x60] is the TEB's PEB pointer on x86-64 Windows, and
+        // +0x02 is the BeingDebugged byte.
+        unsafe {
+            std::arch::asm!(
+                "mov {peb}, gs:[0x60]",
+                "mov {out}, byte ptr [{peb} + 0x02]",
+                peb = out(reg) _,
+                out = out(reg_byte) being_debugged,
+                options(nostack, preserves_flags)
+            );
+        }
+
+        port != 0 || obj != 0 || flags == 0 || being_debugged != 0
+    }
+
+    /// Whether this thread has armed hardware breakpoints.
+    ///
+    /// Hardware breakpoints are the classic way to trace a supervisor: they
+    /// leave no debug port, no debug object, and no PEB flag, so every check in
+    /// [`self_is_debugged`] passes while `Dr0..Dr3` silently stop execution.
+    ///
+    /// A clean thread has `Dr7 == 0`. This guardian never arms DRx for its own
+    /// use -- unlike the protected process, which uses a TinyVM heartbeat in
+    /// `Dr0` -- so any non-zero `Dr7`, any populated `Dr0..Dr3`, or `Dr7.GD`
+    /// (the "general detect" bit, which fires on any debug-register access) is
+    /// treated as hostile.
+    fn self_has_hw_breakpoints() -> bool {
+        use windows::Win32::System::Diagnostics::Debug::{
+            GetThreadContext, CONTEXT, CONTEXT_DEBUG_REGISTERS_AMD64,
+        };
+        use windows::Win32::System::Threading::GetCurrentThread;
+
+        // `GetThreadContext` requires the CONTEXT buffer to be 16-byte aligned
+        // (the Windows SDK declares `DECLSPEC_ALIGN(16)`), but the `windows`
+        // crate's CONTEXT only promises 8. Passing it directly fails with
+        // `ERROR_NOACCESS` depending on stack layout, so the buffer is forced
+        // to the alignment the API actually requires.
+        #[repr(C, align(16))]
+        struct AlignedContext(CONTEXT);
+
+        let mut ctx = AlignedContext(CONTEXT::default());
+        ctx.0.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
+        // SAFETY: pseudo-handle is valid, and the buffer is a correctly sized,
+        // 16-byte aligned CONTEXT with debug registers requested.
+        let ok = unsafe { GetThreadContext(GetCurrentThread(), &mut ctx.0) }.is_ok();
+        if !ok {
+            // Cannot tell: report hostile rather than silently clean. A failure
+            // here means the thread is already under someone else's control, or
+            // the context was rejected -- neither is a quiet state.
+            return true;
+        }
+        let ctx = ctx.0;
+        let armed = ctx.Dr7 != 0 || ctx.Dr0 != 0 || ctx.Dr1 != 0 || ctx.Dr2 != 0 || ctx.Dr3 != 0;
+        armed || (ctx.Dr7 & 0x2000) != 0
+    }
+
+    /// Whether the guardian's own image is trustworthy.
+    ///
+    /// `required_signer` is `None` when the parent configured no signer, which
+    /// keeps unsigned development builds usable. A *present but broken*
+    /// signature is always rejected, because that is evidence of tampering
+    /// rather than of an unconfigured build.
+    fn self_image_is_trusted(required_signer: Option<[u8; 20]>) -> bool {
+        use crate::protector::authenticode::{SignaturePolicy, SignatureVerdict};
+
+        let policy = required_signer.map(SignaturePolicy::require_signer);
+        match crate::protector::authenticode::inspect_current_image(policy.as_ref()) {
+            SignatureVerdict::Invalid => false,
+            v => v.is_trusted(policy.as_ref()),
+        }
+    }
 
     /// Whether this process currently has a populated debug port.
     ///
@@ -558,6 +740,8 @@ mod win {
     const ARG_ROLE: &str = "--fdbg-guardian";
     /// Present when the guardian should own the target's debug port.
     const ARG_GUARDED: &str = "--fdbg-guarded";
+    /// Optional signer thumbprint (40 hex chars) the guardian must verify itself against.
+    const ARG_SIGNER: &str = "--fdbg-signer";
 
     /// Whether this process was launched as a guardian.
     ///
@@ -588,6 +772,24 @@ mod win {
         let pipe = args.get(idx + 3)?.parse().ok()?;
         let generation = args.get(idx + 4).and_then(|g| g.parse().ok()).unwrap_or(1);
         Some((map, target, pipe, generation))
+    }
+
+    /// Parses the optional `--fdbg-signer <40 hex chars>` argument.
+    ///
+    /// Passed on the command line like the handles, so it needs no extra
+    /// channel; it is a public thumbprint, not a secret.
+    fn guardian_required_signer() -> Option<[u8; 20]> {
+        let args: Vec<String> = std::env::args().collect();
+        let idx = args.iter().position(|a| a == ARG_SIGNER)?;
+        let hex = args.get(idx + 1)?;
+        if hex.len() != 40 {
+            return None;
+        }
+        let mut out = [0u8; 20];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(out)
     }
 
     /// Drains debug events for the attached target.
@@ -672,6 +874,8 @@ mod win {
         let target = HANDLE(target_raw as isize);
 
         let guarded = std::env::args().any(|a| a == ARG_GUARDED);
+        // Optional signer requirement, passed by the parent as 20 hex bytes.
+        let required_signer = guardian_required_signer();
 
         let mut seq: u64 = 0;
         loop {
@@ -695,7 +899,12 @@ mod win {
                         &mut ret,
                     )
                 };
-                if st >= 0 && port != 0 {
+                // In Guarded mode the port *should* be populated -- by this
+                // guardian. Reporting it as an anomaly would make every guarded
+                // lease degraded and train callers to ignore the bit. What
+                // matters there is that this guardian still owns it, which is
+                // covered by kill-on-exit and by the guardian's self-audit.
+                if st >= 0 && port != 0 && !guarded {
                     status |= STATUS_DEBUG_PORT;
                 }
                 let mut obj: usize = 0;
@@ -709,9 +918,27 @@ mod win {
                         &mut ret,
                     )
                 };
-                if st2 >= 0 && obj != 0 {
+                // Same reasoning as the debug port above: in Guarded mode this
+                // guardian legitimately created the debug object.
+                if st2 >= 0 && obj != 0 && !guarded {
                     status |= STATUS_DEBUG_PORT;
                 }
+            }
+
+            // The guardian audits *itself* every round. This is the only place
+            // that can notice a debugger attached to the supervisor rather than
+            // to the supervised process, which is the natural way to trace a
+            // watchdog: leave the target's debug port alone and instrument the
+            // witness instead.
+            if self_is_debugged() {
+                status |= STATUS_GUARDIAN_DEBUGGED;
+            }
+            if self_has_hw_breakpoints() {
+                status |= STATUS_GUARDIAN_DEBUGGED;
+                status |= STATUS_HW_BREAKPOINT;
+            }
+            if !self_image_is_trusted(required_signer) {
+                status |= STATUS_GUARDIAN_UNTRUSTED;
             }
 
             seq += 2;
@@ -953,12 +1180,23 @@ mod win {
         /// until the guardian is recognized as legitimate.
         pub fn spawn_guarded() -> Option<Self> {
             let exe = std::env::current_exe().ok()?;
-            Self::spawn_inner(&exe, true)
+            Self::spawn_inner(&exe, true, None)
+        }
+
+        /// [`Self::spawn_guarded`] with a required signer thumbprint.
+        ///
+        /// The guardian verifies its *own* image against `signer` every lease
+        /// round and reports [`STATUS_GUARDIAN_UNTRUSTED`] if it does not match.
+        /// A guardian that cannot vouch for itself is not a witness worth
+        /// trusting, so the parent's lease degrades.
+        pub fn spawn_guarded_with_signer(signer: [u8; 20]) -> Option<Self> {
+            let exe = std::env::current_exe().ok()?;
+            Self::spawn_inner(&exe, true, Some(signer))
         }
 
         /// [`Self::spawn_guarded`] against an explicit guardian executable.
         pub fn spawn_guarded_with_exe(exe: &std::path::Path) -> Option<Self> {
-            Self::spawn_inner(exe, true)
+            Self::spawn_inner(exe, true, None)
         }
 
         /// [`Self::spawn`] against an explicit guardian executable.
@@ -967,10 +1205,14 @@ mod win {
         /// (inherited handles, key pipe, process lifetime) with a helper
         /// binary instead of the production entry point.
         pub fn spawn_with_exe(exe: &std::path::Path) -> Option<Self> {
-            Self::spawn_inner(exe, false)
+            Self::spawn_inner(exe, false, None)
         }
 
-        fn spawn_inner(exe: &std::path::Path, guarded: bool) -> Option<Self> {
+        fn spawn_inner(
+            exe: &std::path::Path,
+            guarded: bool,
+            required_signer: Option<[u8; 20]>,
+        ) -> Option<Self> {
             // SAFETY: standard Win32 object creation; handles are checked below.
             unsafe {
                 let sa = SECURITY_ATTRIBUTES {
@@ -1043,20 +1285,39 @@ mod win {
                     None,
                 );
 
-                let generation = 1u64;
+                // Each spawned guardian gets a fresh incarnation number, so a
+                // lease from a previous guardian cannot be replayed into this
+                // session: `LeaseValidator` rejects any generation that goes
+                // backwards. A constant here would make that check inert.
+                let generation = {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+                    NEXT_GENERATION.fetch_add(1, Ordering::SeqCst)
+                };
                 let guarded_arg = if guarded {
                     format!(" {ARG_GUARDED}")
                 } else {
                     String::new()
                 };
+                let signer_arg = match required_signer {
+                    Some(tp) => {
+                        let mut hex = String::with_capacity(40);
+                        for b in tp {
+                            hex.push_str(&format!("{b:02x}"));
+                        }
+                        format!(" {ARG_SIGNER} {hex}")
+                    }
+                    None => String::new(),
+                };
                 let mut cmdline: Vec<u16> = format!(
-                    "\"{}\" {ARG_ROLE} {} {} {} {}{}",
+                    "\"{}\" {ARG_ROLE} {} {} {} {}{}{}",
                     exe.display(),
                     map.0 as usize,
                     target.0 as usize,
                     key_read.0 as usize,
                     generation,
-                    guarded_arg
+                    guarded_arg,
+                    signer_arg
                 )
                 .encode_utf16()
                 .chain(std::iter::once(0))
@@ -1138,7 +1399,7 @@ mod win {
         pub fn check(&mut self) -> Result<GuardianStatus, LeaseError> {
             let frame = self.read_frame()?;
             Ok(GuardianStatus {
-                quiet: frame.status & (STATUS_DEBUG_PORT | STATUS_HW_BREAKPOINT) == 0,
+                quiet: frame.status & STATUS_DEGRADED_MASK == 0,
                 generation: frame.generation,
             })
         }

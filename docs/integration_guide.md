@@ -235,7 +235,10 @@ Operational rules:
 - `working_key()` returns `Err(garbage)` when the lease is stale, replayed, rolled back, torn, or forged. Never substitute a cached key on error; that reintroduces exactly the bypass the lease exists to close.
 - `Unwitnessed` is not a detection. Treat it as "no witness available" and keep the rest of your integrity checks active.
 - The lease clock is `QueryUnbiasedInterruptTime`, so sleeping or suspending the machine does not falsely expire the lease, while a frozen guardian does.
+- `working_key()` also fails on a cadence violation, not just age: a guardian paused by a debugger and resumed publishes a fresh frame, but the gap between frames exceeds `DEFAULT_MAX_GAP_100NS`. Tune with `LeaseValidator::with_max_gap` if your target machine has heavy scheduling contention.
 - Guarded mode sets the PEB `BeingDebugged` flag for the real guardian. `anti_debug` suppresses only the debug-port indicator, and only while `legit_guardian` matches both the guardian PID and its creation timestamp.
+- `working_key()` also fails when the guardian reports a problem with *itself*: `STATUS_GUARDIAN_DEBUGGED` (a debugger attached to the witness, or hardware breakpoints armed on it) or `STATUS_GUARDIAN_UNTRUSTED` (its own signature did not verify). These are distinct from `STATUS_DEBUG_PORT`, which describes the protected process and is deliberately not raised in Guarded mode.
+- Use `spawn_guarded_with_signer(thumbprint)` when you ship signed binaries. The guardian then verifies its own Authenticode signature each lease round, so a substituted guardian degrades the lease instead of silently witnessing. Leave it unset for unsigned development builds.
 
 ---
 

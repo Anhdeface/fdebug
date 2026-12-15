@@ -308,7 +308,7 @@ Reachable as `protector::watchdog` and re-exported through `protector`. The guar
 - `GuardianSession::check(&mut self) -> Result<GuardianStatus, LeaseError>` and `GuardianSession::link(&mut self) -> Option<&mut GuardianLink>`.
 
 #### Low-level API
-- `GuardianLink::spawn() -> Option<GuardianLink>` (MonitorOnly) / `GuardianLink::spawn_guarded() -> Option<GuardianLink>` (Guarded).
+- `GuardianLink::spawn() -> Option<GuardianLink>` (MonitorOnly) / `GuardianLink::spawn_guarded() -> Option<GuardianLink>` (Guarded) / `GuardianLink::spawn_guarded_with_signer([u8; 20]) -> Option<GuardianLink>` (Guarded, guardian verifies its own signer).
 - `GuardianLink::check(&mut self) -> Result<GuardianStatus, LeaseError>`
 - `GuardianLink::working_key(&mut self) -> GuardedKey`
 - `GuardianLink::identity(&self) -> SessionIdentity`
@@ -318,11 +318,11 @@ Reachable as `protector::watchdog` and re-exported through `protector`. The guar
 
 #### Lease protocol (pure, platform-independent)
 - `encode_frame(&LeaseFrame, &[u8; 32]) -> [u8; 64]` / `decode_frame(&[u8; 64], &[u8; 32]) -> Result<LeaseFrame, LeaseError>`
-- `LeaseValidator::new(max_age)` / `LeaseValidator::validate(frame, now) -> Result<(), LeaseError>`
+- `LeaseValidator::new(max_age)` / `LeaseValidator::with_max_gap(gap)` / `LeaseValidator::validate(frame, now) -> Result<(), LeaseError>`
 - `derive_working_key(session_key, identity, frame) -> [u8; 32]` / `guarded_key(session_key, identity, outcome) -> GuardedKey`
 - `LeaseError`: `Empty`, `Torn`, `Forged`, `Stale`, `Rollback`, `Degraded(status)`
 - `SessionIdentity`: `guardian_pid`, `target_pid`, `boot_id`, `target_created`, `generation`
-- Constants: `FRAME_SIZE = 64`, `LEASE_PERIOD_MS = 200`, `DEFAULT_MAX_AGE_100NS` (5 s), `STATUS_DEBUG_PORT`, `STATUS_TARGET_ALIVE`, `STATUS_HW_BREAKPOINT`, `DEGRADED_SEED`.
+- Constants: `FRAME_SIZE = 64`, `LEASE_PERIOD_MS = 200`, `DEFAULT_MAX_AGE_100NS` (5 s), `DEFAULT_MAX_GAP_100NS` (1 s), `STATUS_DEBUG_PORT`, `STATUS_TARGET_ALIVE`, `STATUS_HW_BREAKPOINT`, `STATUS_GUARDIAN_DEBUGGED`, `STATUS_GUARDIAN_UNTRUSTED`, `STATUS_DEGRADED_MASK`, `DEGRADED_SEED`.
 
 ### 8.6 `authenticode` *(Windows)* and `build_identity`
 

@@ -24,7 +24,8 @@
 
 use verification_suite::protector::watchdog::{
     decode_frame, encode_frame, LeaseError, LeaseFrame, LeaseValidator, DEFAULT_MAX_AGE_100NS,
-    FRAME_SIZE, STATUS_DEBUG_PORT, STATUS_HW_BREAKPOINT, STATUS_TARGET_ALIVE,
+    DEFAULT_MAX_GAP_100NS, FRAME_SIZE, STATUS_DEBUG_PORT, STATUS_DEGRADED_MASK,
+    STATUS_GUARDIAN_DEBUGGED, STATUS_GUARDIAN_UNTRUSTED, STATUS_HW_BREAKPOINT, STATUS_TARGET_ALIVE,
 };
 
 fn key() -> [u8; 32] {
@@ -136,7 +137,12 @@ fn prop_empty_block_is_empty() {
 /// **A guardian that reports an attached debugger is a detection.**
 #[test]
 fn prop_debug_port_status_is_degraded() {
-    for status in [STATUS_DEBUG_PORT, STATUS_HW_BREAKPOINT] {
+    for status in [
+        STATUS_DEBUG_PORT,
+        STATUS_HW_BREAKPOINT,
+        STATUS_GUARDIAN_DEBUGGED,
+        STATUS_GUARDIAN_UNTRUSTED,
+    ] {
         let f = frame(2, 1_000, 1, STATUS_TARGET_ALIVE | status);
         let decoded = decode_frame(&encode_frame(&f, &key()), &key()).unwrap();
         let mut v = LeaseValidator::new(DEFAULT_MAX_AGE_100NS);
@@ -145,6 +151,65 @@ fn prop_debug_port_status_is_degraded() {
             Err(LeaseError::Degraded(STATUS_TARGET_ALIVE | status))
         );
     }
+}
+
+/// **A guardian being debugged is rejected even when the target looks fine.**
+///
+/// This is the case the original status bits could not express. In Guarded
+/// mode the target's debug port is owned by the guardian itself, so it is
+/// *not* reported as an anomaly -- only a bit about the guardian can
+/// distinguish "my witness is tracing me" from "my witness is doing its job".
+#[test]
+fn prop_guardian_debugged_is_distinct_from_target_debug_port() {
+    let healthy = frame(2, 1_000, 1, STATUS_TARGET_ALIVE);
+    let traced = frame(
+        2,
+        1_000,
+        1,
+        STATUS_TARGET_ALIVE | STATUS_GUARDIAN_DEBUGGED,
+    );
+    let mut v = LeaseValidator::new(DEFAULT_MAX_AGE_100NS);
+    assert_eq!(v.validate(healthy, 1_000), Ok(()));
+    let mut v = LeaseValidator::new(DEFAULT_MAX_AGE_100NS);
+    assert!(matches!(
+        v.validate(traced, 1_000),
+        Err(LeaseError::Degraded(_))
+    ));
+}
+
+/// **Every degraded bit is covered by `STATUS_DEGRADED_MASK`.**
+///
+/// A bit that is defined but missing from the mask would be silently ignored
+/// by both `validate` and `GuardianStatus::quiet`.
+#[test]
+fn prop_degraded_mask_covers_every_degraded_bit() {
+    for bit in [
+        STATUS_DEBUG_PORT,
+        STATUS_HW_BREAKPOINT,
+        STATUS_GUARDIAN_DEBUGGED,
+        STATUS_GUARDIAN_UNTRUSTED,
+    ] {
+        assert_ne!(STATUS_DEGRADED_MASK & bit, 0, "{bit:#x} missing from mask");
+    }
+    // The liveness bit is not a degradation: a target that is alive is good.
+    assert_eq!(STATUS_DEGRADED_MASK & STATUS_TARGET_ALIVE, 0);
+}
+
+/// **A generation going backwards is a rejected replay.**
+///
+/// This is only meaningful because the parent now issues a fresh generation
+/// per guardian incarnation; with a constant generation the check could never
+/// fire. The test pins the validator's side of that contract.
+#[test]
+fn prop_validator_rejects_generation_regression() {
+    let mut v = LeaseValidator::new(DEFAULT_MAX_AGE_100NS);
+    let newer = frame(2, 1_000, 7, STATUS_TARGET_ALIVE);
+    assert_eq!(v.validate(newer, 1_000), Ok(()));
+    let older = frame(4, 1_100, 6, STATUS_TARGET_ALIVE);
+    assert_eq!(v.validate(older, 1_100), Err(LeaseError::Rollback));
+    // Same generation is accepted: the guardian legitimately republishes.
+    let same = frame(6, 1_200, 7, STATUS_TARGET_ALIVE);
+    assert_eq!(v.validate(same, 1_200), Ok(()));
 }
 
 /// **A machine suspend must not trip the dead-man switch.**
@@ -173,4 +238,79 @@ fn prop_slightly_future_frame_is_not_stale() {
     let decoded = decode_frame(&encode_frame(&f, &key()), &key()).unwrap();
     let mut v = LeaseValidator::new(DEFAULT_MAX_AGE_100NS);
     assert_eq!(v.validate(decoded, 1_000), Ok(()));
+}
+
+/// **A guardian that stops publishing is caught by cadence, not just age.**
+///
+/// The case `max_age` misses: a debugger suspends the guardian for a moment,
+/// then lets it run. The next frame is perfectly fresh (`now - tick` is tiny),
+/// so an age-only check sees nothing -- but the gap between consecutive
+/// frames betrays the suspension, because the guardian cannot advance the
+/// clock while it is stopped.
+#[test]
+fn prop_pause_between_frames_is_detected_by_cadence() {
+    let mut v = LeaseValidator::new(DEFAULT_MAX_AGE_100NS);
+
+    let first = frame(2, 10_000, 1, STATUS_TARGET_ALIVE);
+    assert_eq!(
+        v.validate(decode_frame(&encode_frame(&first, &key()), &key()).unwrap(), 10_000),
+        Ok(())
+    );
+
+    // Guardian was frozen for 3 s, then resumed and published at t = 13 s.
+    // The frame is *fresh* (age 0) but the gap is 3 s > DEFAULT_MAX_GAP_100NS.
+    let resumed = frame(4, 13_000_000, 1, STATUS_TARGET_ALIVE);
+    assert_eq!(
+        v.validate(
+            decode_frame(&encode_frame(&resumed, &key()), &key()).unwrap(),
+            13_000_000
+        ),
+        Err(LeaseError::Stale),
+        "a 3 s pause must be caught even though the frame itself is fresh"
+    );
+}
+
+/// **Normal cadence is not a false positive.**
+#[test]
+fn prop_normal_cadence_is_accepted() {
+    let mut v = LeaseValidator::new(DEFAULT_MAX_AGE_100NS);
+    // 200 ms period, well under the 1 s gap budget.
+    for i in 0..10u64 {
+        let tick = 10_000 + i * 2_000;
+        let f = frame(2 + i * 2, tick, 1, STATUS_TARGET_ALIVE);
+        assert_eq!(
+            v.validate(decode_frame(&encode_frame(&f, &key()), &key()).unwrap(), tick),
+            Ok(()),
+            "frame {i} at normal cadence must be accepted"
+        );
+    }
+}
+
+/// **Re-reading the same frame is not a rollback.**
+///
+/// A reader may poll faster than the guardian publishes; the same `seq` seen
+/// twice is the same frame, not a replay.
+#[test]
+fn prop_rereading_same_frame_is_not_rollback() {
+    let f = frame(2, 1_000, 1, STATUS_TARGET_ALIVE);
+    let decoded = decode_frame(&encode_frame(&f, &key()), &key()).unwrap();
+    let mut v = LeaseValidator::new(DEFAULT_MAX_AGE_100NS);
+    assert_eq!(v.validate(decoded, 1_000), Ok(()));
+    assert_eq!(v.validate(decoded, 1_000), Ok(()));
+}
+
+/// **Cadence can be disabled explicitly.**
+#[test]
+fn prop_max_gap_can_be_disabled() {
+    let mut v = LeaseValidator::new(DEFAULT_MAX_AGE_100NS).with_max_gap(u64::MAX);
+    let a = frame(2, 1_000, 1, STATUS_TARGET_ALIVE);
+    assert_eq!(
+        v.validate(decode_frame(&encode_frame(&a, &key()), &key()).unwrap(), 1_000),
+        Ok(())
+    );
+    let b = frame(4, 4_000_000, 1, STATUS_TARGET_ALIVE);
+    assert_eq!(
+        v.validate(decode_frame(&encode_frame(&b, &key()), &key()).unwrap(), 4_000_000),
+        Ok(())
+    );
 }
