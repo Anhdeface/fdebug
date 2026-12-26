@@ -35,7 +35,49 @@ pub use verification::{
     VerifiedCapability,
 };
 
+/// Everything [`Protector::report`] can say about the current process, in one
+/// value. Read-only telemetry; never a capability.
+#[derive(Clone, Copy, Debug)]
+pub struct ProtectionReport {
+    pub policy: EnvironmentPolicy,
+    pub environment: EnvironmentAssessment,
+    pub detection: DetectionDetails,
+    /// Signer thumbprint the protector requires, if any.
+    #[cfg(target_os = "windows")]
+    pub signer_required: Option<authenticode::Thumbprint>,
+    /// Whether the running image passed the policy above.
+    #[cfg(target_os = "windows")]
+    pub signer_trusted: bool,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl ProtectionReport {
+    /// On non-Windows the only meaningful fields are policy and environment.
+    pub fn is_clean(&self) -> bool {
+        !self.environment.any_anomaly()
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl ProtectionReport {
+    /// Whether every check this protector knows about is quiet.
+    pub fn is_clean(&self) -> bool {
+        !self.environment.any_anomaly() && self.detection.score == 0 && self.signer_trusted
+    }
+}
+
 pub mod watchdog;
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtectionLevel {
+    Unwitnessed,
+}
+
+#[cfg(not(target_os = "windows"))]
+pub type GuardedKey = Result<[u8; 32], [u8; 32]>;
+#[cfg(not(target_os = "windows"))]
+pub const DEGRADED_SEED: [u8; 32] = [0xA5; 32];
 
 /// Guardian watchdog surface: out-of-process liveness witness.
 #[cfg(target_os = "windows")]
@@ -104,15 +146,127 @@ pub use anti_debug::{
 /// ```
 pub mod prelude {
     pub use super::{
-        assess_environment, is_ci_environment, EnvironmentAssessment, EnvironmentPolicy, Protector,
-        SealedPayload, SecretCommitment, SecureVault, StaticSealedPayload, VerificationError,
-        VerifiedCapability,
+        assess_environment, is_ci_environment, App, EnvironmentAssessment, EnvironmentPolicy,
+        ProtectionReport, Protector, SealedPayload, SecretCommitment, SecureVault,
+        StaticSealedPayload, VerificationError, VerifiedCapability,
     };
     #[cfg(target_os = "windows")]
     pub use super::{
         encode_bytecode, get_detection_details, get_suspicion_score, guardian_entry, vm_execute,
         vm_execute_committed, DetectionDetails, GuardianSession, ProtectionLevel, VmOp,
     };
+}
+
+/// One object for the whole job: start protected, authorize a secret, do the
+/// licensed work.
+///
+/// This exists so an ordinary caller does not have to coordinate
+/// `guardian_entry` -> `Protector::new_with_policy` -> `protected_main` ->
+/// `working_key` -> `verify_secret` just to answer "is this a legitimate user
+/// running an untampered binary under a live watchdog?".
+///
+/// ```ignore
+/// use fdebug::protector::prelude::*;
+///
+/// fn main() {
+///     App::run(EnvironmentPolicy::default(), |app| {
+///         let key = read_key();
+///         let cap = app.authorize(&key, &COMMITMENT)?;
+///         // `cap` is a real capability, and `app.lease_key()` is bound to
+///         // the live guardian lease for this whole call.
+///         Ok(cap.unseal_static(&BANNER)?)
+///     });
+/// }
+/// ```
+///
+/// `App::run` calls `guardian_entry()` first, builds the `Protector` with the
+/// given policy, and runs the closure inside the guardian session. There is no
+/// order to get wrong and no half-initialized state to leak.
+pub struct App {
+    protector: Protector,
+    #[cfg(target_os = "windows")]
+    session: GuardianSession,
+}
+
+impl App {
+    /// Starts the application under the given policy and runs `body` while the
+    /// guardian witness is alive.
+    ///
+    /// `guardian_entry()` is called first, so the guardian re-execution exits
+    /// before `body` ever runs. On non-Windows the closure still runs with a
+    /// `Protector`, minus the guardian session.
+    pub fn run<F, R>(policy: EnvironmentPolicy, body: F) -> R
+    where
+        F: FnOnce(&mut App) -> R,
+    {
+        #[cfg(target_os = "windows")]
+        guardian_entry();
+
+        let protector = Protector::new_with_policy(get_dynamic_seed(), policy);
+        #[cfg(target_os = "windows")]
+        let mut app = {
+            let session = protector.guard();
+            App { protector, session }
+        };
+        #[cfg(not(target_os = "windows"))]
+        let mut app = App { protector };
+        body(&mut app)
+    }
+
+    /// Authorizes `candidate` against `commitment`, applying the policy passed
+    /// to [`Self::run`].
+    ///
+    /// This is the single credential check: returns a `VerifiedCapability` or a
+    /// typed `VerificationError`. Never a boolean.
+    pub fn authorize(
+        &self,
+        candidate: &[u8],
+        commitment: &SecretCommitment,
+    ) -> Result<VerifiedCapability, VerificationError> {
+        self.protector.authorize(candidate, commitment)
+    }
+
+    /// The working key bound to the live guardian lease.
+    ///
+    /// On success this key is a function of the session identity *and* the
+    /// current lease frame; on failure it is `Err(garbage)` from
+    /// [`DEGRADED_SEED`], never a cached key. On non-Windows it is a
+    /// process-local secret.
+    #[cfg(target_os = "windows")]
+    pub fn lease_key(&mut self) -> GuardedKey {
+        self.session.working_key()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn lease_key(&mut self) -> GuardedKey {
+        // No guardian on non-Windows; there is no lease to hand out, so the
+        // same `Err(garbage)` shape applies. Callers never branch on platform.
+        Err(DEGRADED_SEED)
+    }
+
+    /// What protection was *actually* achieved. On non-Windows there is no
+    /// guardian, so this is always `ProtectionLevel::Unwitnessed`.
+    pub fn level(&self) -> ProtectionLevel {
+        #[cfg(target_os = "windows")]
+        {
+            self.session.level()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            ProtectionLevel::Unwitnessed
+        }
+    }
+
+    /// One-shot telemetry bundle: policy, environment, detection state, signer.
+    pub fn report(&self) -> ProtectionReport {
+        self.protector.report()
+    }
+
+    /// Access to the underlying `Protector` for the less common operations
+    /// (`seal_authenticated`, `run_coupled`, `require_signer`, ...).
+    pub fn protector(&self) -> &Protector {
+        &self.protector
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -498,6 +652,15 @@ impl Protector {
         environment::assess_environment(self.policy)
     }
 
+    /// Same telemetry bundle as the Windows build, without the Windows-only
+    /// detection and signer fields.
+    pub fn report(&self) -> ProtectionReport {
+        ProtectionReport {
+            policy: self.policy,
+            environment: self.assess_environment(),
+        }
+    }
+
     /// Guarded execution: runs `operation` with the runtime transformation
     /// token, after the same security checks as `run_secure`.
     ///
@@ -578,6 +741,16 @@ impl Protector {
         self.deobfuscate(ciphertext)
     }
 
+    /// Short name for [`Self::seal_authenticated`]: fresh nonce + HMAC-SHA256 tag.
+    pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> SealedPayload {
+        self.seal_authenticated(aad, plaintext)
+    }
+
+    /// Short name for [`Self::unseal_authenticated`].
+    pub fn unseal(&self, sealed: &SealedPayload) -> Result<Vec<u8>, VerificationError> {
+        self.unseal_authenticated(sealed)
+    }
+
     pub fn seal_authenticated(&self, aad: &[u8], plaintext: &[u8]) -> SealedPayload {
         self.run_secure(&SecureVault::new(plaintext), |data, key| {
             let seal_key = self.derive_stream_key(key, b"fdebug:protector-auth-seal:v1");
@@ -616,6 +789,7 @@ impl Protector {
         })
     }
 
+    #[deprecated(note = "use authorize; it applies the policy this Protector was built with")]
     pub fn verify_secret(
         &self,
         candidate: &[u8],
@@ -740,6 +914,7 @@ impl Protector {
     /// in CI, in a known-safe development environment, or when the platform
     /// refuses to spawn it. `None` means "no witness", never "compromised" --
     /// callers must not treat it as a detection.
+    #[deprecated(note = "use App::run; it attaches and manages the guardian for you")]
     pub fn attach_guardian(&self) -> Option<GuardianLink> {
         if watchdog::guardian_requested()
             || is_ci_environment()
@@ -752,15 +927,9 @@ impl Protector {
 
     /// Starts a guardian and returns the session that owns it.
     ///
-    /// This is the recommended entry point: it attaches the strongest
-    /// available protection, registers the guardian as the legitimate
-    /// debugger, and reports what was *actually* achieved rather than what was
-    /// requested. It never fails, so callers have no error path to get wrong.
-    ///
-    /// ```ignore
-    /// let mut session = Protector::new(seed).guard();
-    /// let key = session.working_key();
-    /// ```
+    /// This is the underlying primitive. For a whole application, prefer
+    /// [`App::run`], which also calls `guardian_entry()` and owns the session
+    /// for the duration of your code.
     pub fn guard(&self) -> GuardianSession {
         GuardianSession::attach()
     }
@@ -768,13 +937,9 @@ impl Protector {
     /// Runs `body` under the strongest protection available, with the leased
     /// working key handed to it.
     ///
-    /// The guardian lives exactly as long as `body` runs, so a process cannot
-    /// accidentally keep running after its watchdog is gone. In Guarded mode
-    /// the kernel enforces that even if `body` ignores the key.
-    ///
-    /// Call [`guardian_entry`] first in `main`: the guardian is a re-execution
-    /// of this same binary, and it must return before any application code
-    /// runs.
+    /// Prefer [`App::run`]: one call instead of coordinating `guardian_entry`,
+    /// `Protector::new`, and `protected_main`.
+    #[deprecated(note = "use App::run")]
     pub fn protected_main<F, R>(&self, body: F) -> R
     where
         F: FnOnce(&mut GuardianSession) -> R,
@@ -872,6 +1037,16 @@ impl Protector {
         self.deobfuscate(ciphertext)
     }
 
+    /// Short name for [`Self::seal_authenticated`]: fresh nonce + HMAC-SHA256 tag.
+    pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> SealedPayload {
+        self.seal_authenticated(aad, plaintext)
+    }
+
+    /// Short name for [`Self::unseal_authenticated`].
+    pub fn unseal(&self, sealed: &SealedPayload) -> Result<Vec<u8>, VerificationError> {
+        self.unseal_authenticated(sealed)
+    }
+
     pub fn seal_authenticated(&self, aad: &[u8], plaintext: &[u8]) -> SealedPayload {
         self.run_secure(&SecureVault::new(plaintext), |data, key| {
             let seal_key = self.derive_stream_key(key, b"fdebug:protector-auth-seal:v1");
@@ -939,7 +1114,31 @@ impl Protector {
 
     /// Opt-in environment-gated secret verification. Evaluates `EnvironmentBlocked`
     /// deterministically before credential verification when `policy.block_on_anomaly` is `true`.
+    #[deprecated(note = "use authorize; it applies the policy this Protector was built with")]
     pub fn verify_secret_with_env_gate(
+        &self,
+        candidate: &[u8],
+        commitment: &SecretCommitment,
+    ) -> Result<VerifiedCapability, VerificationError> {
+        self.authorize(candidate, commitment)
+    }
+
+    /// Verifies a candidate secret, applying this protector's policy.
+    ///
+    /// This is the single verification entry point: it is
+    /// [`Self::verify_secret`] plus the environment gate *when the policy asks
+    /// for it* (`EnvironmentPolicy::block_on_anomaly`). Callers no longer have
+    /// to pick between two functions and hope they picked the right one -- the
+    /// choice they already made when constructing the `Protector` decides.
+    ///
+    /// ```ignore
+    /// let protector = Protector::new_with_policy(get_dynamic_seed(), policy);
+    /// match protector.authorize(&key, &COMMITMENT) {
+    ///     Ok(capability) => { /* licensed */ }
+    ///     Err(e) => { /* typed reason */ }
+    /// }
+    /// ```
+    pub fn authorize(
         &self,
         candidate: &[u8],
         commitment: &SecretCommitment,
@@ -948,6 +1147,28 @@ impl Protector {
             return Err(VerificationError::EnvironmentBlocked);
         }
         self.verify_secret(candidate, commitment)
+    }
+
+    /// Everything this protector can currently say about the process, in one
+    /// value.
+    ///
+    /// Replaces reading `policy()`, `assess_environment()`,
+    /// `get_detection_details()`, `required_signer()` and `signature_verdict()`
+    /// separately -- five calls whose results only make sense together.
+    #[cfg(target_os = "windows")]
+    pub fn report(&self) -> ProtectionReport {
+        let signer_required = self.signer;
+        ProtectionReport {
+            policy: self.policy,
+            environment: self.assess_environment(),
+            detection: self.get_detection_details(),
+            signer_required,
+            signer_trusted: self.signature_verdict().is_trusted(
+                signer_required
+                    .map(authenticode::SignaturePolicy::require_signer)
+                    .as_ref(),
+            ),
+        }
     }
 
     pub fn get_detection_details(&self) -> global_state::DetectionDetails {

@@ -1,6 +1,6 @@
 # fuckDebug API Reference
 
-Authoritative technical reference for the public application programming interface (API) of crate `fuckDebug` (version 0.4.2).
+Authoritative technical reference for the public application programming interface (API) of crate `fuckDebug` (version 0.4.3).
 
 ---
 
@@ -8,7 +8,7 @@ Authoritative technical reference for the public application programming interfa
 
 ### 1.1 Package Identity
 - **Cargo Package Name**: `fuckDebug`
-- **Current Version**: `0.4.2`
+- **Current Version**: `0.4.3`
 - **Rust Edition**: `2021`
 - **Primary Target Platform**: Windows x86_64 (`target_os = "windows"`, `target_arch = "x86_64"`) with portable non-Windows compilation support for `verification`, `environment`, and `Protector` verification flows.
 - **External Dependencies**: `windows = "0.51"` only (zero external cryptographic crates).
@@ -18,7 +18,7 @@ Authoritative technical reference for the public application programming interfa
 #### Package Aliasing (Recommended)
 ```toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.4.2" }
+fdebug = { package = "fuckDebug", version = "0.4.3" }
 ```
 
 ```rust
@@ -32,7 +32,7 @@ use fdebug::protector::{
     SecureVault, StaticSealedPayload, VerificationError, VerifiedCapability,
 };```
 
-*(Direct import via `fuckDebug = "0.4.2"` is equally supported; `rustc` emits a benign `non_snake_case` lint unless aliased.)*
+*(Direct import via `fuckDebug = "0.4.3"` is equally supported; `rustc` emits a benign `non_snake_case` lint unless aliased.)*
 
 ---
 
@@ -52,7 +52,7 @@ The library root (`src/lib.rs`) exports `pub mod protector;`. Within `fuckDebug:
 - **`tiny_vm`** *(Windows)*: 256-entry indirect-threaded VM (`vm_execute`, `vm_execute_with_keys`, `vm_execute_with_options`), Mode H rolling-key cipher, `DIAGNOSTIC_MODE`-gated `get_opcode_name`/`get_error_message`, and `SecureBuffer<N>`.
 - **`decoy_system`** *(Windows)*: Compile-time FNV-1a hashed decoy probes (`const_fnv1a_bytes`, `detect_decoy_tampering_by_hash`) and x86-64 prologue tamper scanner.
 - **`enhanced_veh`** *(Windows)*: 5-phase Master VEH, TEB/unwind validation, and `#[unsafe(naked)]` `safe_exit_stub()`.
-- **`watchdog`** *(Windows for the process plumbing; the lease protocol is portable)*: Guardian-process witness. `GuardianSession` / `Protector::guard()` / `Protector::protected_main()` are the intended surface; `GuardianLink`, `LeaseFrame`, `LeaseValidator`, `SessionIdentity`, `derive_working_key`, and `guarded_key` are the lower-level pieces. `legit_guardian` records the one legitimate debugger so Guarded mode does not trip the `anti_debug` sensors.
+- **`watchdog`** *(Windows for the process plumbing; the lease protocol is portable)*: Guardian-process witness. `App::run` is the intended application surface; `GuardianSession` / `Protector::guard()` are the underlying primitives, and `GuardianLink`, `LeaseFrame`, `LeaseValidator`, `SessionIdentity`, `derive_working_key`, and `guarded_key` are the lower-level pieces. `legit_guardian` records the one legitimate debugger so Guarded mode does not trip the `anti_debug` sensors.
 - **`authenticode`** *(Windows)*: Signer verification for the running image (`inspect_current_image`, `current_image_is_trusted`, `SignaturePolicy`, `SignatureVerdict`, `Thumbprint`). This answers "built by whom", which `.text` hashing cannot: a hash proves the bytes did not change, not who produced them.
 - **`build_identity`** *(all platforms)*: Build-time source digest (`SOURCE_TREE_DIGEST`, `source_tree_digest_hex`, `matches_expected_source_digest`). This answers "built from what".
 
@@ -195,7 +195,38 @@ Calls `init_protector()` on Windows and constructs `Protector::new($seed)` (whic
 
 ## 6. Core Facade Structs & Traits (`mod.rs`)
 
+### 6.0 `App` — the one-call application entry point
+
+Ordinary applications need one object, not a sequence of coordinating calls. `App::run` calls `guardian_entry()` first, builds a `Protector` with the given policy, and keeps the guardian session alive for the entire closure:
+
+```rust
+use fdebug::protector::prelude::*;
+
+fn main() {
+    App::run(EnvironmentPolicy::default(), |app| {
+        let cap = app.authorize(&read_key(), &COMMITMENT)?;
+        let lease = app.lease_key()?;
+        // use `cap` and `lease` for the licensed work
+    });
+}
+```
+
+| Method | What it replaces |
+|---|---|
+| `App::run(policy, \|app\| ...)` | `guardian_entry()` + `Protector::new_with_policy` + `guard()` / `protected_main` |
+| `app.authorize(candidate, commitment)` | picking between `verify_secret` and `verify_secret_with_env_gate` |
+| `app.lease_key() -> GuardedKey` | `session.working_key()` |
+| `app.level() -> ProtectionLevel` | `session.level()` |
+| `app.report() -> ProtectionReport` | calling `policy()`, `assess_environment()`, `get_detection_details()`, `required_signer()`, `signature_verdict()` separately |
+| `app.protector() -> &Protector` | escape hatch for `seal`, `run_coupled`, `require_signer`, ... |
+
+`App::run` has no order to get wrong and no half-initialized state. On non-Windows there is no guardian, so `level()` is always `ProtectionLevel::Unwitnessed` and `lease_key()` returns `Err(DEGRADED_SEED)`.
+
+`ProtectionReport` bundles `policy`, `environment`, `detection` *(Windows)*, `signer_required` and `signer_trusted` *(Windows)*, plus `is_clean() -> bool`. It is read-only telemetry, never a capability.
+
 ### 6.1 `Protector`
+
+Lower-level facade retained for advanced integrations and compatibility; most callers should go through `App`.
 
 #### Constructors
 - `pub fn new(seed: u32) -> Self` — Initializes runtime protections and sets `EnvironmentPolicy::default()` (opt-in VM/CI/timing checks **OFF**).
@@ -214,20 +245,18 @@ Calls `init_protector()` on Windows and constructs `Protector::new($seed)` (whic
 > no-op. Verification now yields a linear `VerifiedCapability` via `verify_secret()`.
 
 #### Cryptographic Verification & Sealing Methods
+- `pub fn authorize(&self, candidate: &[u8], commitment: &SecretCommitment) -> Result<VerifiedCapability, VerificationError>` — **the single credential check**: applies `policy.block_on_anomaly` first (returning `EnvironmentBlocked` distinctly), then delegates to `verify_secret`. `App::authorize` calls this.
 - `pub fn verify_secret(&self, candidate: &[u8], commitment: &SecretCommitment) -> Result<VerifiedCapability, VerificationError>`
-  Executes `verify_commitment_coupled(candidate, commitment, self.policy.enable_timing_checks)` coupling `.text` shard integrity, `TinyVM` digest validation, and runtime clean-state checks branchlessly into `capability_key`. Never blocks on VM/CI indicators.
-- `pub fn verify_secret_with_env_gate(&self, candidate: &[u8], commitment: &SecretCommitment) -> Result<VerifiedCapability, VerificationError>`
-  Evaluates `if self.policy.block_on_anomaly && self.assess_environment().any_anomaly() { return Err(VerificationError::EnvironmentBlocked); }` first, then delegates to `self.verify_secret(candidate, commitment)`. Never conflates `InvalidCredential` with `EnvironmentBlocked`.
-- `pub fn seal_authenticated(&self, aad: &[u8], plaintext: &[u8]) -> SealedPayload`
-  Generates a fresh per-call 16-byte nonce from CPU entropy + `KUSER_SHARED_DATA` time + atomic counter and seals with `sha256_ctr_xor` + `hmac_sha256` bound to clean `run_secure` state.
-- `pub fn unseal_authenticated(&self, sealed: &SealedPayload) -> Result<Vec<u8>, VerificationError>`
-  Verifies the HMAC-SHA256 tag in constant time and decrypts; distinguishes `RuntimeStatePoisoned` from `InvalidCredential` if tampering occurred.
+  Executes `verify_commitment_coupled(candidate, commitment, self.policy.enable_timing_checks)` coupling `.text` shard integrity, `TinyVM` digest validation, and runtime clean-state checks branchlessly into `capability_key`. Never blocks on VM/CI indicators. Retained as the underlying primitive; prefer `authorize`.
+- `pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> SealedPayload` / `pub fn unseal(&self, sealed: &SealedPayload) -> Result<Vec<u8>, VerificationError>` — **short names for the authenticated pair**; long names `seal_authenticated` / `unseal_authenticated` remain as aliases.
+  `seal` generates a fresh per-call 16-byte nonce from CPU entropy + `KUSER_SHARED_DATA` time + atomic counter and seals with `sha256_ctr_xor` + `hmac_sha256` bound to clean `run_secure` state. `unseal` verifies the HMAC-SHA256 tag in constant time and decrypts; distinguishes `RuntimeStatePoisoned` from `InvalidCredential` if tampering occurred.
+- `pub fn verify_secret_with_env_gate(...)` — `#[deprecated]`, delegates to `authorize`.
 
 #### Length-Preserving Obfuscation (`obfuscate` / `deobfuscate`)
 - `pub fn obfuscate(&self, plaintext: &[u8]) -> Obfuscated`
 - `pub fn deobfuscate(&self, obfuscated: &Obfuscated) -> Vec<u8>`
   Length-preserving `sha256_ctr_xor` stream keyed by `hmac_sha256` over `(transformation_key, BASE_SEED, encryption_key, vm_key)` with a deterministic domain nonce (`sha256(b"fdebug:protector-stream-nonce:v1")[..16]`).
-  **This is not encryption.** Repeated calls under identical state reuse the keystream, so `C1 ^ C2 == P1 ^ P2`, and there is no tag. Use `seal_authenticated` / `unseal_authenticated` when confidentiality or integrity matters.
+  **This is not encryption.** Repeated calls under identical state reuse the keystream, so `C1 ^ C2 == P1 ^ P2`, and there is no tag. Use `seal` / `unseal` when confidentiality or integrity matters.
   The result type is the `Obfuscated` newtype (not `Vec<u8>`, no `Deref`) so it cannot be mistaken for ciphertext; `as_bytes()` is the only deliberate escape hatch.
 - `encrypt_data` / `decrypt_data` remain as `#[deprecated]` aliases.
 
@@ -238,11 +267,11 @@ Calls `init_protector()` on Windows and constructs `Protector::new($seed)` (whic
 - `pub fn get_detection_details(&self) -> DetectionDetails`
 
 #### Guardian Witness Methods
-- `pub fn attach_guardian(&self) -> Option<GuardianLink>` — Spawns the guardian process, preferring Guarded (`spawn_guarded`) and falling back to MonitorOnly (`spawn`). Returns `None` in CI, in a known-safe development environment, when this process *is* a guardian, or when the platform refuses to spawn one. `None` means "no witness", never "compromised".
-- `pub fn guard(&self) -> GuardianSession` — Recommended entry point; equivalent to `GuardianSession::attach()`. Never fails.
-- `pub fn protected_main<F, R>(&self, body: F) -> R where F: FnOnce(&mut GuardianSession) -> R` — Runs `body` while the guardian lives, so the process cannot outlive its watchdog.
+- `pub fn guard(&self) -> GuardianSession` — Underlying primitive used by `App::run`; equivalent to `GuardianSession::attach()`. Never fails.
+- `pub fn attach_guardian(&self) -> Option<GuardianLink>` — `#[deprecated]`, prefer `App::run`. Spawns the guardian process, preferring Guarded (`spawn_guarded`) and falling back to MonitorOnly (`spawn`). `None` means "no witness", never "compromised".
+- `pub fn protected_main<F, R>(&self, body: F) -> R` — `#[deprecated]`, prefer `App::run`. Runs `body` while the guardian lives.
 
-Requires `guardian_entry()` at the top of `main`, because the guardian is a re-execution of the same binary.
+Requires `guardian_entry()` at the top of `main` **only if you call the primitives directly**; `App::run` does it for you.
 
 ### 6.2 `SecureVault<T>` & `SecureResult<T>`
 - `SecureVault::new(value: T)` / `vault.unlock(&protector, |val, key| ...)`
@@ -296,13 +325,13 @@ Curated TinyVM surface re-exported through `protector`: `encode_bytecode`, `enco
 
 Reachable as `protector::watchdog` and re-exported through `protector`. The guardian is a **second process**, not a thread, so its liveness is independent of anything an attacker does inside the protected process.
 
-#### Entry point (call first in `main`)
-- `pub fn guardian_entry()` — Runs the guardian loop and exits when this process was launched as a guardian, otherwise returns immediately. Without this call a spawned guardian would re-run the application (and spawn its own guardian) recursively.
+#### Entry point
+- `pub fn guardian_entry()` — Runs the guardian loop and exits when this process was launched as a guardian, otherwise returns immediately. **`App::run` calls this for you**; call it first in `main` only when using the primitives directly.
 - `pub fn guardian_requested() -> bool` / `pub fn run_guardian_if_requested() -> bool` — Lower-level variants of the same check.
 
-#### High-level API (recommended)
-- `Protector::guard(&self) -> GuardianSession` — Attaches the strongest protection available and returns a session that owns the guardian and its lease-bound key together. Never fails.
-- `Protector::protected_main(&self, body)` — Runs `body(&mut GuardianSession)` with the guardian's lifetime scoped to the call.
+#### High-level API
+- `App::run(policy, |app| ...)` — Recommended entry point: calls `guardian_entry()`, builds `Protector`, and owns the `GuardianSession` for the body. Exposes `app.authorize`, `app.lease_key`, `app.level`, `app.report`.
+- `Protector::guard(&self) -> GuardianSession` — Underlying primitive used by `App::run`; attaches the strongest protection available and returns a session that owns the guardian and its lease-bound key together. Never fails.
 - `GuardianSession::level(&self) -> ProtectionLevel` — `Guarded` (debug port observed), `Monitored` (guardian runs without the port), or `Unwitnessed` (CI, safe development environment, or platform refusal).
 - `GuardianSession::working_key(&mut self) -> GuardedKey` — `Ok(key)` derived from the live lease, or `Err(garbage)` when the lease is invalid. There is no fallback to a previous key.
 - `GuardianSession::check(&mut self) -> Result<GuardianStatus, LeaseError>` and `GuardianSession::link(&mut self) -> Option<&mut GuardianLink>`.

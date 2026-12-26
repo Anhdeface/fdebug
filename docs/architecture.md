@@ -2,7 +2,7 @@
 
 ## 1. Architectural Overview, Threat Model, and Defense Priority
 
-The `fdebug` protection engine (Cargo package `fuckDebug` v0.4.2) is a user-mode software protection, cryptographic verification, and anti-analysis framework engineered for 64-bit Windows platforms (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`, with portable `#[cfg(not(target_os = "windows"))]` compilation parity for core verification and environment modules).
+The `fdebug` protection engine (Cargo package `fuckDebug` v0.4.3) is a user-mode software protection, cryptographic verification, and anti-analysis framework engineered for 64-bit Windows platforms (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`, with portable `#[cfg(not(target_os = "windows"))]` compilation parity for core verification and environment modules).
 
 ### 1.1 Static-First Attacker Threat Model
 
@@ -137,7 +137,7 @@ When `Protector::verify_secret(candidate, commitment)` executes:
 - **`EnvironmentPolicy::default()`**: Sets `enable_vm_detection`, `enable_ci_detection`, `enable_driver_blacklist`, `enable_timing_checks`, and `block_on_anomaly` all to `false`.
 - **Lazy, Read-Only Probing**: `initialize_veh_protection()` no longer runs `checkpoint_hypervisor_detection()`, `checkpoint_timing_anomaly()`, `check_drivers()`, or `initialize_environment_detection()`. Calling `assess_environment(policy)` reads `CI`/`GITHUB_ACTIONS`/`GITLAB_CI`/`TF_BUILD`/`JENKINS_URL`/`BUILDKITE`/`CIRCLECI`/`TRAVIS`/`APPVEYOR`/`TEAMCITY_VERSION` (ignoring `"false"`/`"0"`) and read-only Windows hypervisor/driver/timing probes **without** mutating `SUSPICION_SHARDS` or `POISON_SEED`.
 - **Heartbeat Timing Opt-In**: `Protector::heartbeat()` invokes `checkpoint_timing_anomaly()` and `check_system_liveness_via_kuser()` only when `self.policy.enable_timing_checks` is `true`.
-- **Strict Error Separation**: `Protector::verify_secret` never blocks on VM/CI; `Protector::verify_secret_with_env_gate` checks `policy.block_on_anomaly && assess_environment().any_anomaly()` first, returning `VerificationError::EnvironmentBlocked` cleanly distinct from `VerificationError::InvalidCredential`.
+- **Strict Error Separation**: `App::authorize` / `Protector::authorize` checks `policy.block_on_anomaly && assess_environment().any_anomaly()` first, returning `VerificationError::EnvironmentBlocked` cleanly distinct from `VerificationError::InvalidCredential`; the underlying `Protector::verify_secret` never blocks on VM/CI.
 
 ---
 

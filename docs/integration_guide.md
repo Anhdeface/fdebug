@@ -1,6 +1,6 @@
 # fuckDebug Integration Guide
 
-Practical security engineering patterns, offline secret provisioning, environment/CI trade-offs, and testing rules for integrating `fuckDebug` (version 0.4.2) into Windows x86_64 applications.
+Practical security engineering patterns, offline secret provisioning, environment/CI trade-offs, and testing rules for integrating `fuckDebug` (version 0.4.3) into Windows x86_64 applications.
 
 ---
 
@@ -9,7 +9,7 @@ Practical security engineering patterns, offline secret provisioning, environmen
 ```toml
 # Cargo.toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.4.2" }
+fdebug = { package = "fuckDebug", version = "0.4.3" }
 ```
 
 - **Target Operating System**: Windows x86_64 (`x86_64-pc-windows-msvc` or `x86_64-pc-windows-gnu`), with portable compilation parity for `verification`, `environment`, and `Protector` secret verification on non-Windows targets.
@@ -78,10 +78,7 @@ fn provision_release_constants() {
 The shipped binary embeds **only** the precomputed `const` `SecretCommitment` and `StaticSealedPayload` bytes:
 
 ```rust
-use fdebug::protector::{
-    get_dynamic_seed, EnvironmentPolicy, Protector, SecretCommitment, StaticSealedPayload,
-    VerificationError,
-};
+use fdebug::protector::prelude::*;
 
 const APP_COMMITMENT: SecretCommitment = SecretCommitment::new(
     *b"app-salt-v1-0001",
@@ -103,10 +100,12 @@ pub fn unlock_feature(candidate_key: &[u8], strict_env: bool) -> Result<Vec<u8>,
     } else {
         EnvironmentPolicy::default()
     };
-    let protector = Protector::new_with_policy(get_dynamic_seed(), policy);
 
-    let capability = protector.verify_secret_with_env_gate(candidate_key, &APP_COMMITMENT)?;
-    capability.unseal_static(&APP_PAYLOAD)
+    // One call: guardian_entry, Protector startup, guardian session lifetime.
+    App::run(policy, |app| {
+        let capability = app.authorize(candidate_key, &APP_COMMITMENT)?;
+        capability.unseal_static(&APP_PAYLOAD)
+    })
 }
 ```
 
@@ -121,7 +120,7 @@ pub fn unlock_feature(candidate_key: &[u8], strict_env: bool) -> Result<Vec<u8>,
 
 Use `EnvironmentPolicy` explicitly according to your deployment model:
 
-| Policy Constructor | Probes Enabled | Blocks `verify_secret_with_env_gate`? | Operational Trade-Off |
+| Policy Constructor | Probes Enabled | Blocks `app.authorize`? | Operational Trade-Off |
 |---|---|---|---|
 | `EnvironmentPolicy::default()` | None (`false`) | Never | Zero false positives on VMs, cloud runners, Hyper-V/VBS/WSL2, and CI (`CI`, `GITHUB_ACTIONS`, `TF_BUILD`, etc.). |
 | `EnvironmentPolicy::advisory()` | VM, CI, Driver, Timing | Never | Pure read-only telemetry via `protector.assess_environment()`; never mutates `SUSPICION_SHARDS` or `POISON_SEED`. |
@@ -135,7 +134,7 @@ Use `EnvironmentPolicy` explicitly according to your deployment model:
 
 ### Pattern C: Runtime Authenticated Sealing vs. Deterministic Stream Obfuscation
 
-- **Use `protector.seal_authenticated(aad, plaintext)` / `protector.unseal_authenticated(&sealed)`** for runtime data requiring fresh per-call nonces (IND-CPA) and HMAC-SHA256 tamper detection bound to unpoisoned runtime state.
+- **Use `app.protector().seal(aad, plaintext)` / `app.protector().unseal(&sealed)`** for runtime data requiring fresh per-call nonces (IND-CPA) and HMAC-SHA256 tamper detection bound to unpoisoned runtime state. (`seal_authenticated` / `unseal_authenticated` remain as long-name aliases.)
 - **Use `protector.obfuscate` / `protector.deobfuscate`** only when length-preserving deterministic obfuscation (`ct.len() == pt.len()`) is required; repeated calls under identical runtime state reuse the same deterministic `sha256_ctr_xor` keystream and do not authenticate the output. The result is the `Obfuscated` newtype, not `Vec<u8>`. (`encrypt_data` / `decrypt_data` are deprecated aliases.)
 
 ---
@@ -206,33 +205,30 @@ pub fn compute_settlement(
 
 The guardian is a second process that debugs the protected process. Because it holds the debug port, no third-party debugger can attach, and because it is created with `DebugSetProcessKillOnExit(TRUE)`, the kernel terminates the protected process if the guardian dies. The protected process also refuses to produce a usable key unless the guardian's authenticated lease is fresh.
 
-Two calls are required:
+One call is required -- `App::run` handles `guardian_entry()`, `Protector` startup, and the guardian session together:
 
 ```rust
-use fdebug::protector::{guardian_entry, Protector};
+use fdebug::protector::prelude::*;
 
 fn main() {
-    guardian_entry(); // must be first: the guardian is a re-execution of this binary
-
-    let protector = Protector::new(0x5EED);
-
-    protector.protected_main(|session| {
-        // `session.level()` reports what actually happened:
+    App::run(EnvironmentPolicy::default(), |app| {
+        // `app.level()` reports what actually happened:
         //   Guarded     -- debug port observed, third-party attach blocked
         //   Monitored   -- guardian alive, debug port not observed
         //   Unwitnessed -- CI, safe dev environment, or platform refusal
-        let key = session.working_key();
-        // Use `key` to derive downstream keys. On lease failure it is garbage,
-        // not a previous or clean key: there is nothing to fall back to.
+        let key = app.lease_key();
+        // Use `key` to derive downstream keys. On lease failure it is
+        // `Err(garbage)`, not a previous or clean key: nothing to fall back to.
         drop(key);
     });
 }
 ```
 
+If you use the lower-level primitives directly, `guardian_entry()` **must** be the first statement in `main`. `App::run` does it for you.
+
 Operational rules:
 
-- `guardian_entry()` **must** be the first statement in `main`. Without it, the re-executed guardian would run the application again and spawn its own guardian.
-- `working_key()` returns `Err(garbage)` when the lease is stale, replayed, rolled back, torn, or forged. Never substitute a cached key on error; that reintroduces exactly the bypass the lease exists to close.
+- `app.lease_key()` (or `session.working_key()`) returns `Err(garbage)` when the lease is stale, replayed, rolled back, torn, forged, or hits a cadence or guardian self-audit violation. Never substitute a cached key on error; that reintroduces exactly the bypass the lease exists to close.
 - `Unwitnessed` is not a detection. Treat it as "no witness available" and keep the rest of your integrity checks active.
 - The lease clock is `QueryUnbiasedInterruptTime`, so sleeping or suspending the machine does not falsely expire the lease, while a frozen guardian does.
 - `working_key()` also fails on a cadence violation, not just age: a guardian paused by a debugger and resumed publishes a fresh frame, but the gap between frames exceeds `DEFAULT_MAX_GAP_100NS`. Tune with `LeaseValidator::with_max_gap` if your target machine has heavy scheduling contention.
@@ -247,8 +243,11 @@ Operational rules:
 All examples live under `examples/` and compile cleanly with `cargo build --examples`:
 
 1. **`examples/crackme.rs`** (Plain Integration Reference):
-   - Written the way an ordinary developer would use the crate: initialize a `Protector`, verify input against an embedded `const` `SecretCommitment` (`iterations = 10_000`), gate work on the returned `VerifiedCapability`. No custom crypto or hand-rolled obfuscation.
+   - Written the way an ordinary developer would use the crate: one `App::run(policy, |app| ...)`, an embedded `const` `SecretCommitment` (`iterations = MIN_RECOMMENDED_ITERATIONS`), and work gated on the `VerifiedCapability` returned by `app.authorize`. No custom crypto or hand-rolled obfuscation.
    - Embeds only the one-way commitment digest - the license key itself is never in the source or the binary.
+   - The licensed banner is a `const StaticSealedPayload` unsealed through the capability: a patched branch yields garbage, not a banner.
+   - Derives a session subkey with `capability.derive_subkey(...)`, then computes session material inside `TinyVM` (`encode_bytecode` + `vm_execute`), so the arithmetic is not a `cmp`/`jne` pair to patch. The VM's path commitment rejects a traced or skipped execution.
+   - Prints `app.level()` so the reader sees what protection was *actually* achieved (`Guarded` in a release build, `Unwitnessed` in CI or a safe dev environment).
    - Matches on the typed `VerificationError` variants (`InvalidCredential`, `IntegrityTampered`, `RuntimeStatePoisoned`, `EnvironmentBlocked`) instead of a boolean.
    - Supports optional `--strict-env` flag to demonstrate `EnvironmentPolicy::strict_opt_in()`.
    - Demo key (public on purpose - this is a teaching example): `FDEBUG-DEMO-LICENSE-2026`.
