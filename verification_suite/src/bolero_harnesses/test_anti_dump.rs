@@ -22,17 +22,21 @@ use crate::protector::anti_dump::{
 };
 use crate::protector::decoy_system::init_decoy_system;
 use crate::protector::global_state::{
-    initialize_veh_protection, AddVectoredExceptionHandler, CONTEXT, DIAGNOSTIC_MODE,
+    self, initialize_veh_protection, AddVectoredExceptionHandler, CONTEXT, DIAGNOSTIC_MODE,
     EXCEPTION_POINTERS, EXCEPTION_RECORD, GLOBAL_ENCRYPTION_KEY, GLOBAL_INTEGRITY_HASH,
-    GLOBAL_VIRTUAL_MACHINE_KEY, LAST_VM_HEARTBEAT, POISON_SEED,
+    GLOBAL_LAST_DECAY_TIME, GLOBAL_SIPHASH_V0, GLOBAL_SIPHASH_V1, GLOBAL_SIPHASH_V2,
+    GLOBAL_SIPHASH_V3, GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY,
+    LAST_VM_HEARTBEAT, PENDING_VEH_SUSPICION, POISON_SEED, PRE_INIT_SUSPICION,
+    SUSPICION_SHARDS, TRIGGERED_CHECKPOINTS,
 };
+use crate::protector::pe_integrity::INTEGRITY_TOKEN;
 use crate::shims::enhanced_veh_shim::master_veh_handler;
 use crate::verus_proofs::anti_dump_decoy_invariants::{
     exec_evaluate_kuser_liveness, exec_page_align_region, exec_release_decoy_write_lock_if_owned,
     exec_validate_dos_lfanew,
 };
 
-static ANTI_DUMP_SUITE_MUTEX: Mutex<()> = Mutex::new(());
+static ANTI_DUMP_SUITE_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 /// RAII Global-State Isolation Guard for Anti-Dump Bolero harnesses (acquired inside `.for_each`)
 struct AntiDumpStateGuard {
@@ -44,6 +48,18 @@ struct AntiDumpStateGuard {
     vm_key: u8,
     integrity_hash: u64,
     diagnostic_mode: bool,
+    shards: [u32; 128],
+    checkpoints: [u32; 8],
+    siphash_v0: u64,
+    siphash_v1: u64,
+    siphash_v2: u64,
+    siphash_v3: u64,
+    last_decay: u64,
+    pre_init: u32,
+    pending_veh: u32,
+    initialized: bool,
+    integrity_token: u64,
+    trip_latched: bool,
 }
 
 impl AntiDumpStateGuard {
@@ -64,6 +80,18 @@ impl AntiDumpStateGuard {
             vm_key: GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst),
             integrity_hash: GLOBAL_INTEGRITY_HASH.load(Ordering::SeqCst),
             diagnostic_mode: DIAGNOSTIC_MODE.load(Ordering::SeqCst),
+            shards: core::array::from_fn(|i| SUSPICION_SHARDS[i].load(Ordering::SeqCst)),
+            checkpoints: core::array::from_fn(|i| TRIGGERED_CHECKPOINTS[i].load(Ordering::SeqCst)),
+            siphash_v0: GLOBAL_SIPHASH_V0.load(Ordering::SeqCst),
+            siphash_v1: GLOBAL_SIPHASH_V1.load(Ordering::SeqCst),
+            siphash_v2: GLOBAL_SIPHASH_V2.load(Ordering::SeqCst),
+            siphash_v3: GLOBAL_SIPHASH_V3.load(Ordering::SeqCst),
+            last_decay: GLOBAL_LAST_DECAY_TIME.load(Ordering::SeqCst),
+            pre_init: PRE_INIT_SUSPICION.load(Ordering::SeqCst),
+            pending_veh: PENDING_VEH_SUSPICION.load(Ordering::SeqCst),
+            initialized: GLOBAL_STATE_INITIALIZED.load(Ordering::SeqCst),
+            integrity_token: INTEGRITY_TOKEN.load(Ordering::SeqCst),
+            trip_latched: global_state::is_poison_latched(),
         }
     }
 }
@@ -82,6 +110,22 @@ impl Drop for AntiDumpStateGuard {
         GLOBAL_VIRTUAL_MACHINE_KEY.store(self.vm_key, Ordering::SeqCst);
         GLOBAL_INTEGRITY_HASH.store(self.integrity_hash, Ordering::SeqCst);
         DIAGNOSTIC_MODE.store(self.diagnostic_mode, Ordering::SeqCst);
+        for (i, &val) in self.shards.iter().enumerate() {
+            SUSPICION_SHARDS[i].store(val, Ordering::SeqCst);
+        }
+        for (i, &val) in self.checkpoints.iter().enumerate() {
+            TRIGGERED_CHECKPOINTS[i].store(val, Ordering::SeqCst);
+        }
+        GLOBAL_SIPHASH_V0.store(self.siphash_v0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V1.store(self.siphash_v1, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V2.store(self.siphash_v2, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V3.store(self.siphash_v3, Ordering::SeqCst);
+        GLOBAL_LAST_DECAY_TIME.store(self.last_decay, Ordering::SeqCst);
+        PRE_INIT_SUSPICION.store(self.pre_init, Ordering::SeqCst);
+        PENDING_VEH_SUSPICION.store(self.pending_veh, Ordering::SeqCst);
+        GLOBAL_STATE_INITIALIZED.store(self.initialized, Ordering::SeqCst);
+        INTEGRITY_TOKEN.store(self.integrity_token, Ordering::SeqCst);
+        global_state::set_trip_latch_for_tests(self.trip_latched);
     }
 }
 
@@ -638,6 +682,8 @@ fn prop_anti_dump_kuser_watchdog_threshold_decision() {
             let rollover_words = Arc::new(KuserWords([0xFFFF_FFFC, 1, 1]));
             let rollover_addr = rollover_words.0.as_ptr() as usize;
             let stop_rollover = Arc::new(AtomicBool::new(false));
+            let mut _stop_guard_rollover =
+                crate::bolero_harnesses::isolation::StopOnDrop::new(Arc::clone(&stop_rollover));
             let stop_w = Arc::clone(&stop_rollover);
             let words_w = Arc::clone(&rollover_words);
             let writer = thread::spawn(move || {
@@ -659,6 +705,7 @@ fn prop_anti_dump_kuser_watchdog_threshold_decision() {
                     }
                 }
             });
+            _stop_guard_rollover.track(writer);
             let min_ts: u64 = (1u64 << 32) | 0xFFFF_FFFC;
             let max_ts: u64 = min_ts + 5000;
             for _ in 0..500 {
@@ -670,7 +717,6 @@ fn prop_anti_dump_kuser_watchdog_threshold_decision() {
                 );
             }
             stop_rollover.store(true, Ordering::Relaxed);
-            let _ = writer.join();
             drop(rollover_words);
 
             // 2. Live evaluate_kuser_liveness cross-checked with Verus model
@@ -779,6 +825,8 @@ fn prop_anti_dump_decoy_regions_concurrency_and_snapshot() {
             clear_decoy_regions();
 
             let stop = Arc::new(AtomicBool::new(false));
+            let mut _stop_guard =
+                crate::bolero_harnesses::isolation::StopOnDrop::new(Arc::clone(&stop));
             let mut handles = Vec::new();
             for tid in 1..=3usize {
                 let stop_t = Arc::clone(&stop);
@@ -801,6 +849,9 @@ fn prop_anti_dump_decoy_regions_concurrency_and_snapshot() {
                     std::hint::spin_loop();
                 }
             }));
+            for h in handles.drain(..) {
+                _stop_guard.track(h);
+            }
 
             let check_snapshot = |snap: &[(usize, usize); MAX_DECOY_REGIONS]| {
                 let mut seen_bases = [0usize; MAX_DECOY_REGIONS];
@@ -839,9 +890,7 @@ fn prop_anti_dump_decoy_regions_concurrency_and_snapshot() {
             }
 
             stop.store(true, Ordering::Relaxed);
-            for h in handles {
-                let _ = h.join();
-            }
+            _stop_guard.join_all();
 
             let final_snap = read_decoy_regions_snapshot();
             check_snapshot(&final_snap);

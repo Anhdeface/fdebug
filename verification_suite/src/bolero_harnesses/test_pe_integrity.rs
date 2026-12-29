@@ -8,7 +8,13 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier, Mutex};
 
-use crate::protector::global_state::{LAST_VM_HEARTBEAT, POISON_SEED};
+use crate::protector::global_state::{
+    self, DIAGNOSTIC_MODE, GLOBAL_ENCRYPTION_KEY, GLOBAL_INTEGRITY_HASH, GLOBAL_LAST_DECAY_TIME,
+    GLOBAL_SIPHASH_V0, GLOBAL_SIPHASH_V1, GLOBAL_SIPHASH_V2, GLOBAL_SIPHASH_V3,
+    GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY, LAST_VM_HEARTBEAT,
+    PENDING_VEH_SUSPICION, POISON_SEED, PRE_INIT_SUSPICION, SUSPICION_SHARDS,
+    TRIGGERED_CHECKPOINTS,
+};
 use crate::shims::pe_integrity_shim::{
     adjust_text_bounds_with_anchor, evolve_token_match, evolve_token_mismatch,
     get_shard_reference_hash, get_text_section_bounds, heartbeat_check, validate_pe_header_offsets,
@@ -20,7 +26,7 @@ use crate::verus_proofs::pe_integrity_math::{
     exec_splitmix64_core,
 };
 
-static PE_GUARD_MUTEX: Mutex<()> = Mutex::new(());
+static PE_GUARD_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 /// Unified RAII Guard preserving and restoring INTEGRITY_TOKEN, POISON_SEED, and LAST_VM_HEARTBEAT.
 struct PeIntegrityStateGuard {
@@ -28,6 +34,21 @@ struct PeIntegrityStateGuard {
     token: u64,
     poison_seed: u64,
     last_vm_heartbeat: u64,
+    shards: [u32; 128],
+    checkpoints: [u32; 8],
+    siphash_v0: u64,
+    siphash_v1: u64,
+    siphash_v2: u64,
+    siphash_v3: u64,
+    last_decay: u64,
+    pre_init: u32,
+    pending_veh: u32,
+    initialized: bool,
+    diagnostic_mode: bool,
+    integrity_hash: u64,
+    enc_key: u8,
+    vm_key: u8,
+    trip_latched: bool,
 }
 
 impl PeIntegrityStateGuard {
@@ -41,6 +62,21 @@ impl PeIntegrityStateGuard {
             token,
             poison_seed,
             last_vm_heartbeat,
+            shards: core::array::from_fn(|i| SUSPICION_SHARDS[i].load(Ordering::SeqCst)),
+            checkpoints: core::array::from_fn(|i| TRIGGERED_CHECKPOINTS[i].load(Ordering::SeqCst)),
+            siphash_v0: GLOBAL_SIPHASH_V0.load(Ordering::SeqCst),
+            siphash_v1: GLOBAL_SIPHASH_V1.load(Ordering::SeqCst),
+            siphash_v2: GLOBAL_SIPHASH_V2.load(Ordering::SeqCst),
+            siphash_v3: GLOBAL_SIPHASH_V3.load(Ordering::SeqCst),
+            last_decay: GLOBAL_LAST_DECAY_TIME.load(Ordering::SeqCst),
+            pre_init: PRE_INIT_SUSPICION.load(Ordering::SeqCst),
+            pending_veh: PENDING_VEH_SUSPICION.load(Ordering::SeqCst),
+            initialized: GLOBAL_STATE_INITIALIZED.load(Ordering::SeqCst),
+            diagnostic_mode: DIAGNOSTIC_MODE.load(Ordering::SeqCst),
+            integrity_hash: GLOBAL_INTEGRITY_HASH.load(Ordering::SeqCst),
+            enc_key: GLOBAL_ENCRYPTION_KEY.load(Ordering::SeqCst),
+            vm_key: GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst),
+            trip_latched: global_state::is_poison_latched(),
         }
     }
 }
@@ -50,6 +86,25 @@ impl Drop for PeIntegrityStateGuard {
         INTEGRITY_TOKEN.store(self.token, Ordering::SeqCst);
         POISON_SEED.store(self.poison_seed, Ordering::SeqCst);
         LAST_VM_HEARTBEAT.store(self.last_vm_heartbeat, Ordering::SeqCst);
+        for (i, &val) in self.shards.iter().enumerate() {
+            SUSPICION_SHARDS[i].store(val, Ordering::SeqCst);
+        }
+        for (i, &val) in self.checkpoints.iter().enumerate() {
+            TRIGGERED_CHECKPOINTS[i].store(val, Ordering::SeqCst);
+        }
+        GLOBAL_SIPHASH_V0.store(self.siphash_v0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V1.store(self.siphash_v1, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V2.store(self.siphash_v2, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V3.store(self.siphash_v3, Ordering::SeqCst);
+        GLOBAL_LAST_DECAY_TIME.store(self.last_decay, Ordering::SeqCst);
+        PRE_INIT_SUSPICION.store(self.pre_init, Ordering::SeqCst);
+        PENDING_VEH_SUSPICION.store(self.pending_veh, Ordering::SeqCst);
+        GLOBAL_STATE_INITIALIZED.store(self.initialized, Ordering::SeqCst);
+        DIAGNOSTIC_MODE.store(self.diagnostic_mode, Ordering::SeqCst);
+        GLOBAL_INTEGRITY_HASH.store(self.integrity_hash, Ordering::SeqCst);
+        GLOBAL_ENCRYPTION_KEY.store(self.enc_key, Ordering::SeqCst);
+        GLOBAL_VIRTUAL_MACHINE_KEY.store(self.vm_key, Ordering::SeqCst);
+        global_state::set_trip_latch_for_tests(self.trip_latched);
     }
 }
 

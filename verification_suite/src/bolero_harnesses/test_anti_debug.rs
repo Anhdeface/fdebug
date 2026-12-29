@@ -39,7 +39,7 @@ use crate::verus_proofs::anti_debug_invariants::{
     exec_latch_enc_key_poison, exec_release_dv_lock_if_owned, exec_rotate_dv_token,
 };
 
-static ANTI_DEBUG_SUITE_MUTEX: Mutex<()> = Mutex::new(());
+static ANTI_DEBUG_SUITE_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 struct AntiDebugStateGuard {
     _lock: MutexGuard<'static, ()>,
@@ -123,6 +123,9 @@ impl AntiDebugStateGuard {
         for slot in SUSPICION_SHARDS.iter() {
             slot.store(0, Ordering::SeqCst);
         }
+        for slot in TRIGGERED_CHECKPOINTS.iter() {
+            slot.store(0, Ordering::SeqCst);
+        }
         PRE_INIT_SUSPICION.store(0, Ordering::SeqCst);
         PENDING_VEH_SUSPICION.store(0, Ordering::SeqCst);
         GLOBAL_STATE_INITIALIZED.store(false, Ordering::SeqCst);
@@ -130,10 +133,15 @@ impl AntiDebugStateGuard {
         GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
         GLOBAL_VIRTUAL_MACHINE_KEY.store(0x42, Ordering::SeqCst);
         DIAGNOSTIC_MODE.store(true, Ordering::SeqCst);
+        GLOBAL_LAST_DECAY_TIME.store(0, Ordering::SeqCst);
+        GLOBAL_INTEGRITY_HASH.store(0x1234_5678_ABCDEF00, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V0.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V1.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V2.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V3.store(0, Ordering::SeqCst);
+        LAST_VM_HEARTBEAT.store(0, Ordering::SeqCst);
+        INTEGRITY_TOKEN.store(0xDEAD_BEEF_CAFE_BABE, Ordering::SeqCst);
         global_state::reset_trip_latch_for_tests();
-        for slot in TRIGGERED_CHECKPOINTS.iter() {
-            slot.store(0, Ordering::SeqCst);
-        }
         reset_timing_window();
         reset_global_detection_vector();
         SeedOrchestrator::invalidate_cache();

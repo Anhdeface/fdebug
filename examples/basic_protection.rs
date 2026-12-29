@@ -1,6 +1,11 @@
-//! Example: Basic Protection with Opt-In Environment Policy & Capability Sealing
+//! Example: Capability-Gated Sealing Demo
 //!
 //! Run with: `cargo run --example basic_protection`
+//!
+//! Demonstrates `EnvironmentPolicy`, authenticated runtime sealing, and
+//! capability verification without printing derived subkeys or a patchable
+//! `Ok`/`Err` verdict label. Every observable success signal is the sealed
+//! payload itself; failures fail closed with a non-zero exit code.
 
 use fuckDebug::protector::{
     assess_environment, get_dynamic_seed, seal_with_secret, EnvironmentPolicy, Protector,
@@ -11,28 +16,18 @@ fn main() {
     // 1. Initialize Protector with default EnvironmentPolicy (VM/CI blocking OFF by default)
     let seed = get_dynamic_seed();
     let protector = Protector::new(seed);
-    println!("[*] Protector initialized with default opt-in-off EnvironmentPolicy.");
 
-    // 2. Inspect read-only environment assessment (does not mutate suspicion score)
-    let default_env = protector.assess_environment();
-    let advisory_env = assess_environment(EnvironmentPolicy::advisory());
-    println!(
-        "[*] Environment telemetry: default_anomaly={}, advisory(is_ci={}, is_vm={})",
-        default_env.any_anomaly(),
-        advisory_env.is_ci,
-        advisory_env.is_vm
-    );
+    // 2. Read-only environment assessment (does not mutate suspicion score)
+    let _default_env = protector.assess_environment();
+    let _advisory_env = assess_environment(EnvironmentPolicy::advisory());
 
-    // 3. Demonstrate authenticated runtime sealing for session state
+    // 3. Authenticated runtime sealing for session state. Fail closed on any
+    //    unseal failure: no canned error string to relabel into a win signal.
     let session_payload = b"session:uid=1042:role=standard";
     let sealed_session = protector.seal_authenticated(b"session:v1", session_payload);
-    match protector.unseal_authenticated(&sealed_session) {
-        Ok(plain) => println!(
-            "[+] Authenticated runtime payload unsealed: {}",
-            String::from_utf8_lossy(&plain)
-        ),
-        Err(err) => println!("[!] Runtime unseal failed: {:?}", err),
-    }
+    let Ok(plain) = protector.unseal_authenticated(&sealed_session) else {
+        std::process::exit(1);
+    };
 
     // 4. Demonstrate non-invertible capability verification with an ephemeral secret.
     //    Note: In production binaries, provision `SecretCommitment` and `StaticSealedPayload`
@@ -57,23 +52,16 @@ fn main() {
         b"Sensitive business capability unlocked",
     );
 
-    match protector.verify_secret(&ephemeral_secret, &commitment) {
-        Ok(capability) => {
-            let subkey = capability.derive_subkey(b"feature-gate");
-            let unsealed = capability.unseal_authenticated(&protected_work_blob);
-            println!(
-                "[+] Capability verified (binding=0x{:016X}, subkey_prefix={:02X}{:02X}): {:?}",
-                capability.integrity_binding(),
-                subkey[0],
-                subkey[1],
-                unsealed.map(|b| String::from_utf8_lossy(&b).into_owned())
-            );
-        }
-        Err(err) => {
-            println!("[!] Verification failed: {:?}", err);
-        }
-    }
+    // Gate on the authenticated payload, not on a printed Ok/Err label or subkey.
+    // Both capability issuance and unsealing must succeed or the process exits
+    // non-zero with no licensed output.
+    let Ok(capability) = protector.verify_secret(&ephemeral_secret, &commitment) else {
+        std::process::exit(1);
+    };
+    let Ok(licensed) = capability.unseal_authenticated(&protected_work_blob) else {
+        std::process::exit(1);
+    };
 
-    let details = protector.get_detection_details();
-    println!("[*] Detection summary: score={}", details.score);
+    println!("{}", String::from_utf8_lossy(&plain));
+    println!("{}", String::from_utf8_lossy(&licensed));
 }

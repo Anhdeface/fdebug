@@ -16,14 +16,18 @@ use crate::protector::decoy_system::{
     EXPECTED_ANTI_TAMPER_HASH, EXPECTED_KERNEL_DEBUGGER_HASH, EXPECTED_PROCESS_DEBUGGED_HASH,
 };
 use crate::protector::global_state::{
-    GLOBAL_INTEGRITY_HASH, GLOBAL_STATE_INITIALIZED, PENDING_VEH_SUSPICION, PRE_INIT_SUSPICION,
-    SUSPICION_SHARDS,
+    self, DIAGNOSTIC_MODE, GLOBAL_ENCRYPTION_KEY, GLOBAL_INTEGRITY_HASH, GLOBAL_LAST_DECAY_TIME,
+    GLOBAL_SIPHASH_V0, GLOBAL_SIPHASH_V1, GLOBAL_SIPHASH_V2, GLOBAL_SIPHASH_V3,
+    GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY, LAST_VM_HEARTBEAT,
+    PENDING_VEH_SUSPICION, POISON_SEED, PRE_INIT_SUSPICION, SUSPICION_SHARDS,
+    TRIGGERED_CHECKPOINTS,
 };
+use crate::protector::pe_integrity::INTEGRITY_TOKEN;
 use crate::verus_proofs::anti_dump_decoy_invariants::{
     exec_decoy_checksum_step, exec_is_decoy_payload_tampered_16, exec_nonzero_golden_hash,
 };
 
-static DECOY_SUITE_MUTEX: Mutex<()> = Mutex::new(());
+static DECOY_SUITE_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 /// RAII Global-State Isolation Guard for Decoy System Bolero harnesses (acquired inside `.for_each`)
 struct DecoySystemStateGuard {
@@ -38,6 +42,19 @@ struct DecoySystemStateGuard {
     pending_veh_suspicion: u32,
     initialized: bool,
     integrity_hash: u64,
+    poison_seed: u64,
+    enc_key: u8,
+    vm_key: u8,
+    diagnostic_mode: bool,
+    siphash_v0: u64,
+    siphash_v1: u64,
+    siphash_v2: u64,
+    siphash_v3: u64,
+    last_decay: u64,
+    checkpoints: [u32; 8],
+    integrity_token: u64,
+    last_vm_heartbeat: u64,
+    trip_latched: bool,
 }
 
 impl DecoySystemStateGuard {
@@ -59,6 +76,19 @@ impl DecoySystemStateGuard {
             pending_veh_suspicion: PENDING_VEH_SUSPICION.load(Ordering::SeqCst),
             initialized: GLOBAL_STATE_INITIALIZED.load(Ordering::SeqCst),
             integrity_hash: GLOBAL_INTEGRITY_HASH.load(Ordering::SeqCst),
+            poison_seed: POISON_SEED.load(Ordering::SeqCst),
+            enc_key: GLOBAL_ENCRYPTION_KEY.load(Ordering::SeqCst),
+            vm_key: GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst),
+            diagnostic_mode: DIAGNOSTIC_MODE.load(Ordering::SeqCst),
+            siphash_v0: GLOBAL_SIPHASH_V0.load(Ordering::SeqCst),
+            siphash_v1: GLOBAL_SIPHASH_V1.load(Ordering::SeqCst),
+            siphash_v2: GLOBAL_SIPHASH_V2.load(Ordering::SeqCst),
+            siphash_v3: GLOBAL_SIPHASH_V3.load(Ordering::SeqCst),
+            last_decay: GLOBAL_LAST_DECAY_TIME.load(Ordering::SeqCst),
+            checkpoints: core::array::from_fn(|i| TRIGGERED_CHECKPOINTS[i].load(Ordering::SeqCst)),
+            integrity_token: INTEGRITY_TOKEN.load(Ordering::SeqCst),
+            last_vm_heartbeat: LAST_VM_HEARTBEAT.load(Ordering::SeqCst),
+            trip_latched: global_state::is_poison_latched(),
         }
     }
 
@@ -67,8 +97,25 @@ impl DecoySystemStateGuard {
         for slot in SUSPICION_SHARDS.iter() {
             slot.store(0, Ordering::SeqCst);
         }
+        for slot in TRIGGERED_CHECKPOINTS.iter() {
+            slot.store(0, Ordering::SeqCst);
+        }
         PRE_INIT_SUSPICION.store(0, Ordering::SeqCst);
         PENDING_VEH_SUSPICION.store(0, Ordering::SeqCst);
+        GLOBAL_STATE_INITIALIZED.store(false, Ordering::SeqCst);
+        POISON_SEED.store(0, Ordering::SeqCst);
+        GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
+        GLOBAL_VIRTUAL_MACHINE_KEY.store(0x42, Ordering::SeqCst);
+        DIAGNOSTIC_MODE.store(true, Ordering::SeqCst);
+        GLOBAL_LAST_DECAY_TIME.store(0, Ordering::SeqCst);
+        GLOBAL_INTEGRITY_HASH.store(0x1234_5678_ABCDEF00, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V0.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V1.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V2.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V3.store(0, Ordering::SeqCst);
+        INTEGRITY_TOKEN.store(0xDEAD_BEEF_CAFE_BABE, Ordering::SeqCst);
+        LAST_VM_HEARTBEAT.store(0, Ordering::SeqCst);
+        global_state::reset_trip_latch_for_tests();
     }
 }
 
@@ -88,6 +135,21 @@ impl Drop for DecoySystemStateGuard {
         PENDING_VEH_SUSPICION.store(self.pending_veh_suspicion, Ordering::SeqCst);
         GLOBAL_STATE_INITIALIZED.store(self.initialized, Ordering::SeqCst);
         GLOBAL_INTEGRITY_HASH.store(self.integrity_hash, Ordering::SeqCst);
+        POISON_SEED.store(self.poison_seed, Ordering::SeqCst);
+        GLOBAL_ENCRYPTION_KEY.store(self.enc_key, Ordering::SeqCst);
+        GLOBAL_VIRTUAL_MACHINE_KEY.store(self.vm_key, Ordering::SeqCst);
+        DIAGNOSTIC_MODE.store(self.diagnostic_mode, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V0.store(self.siphash_v0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V1.store(self.siphash_v1, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V2.store(self.siphash_v2, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V3.store(self.siphash_v3, Ordering::SeqCst);
+        GLOBAL_LAST_DECAY_TIME.store(self.last_decay, Ordering::SeqCst);
+        for (i, &val) in self.checkpoints.iter().enumerate() {
+            TRIGGERED_CHECKPOINTS[i].store(val, Ordering::SeqCst);
+        }
+        INTEGRITY_TOKEN.store(self.integrity_token, Ordering::SeqCst);
+        LAST_VM_HEARTBEAT.store(self.last_vm_heartbeat, Ordering::SeqCst);
+        global_state::set_trip_latch_for_tests(self.trip_latched);
     }
 }
 

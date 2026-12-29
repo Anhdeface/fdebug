@@ -1,6 +1,6 @@
 # fuckDebug Integration Guide
 
-Practical security engineering patterns, offline secret provisioning, environment/CI trade-offs, and testing rules for integrating `fuckDebug` (version 0.4.3) into Windows x86_64 applications.
+Practical security engineering patterns, offline secret provisioning, environment/CI trade-offs, and testing rules for integrating `fuckDebug` (version 0.4.4) into Windows x86_64 applications.
 
 ---
 
@@ -9,7 +9,7 @@ Practical security engineering patterns, offline secret provisioning, environmen
 ```toml
 # Cargo.toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.4.3" }
+fdebug = { package = "fuckDebug", version = "0.4.4" }
 ```
 
 - **Target Operating System**: Windows x86_64 (`x86_64-pc-windows-msvc` or `x86_64-pc-windows-gnu`), with portable compilation parity for `verification`, `environment`, and `Protector` secret verification on non-Windows targets.
@@ -25,9 +25,9 @@ Before wiring `fdebug` into authorization, licensing, or sensitive workflows, ap
 1. **Assume 100% static reverse engineering first**: Analysts inspect `.rdata`/`.data` strings, trace `xrefs` to verification routines, extract constants/immediates from `.text`, and patch 1-byte boolean jumps (`sete`, `jz`, `jnz`) **before** ever launching a debugger.
 2. **Never place invertible checks or raw secrets in the binary**:
    - Do **NOT** store `secret ^ MASK` alongside `MASK`.
-   - Do **NOT** call `SecretCommitment::from_secret(b"MY_LITERAL_SECRET", ...)` or `seal_with_secret(b"MY_LITERAL_SECRET", ...)` inside the shipped binary—doing so embeds the plaintext secret in `.rdata`.
+   - Do **NOT** call `SecretCommitment::from_secret(b"MY_LITERAL_SECRET", ...)` or `seal_with_secret(b"MY_LITERAL_SECRET", ...)` inside the shipped binaryâ€”doing so embeds the plaintext secret in `.rdata`.
    - Do **NOT** rely on outer anti-debug, anti-VM, or `TinyVM` wrappers to hide statically recoverable secrets.
-3. **Require a `VerifiedCapability` to unlock protected behavior**: Do not guard plaintext functionality with `if is_valid { ... }`. Seal sensitive banners, configuration, session keys, or lookup tables with `StaticSealedPayload` / `SealedPayload`, or derive downstream keys with `capability.derive_subkey(...)`, so bypassing a branch leaves `capability_key` corrupted and fails HMAC-SHA256 unsealing.
+3. **Require a `VerifiedCapability` to unlock protected behavior**: Do not guard plaintext functionality with `if is_valid { ... }`. Seal sensitive banners, configuration, session keys, or lookup tables with `StaticSealedPayload` / `SealedPayload`, or derive downstream keys with `capability.derive_subkey(...)`, so bypassing a branch leaves `capability_key` corrupted and fails HMAC-SHA256 unsealing. `derive_subkey` is additionally bound to the non-public `subkey_witness` pad issued with the capability (executed TinyVM path commitment + integrity/clean/vm masks + build identity + 128-bit build secret), so a cracker who short-circuits the VM pipeline cannot synthesize session subkeys offline from the public commitment fields â€” while pre-sealed payloads under the unchanged `capability_key` still unseal normally.
 4. **Enforce minimum entropy and KDF work factor**:
    - Use **`iterations >= SecretCommitment::MIN_RECOMMENDED_ITERATIONS` (`10_000`)** for high-entropy machine keys, and `>= 100_000` for human-memorable passphrases.
    - Generate secrets with **>= 128 bits of CSPRNG entropy** (e.g., >= 22 random alphanumeric characters or 32-character CSPRNG keys) so offline dictionary/brute-force attacks against `.rdata` commitments are infeasible.
@@ -47,7 +47,7 @@ use fdebug::protector::{seal_with_secret, SecretCommitment};
 
 fn provision_release_constants() {
     // Generated with a CSPRNG (>= 128-bit entropy); NEVER embedded in shipped binary
-    let secret = b"FDBG-DEMO-CAPA-9X7M-4K2P-8Q5W-3Z6J";
+    let secret = b"FDEBUG-DEMO-LICENSE-2026"; // illustrative offline-provisioning input; use a CSPRNG secret >= 128 bits in real deployments
     let salt = *b"app-salt-v1-0001";
     let context = *b"app-ctx--v1-0001";
     let nonce = *b"app-nonce-v1-001";
@@ -127,7 +127,7 @@ Use `EnvironmentPolicy` explicitly according to your deployment model:
 | `EnvironmentPolicy::strict_opt_in()` | VM, CI, Driver, Timing | Yes (`EnvironmentBlocked`) | High false-positive risk on corporate Hyper-V/VDI, cloud VMs, and CI pipelines. |
 
 **Best practices**:
-- Always handle `VerificationError::EnvironmentBlocked` separately from `VerificationError::InvalidCredential` in UI/telemetry—never tell a legitimate VM/CI user their valid key is invalid.
+- Always handle `VerificationError::EnvironmentBlocked` separately from `VerificationError::InvalidCredential` in UI/telemetryâ€”never tell a legitimate VM/CI user their valid key is invalid.
 - Use `protector.verify_secret(...)` when you want pure cryptographic + `.text` integrity + anti-debug verification without any VM/CI blocking.
 
 ---
@@ -179,12 +179,15 @@ pub fn compute_settlement(
     let protector = setup_anti_debug!(get_dynamic_seed());
 
     // Authorization comes from a capability, not from a token comparison.
-    let authorized = protector.verify_secret(candidate, commitment).is_ok();
+    // Fail closed: without a genuine capability the settlement stays at the
+    // zeroed, unauthorized default instead of branching on a patchable
+    // `is_ok()` boolean.
+    let capability = protector.verify_secret(candidate, commitment).ok();
 
     protector.run_coupled(|token| {
         Settlement {
-            amount_cents: requested,
-            authorized,
+            amount_cents: if capability.is_some() { requested } else { 0 },
+            authorized: capability.is_some(),
         }
         .corrupt_if_needed(token)
     })
@@ -246,18 +249,18 @@ All examples live under `examples/` and compile cleanly with `cargo build --exam
    - Written the way an ordinary developer would use the crate: one `App::run(policy, |app| ...)`, an embedded `const` `SecretCommitment` (`iterations = MIN_RECOMMENDED_ITERATIONS`), and work gated on the `VerifiedCapability` returned by `app.authorize`. No custom crypto or hand-rolled obfuscation.
    - Embeds only the one-way commitment digest - the license key itself is never in the source or the binary.
    - The licensed banner is a `const StaticSealedPayload` unsealed through the capability: a patched branch yields garbage, not a banner.
-   - Derives a session subkey with `capability.derive_subkey(...)`, then computes session material inside `TinyVM` (`encode_bytecode` + `vm_execute`), so the arithmetic is not a `cmp`/`jne` pair to patch. The VM's path commitment rejects a traced or skipped execution.
-   - Prints `app.level()` so the reader sees what protection was *actually* achieved (`Guarded` in a release build, `Unwitnessed` in CI or a safe dev environment).
-   - Matches on the typed `VerificationError` variants (`InvalidCredential`, `IntegrityTampered`, `RuntimeStatePoisoned`, `EnvironmentBlocked`) instead of a boolean.
+   - Folds the unsealed banner with `capability.integrity_binding()` and the live guardian lease (`app.lease_key()`, mandatory â€” any lease error aborts with exit code 1) into a witness, then computes the expected payload digest inside `TinyVM` (`encode_bytecode` + `vm_execute`) and compares it against the witness, so the arithmetic is not a `cmp`/`jne` pair to patch and the VM's path commitment rejects a traced or skipped execution.
+   - Prints **only** the authenticated banner on success â€” no granted/denied label, no derived subkey or session material, no `app.level()` line â€” so there is no patchable win signal to forge; every failure path returns exit code 1 silently.
+   - Collapses the typed `VerificationError` result with `let Ok(capability) = ... else { return 1 }` instead of matching/printing per-variant verdicts, so the error taxonomy stays available to programmatic callers (`EnvironmentBlocked` distinct from `InvalidCredential`) without becoming a user-visible label oracle.
    - Supports optional `--strict-env` flag to demonstrate `EnvironmentPolicy::strict_opt_in()`.
    - Demo key (public on purpose - this is a teaching example): `FDEBUG-DEMO-LICENSE-2026`.
    ```powershell
    cargo run --example crackme -- FDEBUG-DEMO-LICENSE-2026
    ```
-2. **`examples/basic_protection.rs`**: Demonstrates `EnvironmentPolicy::default()`, `assess_environment()`, `SecretCommitment`, and runtime `detection_details`.
+2. **`examples/basic_protection.rs`**: Demonstrates `EnvironmentPolicy::default()`, read-only `assess_environment()`, runtime authenticated sealing (`seal_authenticated`/`unseal_authenticated`), and capability verification â€” failing closed with `std::process::exit(1)` on any error and printing only the unsealed plaintexts (`session:uid=1042:role=standard`, `Sensitive business capability unlocked`), never a verdict label, subkey bytes, or detection score.
 3. **`examples/guarded_logic.rs`**: Demonstrates `Corruptible` + `CoupledLogic` with authorization derived from authenticated decryption rather than a token comparison.
-4. **`examples/stealth_system.rs`**: Demonstrates `anti_dump::init_anti_dump()`, `SecureVault`, `seal_authenticated`/`unseal_authenticated`, and `KUSER_SHARED_DATA` liveness checks.
-5. **`examples/custom_vm_op.rs`**: Architectural documentation stub explaining how to extend `VmOp` inside `src/protector/tiny_vm.rs`.
+4. **`examples/stealth_system.rs`**: Demonstrates `anti_dump::init_anti_dump()`, a read-only advisory environment probe, authenticated sealing of a runtime payload inside a `SecureVault` (`seal_authenticated`/`unseal_authenticated`), full `.text` shard verification (`pe_integrity::verify_all_shards_integrity`), and suspicion-score reporting. Unlike `crackme`/`basic_protection` it is a diagnostic demo and does print status lines.
+5. **`examples/custom_vm_op.rs`**: Runnable TinyVM integration demo â€” executes a sponge-encoded program via `vm_execute_with_options` (with `enforce_anti_trace` taken from `EnvironmentPolicy::enable_timing_checks`, `false` by default) and then shows the coupled `verify_secret` + `unseal_authenticated` flow; its header also documents how to extend `VmOp` inside `src/protector/tiny_vm.rs` with `auto_op!(...)`.
 
 ---
 

@@ -2,6 +2,11 @@
 //!
 //! Exhaustive property-based testing and fuzz harnesses across all 10 modules.
 
+pub mod test_anti_crack;
+pub mod test_anti_crack_core;
+pub mod test_anti_crack_lease;
+pub mod test_anti_crack_vm;
+pub mod isolation;
 pub mod test_anti_debug;
 pub mod test_anti_dump;
 pub mod test_decoy_system;

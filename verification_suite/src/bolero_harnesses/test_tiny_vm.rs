@@ -12,15 +12,18 @@ use std::thread;
 
 use crate::protector::global_state::{
     add_suspicion, get_suspicion_score, DetectionSeverity, DIAGNOSTIC_MODE, GLOBAL_ENCRYPTION_KEY,
-    GLOBAL_INTEGRITY_HASH, GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY,
-    PENDING_VEH_SUSPICION, POISON_SEED, PRE_INIT_SUSPICION, SUSPICION_SHARDS,
+    GLOBAL_INTEGRITY_HASH, GLOBAL_LAST_DECAY_TIME, GLOBAL_SIPHASH_V0, GLOBAL_SIPHASH_V1,
+    GLOBAL_SIPHASH_V2, GLOBAL_SIPHASH_V3, GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY,
+    LAST_VM_HEARTBEAT, PENDING_VEH_SUSPICION, POISON_SEED, PRE_INIT_SUSPICION, SUSPICION_SHARDS,
+    TRIGGERED_CHECKPOINTS,
 };
 use crate::protector::pe_integrity::INTEGRITY_TOKEN;
 use crate::protector::seed_orchestrator::{get_base_seed, SeedOrchestrator};
 use crate::protector::tiny_vm::{
-    anti_trace_mutate_key, diffuse_token, encode_bytecode, encode_bytecode_array,
-    encode_bytecode_array_with_keys, encode_bytecode_with_keys, is_anti_trace_heartbeat_active,
-    is_environment_poisoned, vm_execute_with_keys, TinyVm, VmOp,
+    anti_trace_mutate_key, anti_trace_should_trip, diffuse_token, encode_bytecode,
+    encode_bytecode_array, encode_bytecode_array_with_keys, encode_bytecode_with_keys,
+    is_anti_trace_heartbeat_active, is_environment_poisoned, vm_execute_with_keys,
+    ANTI_TRACE_CYCLE_THRESHOLD, TinyVm, VmOp,
 };
 use crate::protector::vm_execute;
 use crate::verus_proofs::tiny_vm_semantics::{
@@ -30,7 +33,7 @@ use crate::verus_proofs::tiny_vm_semantics::{
     exec_u64_from_le_bytes, VmCallStackModel,
 };
 
-static TINYVM_SUITE_MUTEX: Mutex<()> = Mutex::new(());
+static TINYVM_SUITE_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 /// RAII Global-State Isolation Guard for TinyVM Bolero harnesses (acquired inside `.for_each`)
 struct TinyVmStateGuard {
@@ -46,6 +49,13 @@ struct TinyVmStateGuard {
     pending_veh_suspicion: u32,
     integrity_token: u64,
     trip_latched: bool,
+    siphash_v0: u64,
+    siphash_v1: u64,
+    siphash_v2: u64,
+    siphash_v3: u64,
+    last_decay: u64,
+    checkpoints: [u32; 8],
+    last_vm_heartbeat: u64,
 }
 
 impl TinyVmStateGuard {
@@ -68,11 +78,21 @@ impl TinyVmStateGuard {
             pending_veh_suspicion: PENDING_VEH_SUSPICION.load(Ordering::SeqCst),
             integrity_token: INTEGRITY_TOKEN.load(Ordering::SeqCst),
             trip_latched: crate::protector::global_state::is_poison_latched(),
+            siphash_v0: GLOBAL_SIPHASH_V0.load(Ordering::SeqCst),
+            siphash_v1: GLOBAL_SIPHASH_V1.load(Ordering::SeqCst),
+            siphash_v2: GLOBAL_SIPHASH_V2.load(Ordering::SeqCst),
+            siphash_v3: GLOBAL_SIPHASH_V3.load(Ordering::SeqCst),
+            last_decay: GLOBAL_LAST_DECAY_TIME.load(Ordering::SeqCst),
+            checkpoints: core::array::from_fn(|i| TRIGGERED_CHECKPOINTS[i].load(Ordering::SeqCst)),
+            last_vm_heartbeat: LAST_VM_HEARTBEAT.load(Ordering::SeqCst),
         }
     }
 
     fn reset_clean(&self) {
         for slot in SUSPICION_SHARDS.iter() {
+            slot.store(0, Ordering::SeqCst);
+        }
+        for slot in TRIGGERED_CHECKPOINTS.iter() {
             slot.store(0, Ordering::SeqCst);
         }
         PRE_INIT_SUSPICION.store(0, Ordering::SeqCst);
@@ -81,6 +101,15 @@ impl TinyVmStateGuard {
         POISON_SEED.store(0, Ordering::SeqCst);
         GLOBAL_VIRTUAL_MACHINE_KEY.store(0x42, Ordering::SeqCst);
         GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
+        DIAGNOSTIC_MODE.store(true, Ordering::SeqCst);
+        GLOBAL_LAST_DECAY_TIME.store(0, Ordering::SeqCst);
+        GLOBAL_INTEGRITY_HASH.store(0x1234_5678_ABCDEF00, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V0.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V1.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V2.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V3.store(0, Ordering::SeqCst);
+        INTEGRITY_TOKEN.store(0xDEAD_BEEF_CAFE_BABE, Ordering::SeqCst);
+        LAST_VM_HEARTBEAT.store(0, Ordering::SeqCst);
         crate::protector::global_state::reset_trip_latch_for_tests();
         SeedOrchestrator::invalidate_cache();
         let _ = SeedOrchestrator::reconstruct();
@@ -101,6 +130,15 @@ impl Drop for TinyVmStateGuard {
         GLOBAL_INTEGRITY_HASH.store(self.integrity_hash, Ordering::SeqCst);
         DIAGNOSTIC_MODE.store(self.diagnostic_mode, Ordering::SeqCst);
         INTEGRITY_TOKEN.store(self.integrity_token, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V0.store(self.siphash_v0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V1.store(self.siphash_v1, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V2.store(self.siphash_v2, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V3.store(self.siphash_v3, Ordering::SeqCst);
+        GLOBAL_LAST_DECAY_TIME.store(self.last_decay, Ordering::SeqCst);
+        for (i, &val) in self.checkpoints.iter().enumerate() {
+            TRIGGERED_CHECKPOINTS[i].store(val, Ordering::SeqCst);
+        }
+        LAST_VM_HEARTBEAT.store(self.last_vm_heartbeat, Ordering::SeqCst);
         crate::protector::global_state::set_trip_latch_for_tests(self.trip_latched);
         SeedOrchestrator::invalidate_cache();
     }
@@ -1119,6 +1157,8 @@ fn prop_tiny_vm_concurrent_snapshot_and_mode_h_side_effect_guard() {
             let flag_addr = (&started_flag as *const u8) as usize;
             let stop = Arc::new(AtomicBool::new(false));
             let stop_c = Arc::clone(&stop);
+            let mut _stop_guard =
+                crate::bolero_harnesses::isolation::StopOnDrop::new(Arc::clone(&stop));
             let mutator = thread::spawn(move || {
                 // Wait until vm_execute has entered and executed its first write
                 while !stop_c.load(Ordering::Relaxed) {
@@ -1135,10 +1175,10 @@ fn prop_tiny_vm_concurrent_snapshot_and_mode_h_side_effect_guard() {
                     i = i.wrapping_add(1);
                 }
             });
+            _stop_guard.track(mutator);
 
             let res_concurrent = vm_execute(&encoded, enc_key, 0);
             stop.store(true, Ordering::Relaxed);
-            let _ = mutator.join();
             assert_eq!(
                 res_concurrent, val,
                 "Mid-flight token/vm-key mutation must not desynchronize snapshotted vm_execute"
@@ -1297,5 +1337,43 @@ fn prop_tiny_vm_anti_trace_and_verus_companions() {
             assert!(is_anti_trace_heartbeat_active(0, bounded_len));
             assert!(is_anti_trace_heartbeat_active(bounded_len, bounded_len));
             let _ = is_anti_trace_heartbeat_active(vip, bounded_len);
+        });
+}
+
+/// F5: Anti-trace trip requires BOTH independent clocks to corroborate.
+///
+/// `QueryThreadCycleTime` counts cycles consumed by this thread and does not
+/// advance while the thread is descheduled; the TSC is a wall-clock counter
+/// that advances regardless. Ordinary OS preemption / core migration therefore
+/// produces `tsc_delta >> threshold` with `cycle_delta` near zero on a perfectly
+/// clean run. A single-clock excursion must never perturb the sponge (that
+/// condemned clean `verify_drx_integrity` calls sporadically under load);
+/// only a traced single-step, which inflates both clocks, may trip.
+#[test]
+fn prop_tiny_vm_anti_trace_requires_dual_clock_corroboration() {
+    check!()
+        .with_arbitrary::<(u64, u64)>()
+        .for_each(|&(cycle_delta, tsc_delta)| {
+            let both_over = cycle_delta > ANTI_TRACE_CYCLE_THRESHOLD
+                && tsc_delta > ANTI_TRACE_CYCLE_THRESHOLD;
+            assert_eq!(
+                anti_trace_should_trip(cycle_delta, tsc_delta),
+                both_over,
+                "anti-trace must trip iff BOTH cycle_delta={} and tsc_delta={} exceed threshold {}",
+                cycle_delta,
+                tsc_delta,
+                ANTI_TRACE_CYCLE_THRESHOLD
+            );
+
+            // Preemption signature: wall clock jumps, thread cycles do not.
+            let t = ANTI_TRACE_CYCLE_THRESHOLD;
+            assert!(!anti_trace_should_trip(0, t.saturating_mul(64)));
+            assert!(!anti_trace_should_trip(t, t.saturating_mul(64)));
+            assert!(!anti_trace_should_trip(t.saturating_mul(64), 0));
+            assert!(!anti_trace_should_trip(t.saturating_mul(64), t));
+            assert!(anti_trace_should_trip(
+                t.saturating_add(1),
+                t.saturating_add(1)
+            ));
         });
 }

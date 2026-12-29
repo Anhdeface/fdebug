@@ -30,7 +30,7 @@ use crate::verus_proofs::silent_corruption_math::{
     exec_soft_corruption_delay, exec_stream_xor_roundtrip,
 };
 
-static PROTECTOR_SUITE_MUTEX: Mutex<()> = Mutex::new(());
+static PROTECTOR_SUITE_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 struct ProtectorStateGuard {
     _lock: MutexGuard<'static, ()>,
@@ -121,6 +121,14 @@ impl ProtectorStateGuard {
         GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
         GLOBAL_VIRTUAL_MACHINE_KEY.store(0x42, Ordering::SeqCst);
         DIAGNOSTIC_MODE.store(true, Ordering::SeqCst);
+        GLOBAL_LAST_DECAY_TIME.store(0, Ordering::SeqCst);
+        GLOBAL_INTEGRITY_HASH.store(0x1234_5678_ABCDEF00, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V0.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V1.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V2.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V3.store(0, Ordering::SeqCst);
+        INTEGRITY_TOKEN.store(0xDEAD_BEEF_CAFE_BABE, Ordering::SeqCst);
+        LAST_VM_HEARTBEAT.store(0, Ordering::SeqCst);
         crate::protector::global_state::reset_trip_latch_for_tests();
         for slot in TRIGGERED_CHECKPOINTS.iter() {
             slot.store(0, Ordering::SeqCst);

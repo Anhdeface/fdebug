@@ -2254,6 +2254,18 @@ fn decode_handler(encoded: usize, slot: usize, seed: u64) -> VmInstruction {
 /// false positives, while still catching single-stepping / interactive debugger tracing.
 pub const ANTI_TRACE_CYCLE_THRESHOLD: u64 = 2_000_000;
 
+/// Decide whether an anti-trace heartbeat sample shows traced execution.
+///
+/// The two deltas come from independent clock sources: thread-consumed
+/// cycles (`QueryThreadCycleTime`, which does not advance while the thread
+/// is descheduled) and the wall-clock TSC (which advances regardless).
+/// Both must corroborate before the sponge is perturbed; a single-clock
+/// excursion is indistinguishable from ordinary OS preemption or core
+/// migration and must never condemn a clean run.
+pub fn anti_trace_should_trip(cycle_delta: u64, tsc_delta: u64) -> bool {
+    cycle_delta > ANTI_TRACE_CYCLE_THRESHOLD && tsc_delta > ANTI_TRACE_CYCLE_THRESHOLD
+}
+
 /// Execute bytecode using indirect threading with RANDOMIZED DISPATCH, explicit snapshotted
 /// `integrity_token_snapshot` and `vm_key_snapshot` values, and configurable anti-trace check.
 #[inline(never)]
@@ -2275,6 +2287,38 @@ pub fn vm_execute_with_options(
         None,
     )
     .0
+}
+
+/// Execute bytecode and return both the exit value and the path commitment
+/// accumulated over every dispatched instruction.
+///
+/// The path commitment is a rolling hash of `(vip, next_idx)` seeded from the
+/// sponge's integrity/vm/encryption context, so it cannot be reproduced by
+/// skipping, reordering or short-circuiting VM execution. Used by the coupled
+/// verification pipeline to bind issued capability keys to real VM execution.
+#[inline(never)]
+pub(crate) fn vm_execute_with_path_commitment(
+    bytecode: &[u8],
+    encryption_key: u8,
+    context_key: u64,
+    integrity_token_snapshot: u64,
+    vm_key_snapshot: u8,
+    enforce_anti_trace: bool,
+) -> (u64, u64) {
+    let (value, hit_trap, exited_cleanly, _, path_commitment) = vm_execute_core(
+        bytecode,
+        encryption_key,
+        context_key,
+        integrity_token_snapshot,
+        vm_key_snapshot,
+        enforce_anti_trace,
+        None,
+    );
+    if hit_trap || !exited_cleanly {
+        (0, 0)
+    } else {
+        (value, path_commitment)
+    }
 }
 
 /// Execute bytecode and require the executed path to match `expected_commitment`.
@@ -2440,14 +2484,13 @@ fn vm_execute_core(
                     let cycle_delta = current_cycles.wrapping_sub(state.last_cycles);
                     let tsc_delta = current_tsc.wrapping_sub(state.last_tsc);
 
-                    if cycle_delta > ANTI_TRACE_CYCLE_THRESHOLD
-                        || tsc_delta > ANTI_TRACE_CYCLE_THRESHOLD
-                    {
+                    if anti_trace_should_trip(cycle_delta, tsc_delta) {
                         // Perturb the sponge by absorbing a domain separator:
                         // a traced run desynchronises from the intended stream.
                         state.sponge.absorb(anti_trace_mutate_key(state.next_idx));
                     }
                     state.last_cycles = current_cycles;
+                    state.last_tsc = current_tsc;
                 }
 
                 // Path commitment: mix the instruction about to execute.

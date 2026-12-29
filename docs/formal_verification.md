@@ -1,6 +1,6 @@
 # Formal Verification & Defect Remediation Ledger
 
-This document provides the formal mathematical specification, deductive proof models, property-based testing framework, and historical defect remediation ledger for `fuckDebug` (version 0.4.3).
+This document provides the formal mathematical specification, deductive proof models, property-based testing framework, and historical defect remediation ledger for `fuckDebug` (version 0.4.4).
 
 Related documentation:
 - [Architecture Specification](architecture.md)
@@ -24,7 +24,7 @@ The verification infrastructure for `fuckDebug` is implemented within the `verif
 |     Verus Formal Deductive    |             |   Bolero Property-Based       |
 |          SMT Proofs           |             |       Fuzzing Suite           |
 +-------------------------------+             +-------------------------------+
-| * Bitvector arithmetic        |             | * 162 Library tests(120 Bolero|
+| * Bitvector arithmetic        |             | * 173 Library tests(131 Bolero|
 |   modulo 2^32 and 2^64        |             |   harnesses, 31 Verus, 11 shim)|
 | * Z3 SMT solver verification  |             | * 146 E2E Hardening tests     |
 | * Zero unverified axioms      |             | * Dynamic boundary fuzzing    |
@@ -38,7 +38,7 @@ The verification infrastructure for `fuckDebug` is implemented within the `verif
 |        Layer 1: Hardware Entropy & PE Checksums                             |
 |        Layer 2: Seed Orchestration & Bijective KDF                          |
 |        Layer 3: Master VEH & Indirect Syscalls                              |
-|        Layer 4: TinyVM 2.0 Instruction Virtualization                       |
+|        Layer 4: TinyVM 3.0 Instruction Virtualization                       |
 |        Layer 5: Distributed Shard State & Silent Corruption                 |
 +-----------------------------------------------------------------------------+
 ```
@@ -52,21 +52,21 @@ Key formal characteristics:
 - Soundness Assurances: All verified lemmas and theorems contain zero unverified axioms (`admit`) and zero assumed preconditions outside standard bitvector domains.
 - Dual-Mode Compilation: Using `verus_builtin` and `verus_builtin_macros`, proof models compile as standard Rust functions during `cargo test`, executing runtime assertions in `mod tests` while remaining directly verifiable by the standalone `verus` toolchain.
 
-The suite contains eight formal proof modules under `verification_suite/src/verus_proofs/`:
+The suite contains ten formal proof modules under `verification_suite/src/verus_proofs/` (plus `mod.rs`):
 - `pe_integrity_math.rs`: Proves SplitMix64 & mismatch 64-bit modular inverses, bijectivity, non-involutory poison evolution, shard bounds, and PE header/anchor bounds.
 - `seed_orchestration.rs`: Proves KDF bijectivity, zero fixed-point elimination, universal ARX non-cancellation, dynamic seed divergence, and non-degeneracy.
 - `global_state_invariants.rs`: Proves shard bounds/non-zero masks, saturating score & decay bounds, overflow-free soft corruption clamping, TLS poison retention, inductive `n >= 1` non-involutory poisoning, lock-free deferred VEH suspicion conservation (`theorem_deferred_suspicion_conservation`), and thread-owned lock release exclusion/availability (`theorem_thread_owned_lock_release_preserves_exclusion`).
-- `tiny_vm_semantics.rs`: Proves virtual stack clamping, instruction pointer boundedness, Mode H rolling-key cipher bijectivity, anti-trace derangement, `op_read_mem` alignment-free LE roundtrip, and `VmCallStackModel` bounds.
+- `tiny_vm_semantics.rs`: Proves virtual stack clamping, instruction pointer boundedness, stream roundtrip bijectivity models (legacy Mode H rolling-key model retained alongside the `exec_encode_byte`/`exec_decode_byte` companions), anti-trace derangement, `op_read_mem` alignment-free LE roundtrip, and `VmCallStackModel` bounds.
 - `anti_dump_decoy_invariants.rs`: Proves overflow-free 4KB page alignment, KUSER skew-safe liveness, DOS `e_lfanew` bounds, owner-guarded `DECOY_WRITE_LOCK_OWNER` release with odd `DECOY_SEQ` even-parity restoration (`theorem_decoy_release_restores_even_seq_when_owned`), and 5-step instruction-boundary decoy payload tamper detection (including `push imm32; ret` and `mov r64, imm64; call/jmp r64` detours).
 - `stealth_veh_invariants.rs`: Proves VEH Phase 1 `.text` containment, PE header offset bounds, TEB stack unwind bounds, `poison_thread_context` bijection and TF/DRx sanitization, `safe_exit_stub` Windows x64 ABI stack realignment (`theorem_safe_exit_stub_realigns_x64_stack`), and DRx + `Dr7.GD` (`0x2000`) rejection + `EFlags.RF` invariants.
 - `silent_corruption_math.rs`: Proves golden ratio modular invertibility in $\mathbb{Z}_{2^{64}}$, key divergence, overflow-free soft corruption clamping, process-bound clean token soundness (`lemma_process_clean_token_soundness`, replacing static `CANONICAL_CLEAN_TOKEN` cancellation), CTR stream XOR roundtrip & key divergence (`spec_stream_xor_roundtrip`, `theorem_stream_xor_roundtrip`), branchless algebraic capability-mask coupling (`spec_capability_mask_coupling`, `theorem_capability_mask_coupling_soundness`), and UTF-8 scalar/index safety.
 - `anti_debug_invariants.rs`: Proves `DetectionVector` keyed checksum bijectivity, Hull-Dobell LCG token bijection/divergence, uniform-window jitter safety, prior-window timing spike detection at $n = 5..=8$, `Dr7.GD`/anomalous `Dr7` single-step rejection & sanitization, constant-time 32-byte digest equality (`spec_constant_time_eq_32`, `theorem_constant_time_eq_32_soundness`), coupled environment-gated verification precedence (`spec_coupled_verify_gate`, `theorem_coupled_verify_gate_soundness`), non-involutory `INT3` poisoning, and owner-guarded `DV_LOCK_OWNER` + `DV_SEQ` parity recovery (`theorem_dv_release_restores_even_seq_when_owned`) + snapshot contract (`theorem_dv_snapshot_integrity_contract`).
 
-For the consolidated M1–M3 findings, remediation options evaluated, implemented production fixes, legacy test analysis, and post-hardening verification results, see Sections 5–9 below.
+For the consolidated M1â€“M3 findings, remediation options evaluated, implemented production fixes, legacy test analysis, and post-hardening verification results, see Sections 5â€“9 below.
 
 ### 1.2 Property-Based Testing via Bolero
 
-Empirical invariant testing is implemented across 10 modules in `verification_suite/src/bolero_harnesses/` using the Bolero testing framework (`bolero = "0.13.7"`) and `arbitrary = "1.3"`.
+Empirical invariant testing is implemented across 17 harness modules in `verification_suite/src/bolero_harnesses/` (13 core harnesses plus the four anti-crack structural harnesses `test_anti_crack*.rs`, all sharing the state-isolation guards in `isolation.rs`) using the Bolero testing framework (`bolero = "0.13.7"`) and `arbitrary = "1.3"`.
 
 Key testing properties:
 - Automated input generation: Structures implementing `arbitrary::Arbitrary` generate millions of randomized inputs across the full domain of primitive types.
@@ -209,14 +209,14 @@ In `src/protector/tiny_vm.rs`, bytecode execution operates under formal virtual 
 
 - Execution is bounded by `MAX_STEPS = 10_000` (fuel counter), preventing infinite execution loops.
 - Program Counter (`VIP`): Monotonically increments on linear instructions; verified against bytecode length bounds on every instruction fetch.
-- Jump Key Synchronization: Non-linear control flow transfers (`op_jump`, `op_jz`, `op_jnz`) re-evolve the rolling key recurrence from offset 0 to target offset, preventing rolling-key desynchronization across jumps (Defect D2).
+- Jump Key Synchronization: Non-linear control flow transfers (`op_jump`, `op_jz`, `op_jnz`) call `synchronize_jump_key`, which replays the raw bytecode prefix from offset 0 to the target offset into a fresh sponge, preventing sponge desynchronization across jumps (Defect D2).
 
-#### Mode H Rolling-Key XOR Cipher Bijectivity
+#### Sponge XOR Cipher Bijectivity (128-bit ARX sponge; successor of the legacy Mode H rolling key)
 
-Instruction decoding in Mode H evaluates:
-$$nl_t = ((K_t \gg 2) \land (K_t \gg 3)) \land 1$$
-$$K_{t+1} = (K_t \oplus (K_t \ll 1) \oplus \text{0x3C}) \oplus nl_t$$
-$$\text{plain} = (\text{raw} \oplus K_t \oplus \text{token} \oplus \text{salt}) \boxplus \text{pos\_salt}$$
+Instruction decoding evaluates, per byte, with `pos_salt = (vip as u8) * 7`:
+$$\text{plain} = \text{raw} \oplus \text{enc\_key} \oplus \text{sponge.byte()} \oplus \text{pos\_salt}$$
+
+where `sponge.byte()` folds all four 64-bit state words (XOR of all eight bytes of the folded value, so no bit position is a blind spot), and `sponge.absorb(raw)` then absorbs **only the on-disk byte** and permutes with two ChaCha-style ARX quarter rounds. Because the state is a pure function of the bytecode prefix, `synchronize_jump_key` can resynchronise at a jump target by replaying the raw prefix. The initial state mixes the full 64-bit `INTEGRITY_TOKEN` snapshot and the VM key, replacing the legacy 8-bit rolling-key (Mode H) walk whose 256 states were invertible by observation alone.
 
 - Theorem: `prop_rolling_key_roundtrip_bijectivity` and Verus model prove exact two-sided bijectivity: $\text{decode}(\text{encode}(op)) = op$.
 - Anti-Trace Derangement: `anti_trace_mutate_key(key)` evaluates $(key \mathbin{+} \text{0x37}) \lll 6 \pmod{256}$, possessing zero fixed points and zero 2-cycles over $\mathbb{Z}_{256}$ (Defect D3).
@@ -225,14 +225,14 @@ $$\text{plain} = (\text{raw} \oplus K_t \oplus \text{token} \oplus \text{salt}) 
 
 ## 3. Bolero Property-Based Fuzzing Suite
 
-The verification sub-workspace includes 162 `--lib` verification tests in `verification_suite/src/lib.rs` (120 tests across all 13 Bolero harness modules, 31 Verus `mod tests` runtime cross-checks alongside live Bolero `exec_*` companion checks across all 10 Verus modules, and 11 module shim equivalence tests), plus 146 opaque-box `bolero::check!` tests in `verification_suite/tests/e2e_hardening_suite.rs`.
+The verification sub-workspace includes 173 `--lib` verification tests in `verification_suite/src/lib.rs` (131 tests across all 17 Bolero harness modules â€” including the four anti-crack structural harnesses `test_anti_crack*.rs` proving cheap-label/oracle elimination, witness-bound subkeys, mandatory guardian-lease coupling, and VM path-commitment coupling â€” 31 Verus `mod tests` runtime cross-checks alongside live Bolero `exec_*` companion checks across all 10 Verus modules, and 11 module shim equivalence tests), plus 146 opaque-box `bolero::check!` tests in `verification_suite/tests/e2e_hardening_suite.rs`. All harnesses that touch process-wide state run under the snapshot/restore guards in `bolero_harnesses/isolation.rs` (`SuiteStateGuard` plus per-module guards covering shards, keys, SipHash state, decay time, checkpoints, heartbeat, and the one-way trip latch), and background mutator threads are owned by the RAII `StopOnDrop` guard so a panicking property cannot leak a churning thread into later tests.
 
 ### 3.1 Harness Census by Module
 
 | Module Under Test | Harness File | Tests | Primary Invariants Verified |
 |---|---|---|---|
 | Seed Orchestrator | `test_seed_orchestrator.rs` | 15 | ARX non-cancellation, KDF bijectivity roundtrip, SAC bit diffusion, zero-sum collapse resistance, reseed coherence, multi-threaded caching |
-| TinyVM 2.0 | `test_tiny_vm.rs` | 10 | Stack bounds clamping, rolling-key roundtrip bijectivity, all 37 opcodes (`op_call`/`op_ret`), unaligned & multi-region `VirtualQuery` cross-page memory reads/writes, concurrent key snapshots, LTP permutation injectivity |
+| TinyVM 3.0 | `test_tiny_vm.rs` | 11 | Stack bounds clamping, sponge encode/decode roundtrip bijectivity, all 39 dispatched opcodes (`op_call`/`op_ret` included; harness name retains the historical `all_37` suffix), unaligned & multi-region `VirtualQuery` cross-page memory reads/writes, concurrent key snapshots, LTP permutation injectivity, dual-clock anti-trace corroboration (`prop_tiny_vm_anti_trace_requires_dual_clock_corroboration`) |
 | Hardware Entropy | `test_hardware_entropy.rs` | 6 | FNV-1a non-commutativity, single-bit flip sensitivity, CPUID determinism, fallback RDTSC mixing, zero-cancellation guard |
 | PE Integrity | `test_pe_integrity.rs` | 7 | Section sharding bounds, hostile PE header validation, concurrent atomic CAS token evolution, single-step invertibility, tamper cascade |
 | Anti-Debug | `test_anti_debug.rs` | 9 | Prior-window timing MAD spike detection ($n = 5..=8$), atomic CAS `GOLDEN_MARKER_HASH`, full `Dr0..3`/`Dr7.GD`/anomalous-`Dr7`/`TF` sanitization, `erase_pe_header_at` multi-region PE validation, `INT3` non-involutory latch, `DetectionVector` checksum/rotation, lock-free `DV_LOCK_OWNER` / `DV_SEQ` seqlock recovery under live VEH `ExitThread(0)`, `sha256_ctr_xor` stream roundtrip & poison divergence, TLS poison retention, driver blacklist |
@@ -246,7 +246,8 @@ The verification sub-workspace includes 162 `--lib` verification tests in `verif
 | Obfuscation Guard | `test_obfuscation_guard.rs` | 5 | Active schedule is hardened, no bare security plaintext in `src/`, obfuscation macros actually wired in (mutation-verified) |
 | Verus Proof Models | `verus_proofs/*.rs` | 31 | SMT model runtime cross-checks across 10 modules (`pe_integrity_math`, `seed_orchestration`, `global_state_invariants`, `tiny_vm_semantics`, `anti_dump_decoy_invariants`, `stealth_veh_invariants`, `silent_corruption_math`, `anti_debug_invariants`, `public_key_material_proofs`, `string_obfuscation_proofs`) |
 | Module Shims | `shims/*.rs` | 11 | Shim boundary equivalence with parent crate private functions |
-| **Total (`--lib`)** | | **162** | **100% Pass Rate under single-threaded execution (`-- --test-threads=1`)** |
+| Anti-Crack Stages 1-4 | `test_anti_crack.rs`, `test_anti_crack_core.rs`, `test_anti_crack_lease.rs`, `test_anti_crack_vm.rs` | 10 | No patchable success/failure label or printed key oracle in shipped examples; capability subkeys witness-bound to the executed path (not reconstructible from public commitment bytes); licensed output requires a live guardian lease (no fixed/zero-context fallback); VM path commitment algebraically coupled into derived subkeys |
+| **Total (`--lib`)** | | **173** | **100% Pass Rate under single-threaded execution (`-- --test-threads=1`)** |
 
 ### 3.2 Execution Instructions
 
@@ -268,7 +269,7 @@ cargo test --manifest-path verification_suite/Cargo.toml --lib
 #### Execution Verification Output
 
 ```text
-running 162 tests
+running 173 tests
 test bolero_harnesses::test_anti_debug::prop_anti_debug_detection_vector_runtime ... ok
 test bolero_harnesses::test_anti_debug::prop_anti_debug_detection_vector_seqlock_recovery_under_veh ... ok
 test bolero_harnesses::test_anti_debug::prop_anti_debug_driver_and_device_blacklist_matching ... ok
@@ -278,7 +279,7 @@ test bolero_harnesses::test_anti_debug::prop_anti_debug_erase_pe_header_at_safet
 test verus_proofs::tiny_vm_semantics::tests::test_tinyvm_lifo_conservation_model_runtime ... ok
 test verus_proofs::tiny_vm_semantics::tests::test_wrapping_arithmetic_invariance_runtime ... ok
 
-test result: ok. 162 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 173 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
 ---
@@ -317,10 +318,10 @@ This section compiles the definitive ledger of historical architectural and impl
 | Defect ID | Title | Root Cause | Remediated Implementation | Verification File |
 |---|---|---|---|---|
 | **D1** | Stack Underflow State Synthesis | `op_not` and `op_dup` on empty stack ($sp = 0$) synthesized phantom `u64::MAX` values. | Added explicit `if vm.sp >= 1` guard; underflow attempts safely return 0 without mutating $sp$. | `tests/defect_layer4_tinyvm.rs` |
-| **D2** | Rolling Key Jump Desynchronization | Non-linear jumps (`op_jump`, `op_jz`, `op_jnz`) left rolling key at old PC, failing to decode target instructions. | Re-evolves rolling key recurrence from offset 0 to target offset on every non-linear branch. | `tests/defect_layer4_tinyvm.rs` |
+| **D2** | Rolling Key Jump Desynchronization | Non-linear jumps (`op_jump`, `op_jz`, `op_jnz`) left rolling key at old PC, failing to decode target instructions. | Historically re-evolved the rolling-key recurrence from offset 0 to target; the current 128-bit ARX sponge resynchronises via `synchronize_jump_key`, which replays the raw bytecode prefix into a fresh sponge on every non-linear branch. | `tests/defect_layer4_tinyvm.rs` |
 | **D3** | Involutory Key Mutation Cancellation | Key mutation used XOR (`key ^= 0x55`), allowing tracers to cancel mutations over even steps ($2k$). | Replaced with non-involutory derangement: $(key \mathbin{+} \text{0x37}) \lll 6 \pmod{256}$ (0 fixed points, 0 2-cycles). | `tests/defect_layer4_tinyvm.rs` |
 | **D4** | Short Program VIP Blind Spot | Heartbeat evaluated only when `(vip & 0xF) == 0`, leaving programs $\le 15$ bytes unmonitored. | Evaluates at `vip == len || (vip & 0x3) == 0` for short programs $\le 15$ bytes. | `tests/defect_layer4_tinyvm.rs` |
-| **D5** | Rolling Key Linear Bit 0 Recurrence | Bit 0 of rolling key evolved linearly over $\mathbb{F}_2$, enabling algebraic cryptanalysis. | Injected non-linear bit feedback: $nl_t = ((K_t \gg 2) \land (K_t \gg 3)) \land 1$. | `tests/defect_layer4_tinyvm.rs` |
+| **D5** | Rolling Key Linear Bit 0 Recurrence | Bit 0 of rolling key evolved linearly over $\mathbb{F}_2$, enabling algebraic cryptanalysis. | Injected non-linear bit feedback into the legacy Mode H model: $nl_t = ((K_t \gg 2) \land (K_t \gg 3)) \land 1$ (retained in the Verus `exec_mode_h_next_key` model; the production sponge supersedes the 8-bit rolling key entirely). | `tests/defect_layer4_tinyvm.rs` |
 | **D6** | SecureBuffer Memory Fence Elision | Inline assembly in `SecureBuffer::drop` used `options(nomem)`, allowing LLVM to optimize away memory clearing. | Removed `options(nomem)` to create a true hardware and compiler memory barrier. | `tests/defect_layer4_tinyvm.rs` |
 | **D7** | Static LTP Map OnceLock Inertia | LTP map cached via `OnceLock` could not transition to Chaos Trap after late debugger attachment. | Evaluates `is_environment_poisoned()` dynamically; maps to Chaos Trap (`0xDEADBEEF`) on tampering. | `tests/defect_layer4_tinyvm.rs` |
 
@@ -361,11 +362,11 @@ This section compiles the definitive ledger of historical architectural and impl
 | **FLAW-10** | Exception | VEH thread redirection altered RIP without constructing a valid Windows x64 call frame, crashing on return. | Remediated `poison_thread_context` to construct shadow space and push return stub. |
 | **FLAW-11** | Diagnostics | Device driver enumeration sliced buffers without clamping to length, triggering index out-of-bounds panics. | Remediated buffer slicing to `len.min(buffer.len())`. |
 | **FLAW-12** | Resource Leak | Process snapshot handles opened by `is_terminal_context` were not closed via `CloseHandle`. | Remediated handle management to close all snapshot handles in both success and error paths. |
-| **FLAW-13** | Anti-Trace | Low cycle threshold (50,000 cycles) triggered false-positive key mutations during OS thread preemption. | Remediated threshold to `ANTI_TRACE_CYCLE_THRESHOLD = 2_000_000` cycles. |
+| **FLAW-13** | Anti-Trace | Low cycle threshold (50,000 cycles), and later a single-clock (`OR`) trip on `ANTI_TRACE_CYCLE_THRESHOLD = 2_000_000`, triggered false-positive sponge mutations during OS thread preemption: `QueryThreadCycleTime` (thread-consumed cycles) stays flat while descheduled but TSC (wall clock) jumps, so one-clock excursions condemned clean TinyVM executions (e.g. sporadic `verify_drx_integrity` failures under load). A missing `state.last_tsc` update compounded this by letting `tsc_delta` accumulate unbounded. | Remediated threshold to `2_000_000` cycles, updated `last_tsc` alongside `last_cycles` at every heartbeat sample, and extracted the trip decision into `anti_trace_should_trip(cycle_delta, tsc_delta)`, which now requires **both** clocks to exceed the threshold (`&&`); proved by `prop_tiny_vm_anti_trace_requires_dual_clock_corroboration` (RED under the old `OR`, GREEN after the fix). | `test_tiny_vm.rs::prop_tiny_vm_anti_trace_requires_dual_clock_corroboration`, `test_enhanced_veh.rs::prop_enhanced_veh_verify_drx_integrity_concurrent_key_mutation` |
 | **FLAW-14** | Integrity | Global SipHash constants `GLOBAL_SIPHASH_V0..V3` were unreferenced dead code. | Remediated to derive polymorphic vectors from master seed and wire into recalculations. |
 | **FLAW-15** | Hypervisor | Encoded string for "Microsoft Hv" decoded to corrupted characters, misclassifying Hyper-V environments. | Remediated `MS_HV_ENCODED` XOR mask array to decode accurately to `b"Microsoft Hv"`. |
 | **FLAW-16** | TinyVM | False-positive suspicion score inverted normal arithmetic operations from addition to subtraction. | Remediated state decoupling to prevent non-malicious score accumulation from inverting opcodes. |
-| **FLAW-17** | Memory Audit | Unencoded TinyVM bytecode in memory checkpoints triggered `op_trap` and returned `detected = false`. | Remediated memory integrity check to execute encoded bytecode through rolling-key cipher. |
+| **FLAW-17** | Memory Audit | Unencoded TinyVM bytecode in memory checkpoints triggered `op_trap` and returned `detected = false`. | Remediated memory integrity check to execute sponge-encoded bytecode (`encode_bytecode`). |
 
 ### 4.6 Guardian Witness Defects (GD-01 to GD-08)
 
@@ -395,7 +396,7 @@ The test suite in `verification_suite/tests/` contains 46 integration test binar
 - `adversarial_challenger_m1.rs`
 - `repro_defects.rs`
 - `defect_proofs.rs`
-- `adversarial_challenger_m2.rs` (formerly asserted the legacy UTF-8 `"🦀"` no-op bug; see Section 10)
+- `adversarial_challenger_m2.rs` (formerly asserted the legacy UTF-8 `"ðŸ¦€"` no-op bug; see Section 10)
 - `e2e_layer2_test_suite.rs` (formerly asserted standalone `.md` files that no longer exist under the zero-new-docs rule)
 
 The subsections below preserve the original failure output and analysis for each of these tests. They are kept as the historical record of the defect each test was written to reproduce, not as a description of current behaviour.
@@ -507,44 +508,44 @@ FLAW-17: checkpoint_memory_integrity failed to detect active debugger (BeingDebu
    - Remediated implementation (DEF-L5-13): The cryptographic hashing pipeline was upgraded to use polymorphic runtime vectors initialized directly from `get_dynamic_seed()`. Mutating `GLOBAL_SIPHASH_V0` without running the full seed derivation pipeline does not alter the domain-separated digest, causing `left == right`.
 2. `prop_defect_proof_checkpoint_memory_integrity_unencoded_bytecode`:
    - Pre-remediation flaw: Asserted that unencoded bytecode in memory checkpoints caused TinyVM to hit `op_trap` and return `detected = false`.
-   - Remediated implementation: Checkpoint routines now compile encoded bytecode using the Mode H rolling-key cipher. In testing environments without active debuggers or PEB hooks, `checkpoint_memory_integrity()` executes cleanly and returns false (no debugger present). The test asserts `assert!(detected)`, which fails because no debugger is attached.
+   - Remediated implementation: Checkpoint routines now compile sponge-encoded bytecode (`encode_bytecode`). In testing environments without active debuggers or PEB hooks, `checkpoint_memory_integrity()` executes cleanly and returns false (no debugger present). The test asserts `assert!(detected)`, which fails because no debugger is attached.
 
 ---
 
-## 6. Consolidated Defect Audit, Remediation Options & Production Hardening (`F1`–`F11`)
+## 6. Consolidated Defect Audit, Remediation Options & Production Hardening (`F1`â€“`F11`)
 
-This section consolidates every defect finding uncovered by the upgraded Bolero property-based fuzzing harnesses and dual-mode Verus deductive proofs across Milestones M1 (`F1`–`F4`), M2 (`F5`–`F8`), and M3 (`F9`–`F11`, including adversarial Challenger findings `M3-CHAL-01` through `M3-CHAL-03`), evaluates the remediation options considered, records the implemented production fixes across all 10 `src/protector/` modules, and summarizes verification coverage.
+This section consolidates every defect finding uncovered by the upgraded Bolero property-based fuzzing harnesses and dual-mode Verus deductive proofs across Milestones M1 (`F1`â€“`F4`), M2 (`F5`â€“`F8`), and M3 (`F9`â€“`F11`, including adversarial Challenger findings `M3-CHAL-01` through `M3-CHAL-03`), evaluates the remediation options considered, records the implemented production fixes across all 14 `src/protector/` modules (excluding `mod.rs`), and summarizes verification coverage.
 
-- **Scope**: Complete audit and hardening across `hardware_entropy`, `pe_integrity`, `seed_orchestrator`, `global_state`, `tiny_vm`, `anti_dump`, `enhanced_veh`, `decoy_system`, `protector::mod`, `anti_debug`, crate manifests/examples (`F11`), and verification runners.
+- **Scope**: Complete audit and hardening across `hardware_entropy`, `pe_integrity`, `seed_orchestrator`, `global_state`, `tiny_vm`, `anti_dump`, `enhanced_veh`, `decoy_system`, `protector::mod`, `anti_debug`, `verification`, `watchdog`, `authenticode`, `build_identity`, `environment`, crate manifests/examples (`F11`), and verification runners.
 - **Proof & Fuzzing Discipline**: All upgraded unit tests and formal proofs use exclusively `bolero::check!` (`bolero = "0.13.7"`) and dual-mode `verus!` (`verus_builtin` / `verus_builtin_macros`), with **zero** unverified proof axioms (`assume`, `admit`, `external_body`) and **zero** newly introduced plain `#[test]` unit tests.
-- **Bolero Harnesses (`verification_suite/src/bolero_harnesses/`)**: All 10 `protector` modules are fuzzed directly against live runtime implementations with RAII state-restoration guards under single-threaded test isolation (`-- --test-threads=1`).
+- **Bolero Harnesses (`verification_suite/src/bolero_harnesses/`)**: All `protector` modules are fuzzed directly against live runtime implementations (17 harness files, including the four anti-crack structural harnesses) with RAII state-restoration guards under single-threaded test isolation (`-- --test-threads=1`).
 
 ---
 
-## 7. Milestone M1 Findings & Hardening (`F1`–`F4`)
+## 7. Milestone M1 Findings & Hardening (`F1`â€“`F4`)
 
-### 7.1 `F1` — `src/protector/hardware_entropy.rs`
+### 7.1 `F1` â€” `src/protector/hardware_entropy.rs`
 
 | Defect ID | Finding | Remediation Options Evaluated | Implemented Fix | Verification |
 |---|---|---|---|---|
 | **M1-F1-01** | `cpuid_helper` inline assembly used `push rbx` / `pop rbx` under `options(nomem, nostack)` with uninitialized `out("ecx")` and potential `rbx` register aliasing (LLVM UB). | (A) Disable `nostack` and keep `push/pop`; (B) Save/restore `rbx` via a general-purpose temporary register (`mov {tmp}, rbx` / `cpuid` / `xchg {tmp}, rbx`) and initialize `inout("ecx") 0u32 => ecx_out`. | Implemented **(B)** so `options(nomem, nostack)` holds strictly and `ecx` is deterministically zeroed for leaf queries. | `test_hardware_entropy.rs` (live CPUID harnesses). |
 | **M1-F1-02** | `fallback_entropy()` and `get_hardware_entropy()` could return `0` on FNV-1a zero-preimages (e.g., `[0xcc, 0x24, 0x31, 0xc4]`) or when `rdtsc_entropy == stack_ptr`; Bolero harness only tested local shadow copies. | (A) Return raw `0`; (B) Clamp zero outputs to golden-ratio constant `0x9E37_79B9` and expose live functions for direct Bolero fuzzing. | Implemented **(B)** in `hardware_entropy.rs` and upgraded all 6 `bolero::check!` harnesses in `test_hardware_entropy.rs` (preserving `hardware_entropy_shim.rs`). | `test_hardware_entropy.rs` (6/6 pass). |
 
-### 7.2 `F2` — `src/protector/pe_integrity.rs`
+### 7.2 `F2` â€” `src/protector/pe_integrity.rs`
 
 | Defect ID | Finding | Remediation Options Evaluated | Implemented Fix | Verification |
 |---|---|---|---|---|
 | **M1-F2-01** | `heartbeat_check(seed)` used non-atomic `load(Relaxed)` followed by `store(Relaxed)` on `INTEGRITY_TOKEN`, losing concurrent token updates. | (A) Wrap in a blocking `Mutex`; (B) Pure functional `evolve_token_match` / `evolve_token_mismatch` + atomic `compare_exchange_weak(..., AcqRel, Acquire)` CAS loop. | Implemented **(B)** (`evolve_token_match`, `evolve_token_mismatch`, `get_shard_reference_hash`) with `POISON_SEED.fetch_add` executed once per mismatch. | `test_pe_integrity.rs` (4-thread 100-call CAS test) & `verus_proofs/pe_integrity_math.rs`. |
 | **M1-F2-02** | `init_shard_table()` lacked `e_lfanew` bounds, `OptionalHeader` / `SizeOfHeaders` / section-count validation, and checked `anchor_ptr - base` arithmetic; 3 clippy warnings present. | (A) Minimal `e_lfanew` check only; (B) Full `IMAGE_OPTIONAL_HEADER64` layout validation (`magic == 0x20B`, `opt_size >= 240`, `num_sections in 1..=96`, `headers_end <= size_of_headers` independent of obfuscated `SizeOfImage`). | Implemented **(B)** via `validate_pe_header_offsets` and `adjust_text_bounds_with_anchor`, plus `SHARD_TABLE.get().is_some()` fast-path and clippy fixes. | `pe_integrity_math.rs` & `test_pe_integrity.rs` (7/7 pass, hostile header fuzzing). |
 
-### 7.3 `F3` — `src/protector/seed_orchestrator.rs`
+### 7.3 `F3` â€” `src/protector/seed_orchestrator.rs`
 
 | Defect ID | Finding | Remediation Options Evaluated | Implemented Fix | Verification |
 |---|---|---|---|---|
 | **M1-F3-01** | `evaluate_dynamic_seed(base, poison_token)` mixed `(p_low.wrapping_add(0x9E3779B9)).rotate_left(7)`, yielding `2^32` non-zero `poison_token` inputs where `poison_mixed == 0` cancelled back to `base`. | (A) Require non-cancelling tokens in callers; (B) Replace with `arx_fold_token64(poison_token, DOMAIN_POISON)` guaranteed non-zero for all `token != 0`, plus deterministic `!= base` fallback. | Implemented **(B)** and replaced point-value proofs in `seed_orchestration.rs` with universal `forall` theorems (`theorem_dynamic_seed_divergence` without vacuous precondition). | `verus_proofs/seed_orchestration.rs` & `test_seed_orchestrator.rs` (15/15 pass). |
 | **M1-F3-02** | `reseed_with_token` could collapse `get_dynamic_seed_u8()` to `0` and mutated `get_dynamic_seed()` read by `global_state` shard pair maps, causing false tamper alerts. | (A) Recompute all shards on reseed; (B) Enforce `xor_fold_u8(new_seed) != 0` via `0x01020408` / `0x02040810` and introduce immutable `BASE_SEED` / `get_base_seed()` anchor. | Implemented **(B)** so `global_state` and `tiny_vm` stay coherent across `reseed_with_token` sessions. | `test_seed_orchestrator.rs` & `e2e_hardening_suite::tier3_p03`. |
 
-### 7.4 `F4` — `src/protector/global_state.rs`
+### 7.4 `F4` â€” `src/protector/global_state.rs`
 
 | Defect ID | Finding | Remediation Options Evaluated | Implemented Fix | Verification |
 |---|---|---|---|---|
@@ -555,18 +556,18 @@ This section consolidates every defect finding uncovered by the upgraded Bolero 
 
 ---
 
-## 8. Milestone M2 Findings & Hardening (`F5`–`F8`)
+## 8. Milestone M2 Findings & Hardening (`F5`â€“`F8`)
 
-### 8.1 `F5` — `src/protector/tiny_vm.rs`
+### 8.1 `F5` â€” `src/protector/tiny_vm.rs`
 
 | Defect ID | Finding | Remediation Options Evaluated | Implemented Fix | Verification |
 |---|---|---|---|---|
 | **M2-F5-01** | `op_read_mem_u32` and `op_read_mem_u64` performed aligned `ptr::read_volatile::<u32/u64>` on unaligned addresses (instant panic/abort `0xC0000409` in Rust 1.100 Debug builds); `op_read_mem_*` and `op_cpuid` lacked `vm.sp >= 1` guards. | (A) Require caller alignment; (B) Guard `vm.sp >= 1` and read byte-wise via `ptr::read_volatile((addr as *const u8).add(i))` + `u32/u64::from_le_bytes` after `is_valid_readable_range`. | Implemented **(B)**. | `test_tiny_vm.rs` & `e2e_hardening_suite::tier2_f05_04`. |
 | **M2-F5-02** | Mid-execution churn of `INTEGRITY_TOKEN` and `GLOBAL_VIRTUAL_MACHINE_KEY` desynchronized `fetch_next_instruction`, `synchronize_jump_key`, and `dynamic_str!`. | (A) Global lock around VM; (B) Snapshot `integrity_token_snapshot` and `vm_key_snapshot` (`Acquire`) in `VmExecutionState` at entry and provide `*_with_keys` APIs. | Implemented **(B)** while keeping existing public signatures delegating cleanly. | `test_tiny_vm.rs` (multi-opcode snapshot churn test) & `verus_proofs/tiny_vm_semantics.rs`. |
-| **M2-F5-03** | `VmOp::op_call` / `op_ret` hit `op_trap`; Mode L fallback replayed side-effecting Mode H runs; truncated EOF operands still pushed/jumped. | (A) Trap on `op_call`; (B) Bounded `call_stack: [usize; 16]` for `op_call`/`op_ret`, `had_side_effects` guard blocking Mode L replay, EOF trap bailout, and `op_reconstruct_str` `vm.sp >= 4` guard. | Implemented **(B)**. | `test_tiny_vm.rs` (37 opcodes) & `e2e_hardening_suite::tier2_f05_06`. |
+| **M2-F5-03** | `VmOp::op_call` / `op_ret` hit `op_trap`; Mode L fallback replayed side-effecting Mode H runs; truncated EOF operands still pushed/jumped. | (A) Trap on `op_call`; (B) Bounded `call_stack: [usize; 16]` for `op_call`/`op_ret`, `had_side_effects` guard blocking Mode L replay, EOF trap bailout, and `op_reconstruct_str` `vm.sp >= 4` guard. | Implemented **(B)**. | `test_tiny_vm.rs` (39 dispatched opcodes; harness name retains the historical `all_37` suffix) & `e2e_hardening_suite::tier2_f05_06`. |
 | **M2-F5-04** | Suspicion `score > 100` inverted `op_add/sub/xor/cmp_*` semantics; `is_environment_poisoned()` read `get_dynamic_seed()` instead of `get_base_seed()` (failing after `reseed_with_token`); `cpuid_helper` used `push/pop rbx` under `options(nomem, nostack)`. | (A) Document score > 100 inversion; (B) Decouple arithmetic/cmp handlers from `get_global_encoded_state()`, switch `is_environment_poisoned()` to `get_base_seed()`, fix `cpuid_helper` to `mov/xchg`, and fix 9 clippy warnings. | Implemented **(B)**. | `test_tiny_vm.rs` (10/10 pass) & `e2e_hardening_suite::tier4_s03`. |
 
-### 8.2 `F6` — `src/protector/anti_dump.rs`
+### 8.2 `F6` â€” `src/protector/anti_dump.rs`
 
 | Defect ID | Finding | Remediation Options Evaluated | Implemented Fix | Verification |
 |---|---|---|---|---|
@@ -575,7 +576,7 @@ This section consolidates every defect finding uncovered by the upgraded Bolero 
 | **M2-F6-03** | `erase_critical_headers` lacked null/bounds/multi-region `VirtualQuery` validation and dereferenced potentially unaligned `(*dos)` / `(*nt)` pointers (`0xC0000409` on `e_lfanew = 65` or `68`). | (A) Assume aligned mapped PE; (B) Extract `validate_dos_lfanew` (`64..=0x10_0000`), validate via multi-region `is_valid_readable_range`, and use `ptr::addr_of!` / `read_unaligned` / `write_unaligned` while preserving `0x0000_4550`. | Implemented **(B)**. | `test_anti_dump.rs` & `anti_dump_decoy_invariants.rs`. |
 | **M2-F6-04** | `check_system_liveness_via_kuser` used `wrapping_sub` (false-positive on clock skew); `read_kuser_time_lock_free` lacked `checked_add(12)`; `parse_ssn_from_stub` skipped past entry EDR hooks (`E9`/`EB`/`FF 25`/`49 BB .. 41 FF E3`). | (A) Suppress watchdog; (B) Extract `evaluate_kuser_liveness` (`saturating_sub` + `is_priority_idle()`), guard `checked_add(12)`, and reject entry EDR hooks in `parse_ssn_from_stub`. | Implemented **(B)**. | `test_anti_dump.rs` (7/7 pass) & `anti_dump_decoy_invariants.rs`. |
 
-### 8.3 `F7` — `src/protector/enhanced_veh.rs`
+### 8.3 `F7` â€” `src/protector/enhanced_veh.rs`
 
 | Defect ID | Finding | Remediation Options Evaluated | Implemented Fix | Verification |
 |---|---|---|---|---|
@@ -584,7 +585,7 @@ This section consolidates every defect finding uncovered by the upgraded Bolero 
 | **M2-F7-03** | `poison_thread_context` overwrote `POISON_SEED` with fixed `0xDEAD6666BEEF` and used `catch_unwind` around stack probe. | (A) Keep `0xDEAD6666BEEF`; (B) Delegate to non-involutory MSB-latched `poison_encryption_on_dump_attempt()` and replace `catch_unwind` with `is_valid_writable_range(aligned_rsp, 8)`. | Implemented **(B)**. | `test_enhanced_veh.rs` & `stealth_veh_invariants.rs`. |
 | **M2-F7-04** | `verify_drx_integrity` ignored `DR1..DR3`, allowed `vm_key == 0`, and raced with concurrent key mutations. | (A) Check `DR0` only; (B) Enforce `(dr7 == 0 && dr0..3 == 0) || (vm_key != 0 && dr7 != 0 && dr0 == expected_hb && dr1..3 == 0)` over a single `(vm_key_u8, integrity_token)` snapshot using stack `[u8; 220]` + `encode_bytecode_array_with_keys` / `vm_execute_with_keys`. | Implemented **(B)**. | `test_enhanced_veh.rs` (9/9 pass) & `stealth_veh_invariants.rs`. |
 
-### 8.4 `F8` — `src/protector/decoy_system.rs`
+### 8.4 `F8` â€” `src/protector/decoy_system.rs`
 
 | Defect ID | Finding | Remediation Options Evaluated | Implemented Fix | Verification |
 |---|---|---|---|---|
@@ -593,9 +594,9 @@ This section consolidates every defect finding uncovered by the upgraded Bolero 
 
 ---
 
-## 9. Milestone M3 Findings & Hardening (`F9`–`F11` & Challenger Remediation)
+## 9. Milestone M3 Findings & Hardening (`F9`â€“`F11` & Challenger Remediation)
 
-### 9.1 `F9` — `src/protector/mod.rs` (Protector Facade & Silent Corruption)
+### 9.1 `F9` â€” `src/protector/mod.rs` (Protector Facade & Silent Corruption)
 
 | Defect ID | Finding | Remediation Options Evaluated | Implemented Fix | Verification |
 |---|---|---|---|---|
@@ -603,12 +604,12 @@ This section consolidates every defect finding uncovered by the upgraded Bolero 
 | **M3-F9-02** | **`Protector::validate_license` Parity Inversion (`mod.rs:243`)**: Evaluated `base_result ^ ((token % 2) == 0)` against even `CANONICAL_CLEAN_TOKEN = 0xAB363CF893823D04`, inverting every clean license check (`true -> false`). | (A) Make clean token odd; (B) Replace parity XOR with `base_result && ((token ^ CANONICAL_CLEAN_TOKEN) == 0)`. | Implemented **(B)** (coupled with F10's `anti_debug::validate_license` fix). | `test_protector.rs::prop_live_protector_validate_license`, `silent_corruption_math.rs::theorem_validate_license_soundness`, `tier1_f09_03`, `tier3_p09`. |
 | **M3-F9-03** | **`apply_soft_corruption` Integer Overflow (`mod.rs:622`)**: `(score.saturating_sub(50)).pow(2)` in `u32` panicked with arithmetic overflow for any `score >= 65_586` (including honeytrap `0xFFFF_FFFF`), and non-`main` threads were uncapped. | (A) `saturating_pow` in `u32` (still uncapped on worker threads); (B) Extract `compute_soft_corruption_delay_ms(score, is_main_thread)` using `u64::saturating_mul` + `.min(cap_ms)` (`50` on `"main"`, `500` otherwise) matching `global_state_invariants.rs`. | Implemented **(B)** and proved bounded exact behavior in `silent_corruption_math.rs::theorem_soft_corruption_delay_bounded_and_exact`. | `test_protector.rs::prop_live_corruptible_utf8_and_soft_corruption_u32_max`, `tier2_f09_04`. |
 | **M3-F9-04** | **`SecureResult::into_inner()` No-Op (`mod.rs:428-521`)**: Routed `into_inner()` to `impl_corruption_for_known_types(value)` which returned `value` unchanged even when `is_corrupted == true`. | (A) Keep `into_inner()` as no-op and deprecate; (B) Constrain `SecureResult::into_inner(self)` to `T: ContextualCorruption` invoking `self.value.corrupt_if_needed()` (matching `into_inner_specialized`, while preserving `into_inner_unsafe` for unconstrained `T`). | Implemented **(B)** and removed dead no-op stubs. | `test_protector.rs::prop_live_secure_result_into_inner`, `tier1_f09_05`, `tier4_s04`. |
-| **M3-F9-05** | **UTF-8 `String` Corruption OOB & Scalar Truncation (`mod.rs:467-480, 652-664`)**: `ContextualCorruption` and `Corruptible` for `String` indexed `chars: Vec<char>` with `token % s.len()` (byte length), returning `None` on multi-byte strings like `"🦀"` (`len = 4`, `chars = 1`), and cast `*ch as u8 ^ 0x20`, truncating non-ASCII Unicode scalars. | (A) Mutate raw UTF-8 bytes (risks invalid UTF-8); (B) Index by `chars.len()` (`corrupt_string_at_selector`) and flip bit 0 (`cp ^ 1`) for non-ASCII scalars (`>= 0x80`), which stays in `[0x80, 0xD7FF] U [0xE000, 0x10FFFF]` and `!= cp`. | Implemented **(B)** and proved scalar validity/distinctness in `silent_corruption_math.rs::theorem_non_ascii_scalar_flip_valid_and_distinct`. | `test_protector.rs::prop_live_corruptible_utf8_and_soft_corruption_u32_max`, `tier2_f09_03`. |
+| **M3-F9-05** | **UTF-8 `String` Corruption OOB & Scalar Truncation (`mod.rs:467-480, 652-664`)**: `ContextualCorruption` and `Corruptible` for `String` indexed `chars: Vec<char>` with `token % s.len()` (byte length), returning `None` on multi-byte strings like `"ðŸ¦€"` (`len = 4`, `chars = 1`), and cast `*ch as u8 ^ 0x20`, truncating non-ASCII Unicode scalars. | (A) Mutate raw UTF-8 bytes (risks invalid UTF-8); (B) Index by `chars.len()` (`corrupt_string_at_selector`) and flip bit 0 (`cp ^ 1`) for non-ASCII scalars (`>= 0x80`), which stays in `[0x80, 0xD7FF] U [0xE000, 0x10FFFF]` and `!= cp`. | Implemented **(B)** and proved scalar validity/distinctness in `silent_corruption_math.rs::theorem_non_ascii_scalar_flip_valid_and_distinct`. | `test_protector.rs::prop_live_corruptible_utf8_and_soft_corruption_u32_max`, `tier2_f09_03`. |
 | **M3-F9-06** | **Non-Windows `cfg` Parity & `mod.rs` Clippy Error (`mod.rs:70-157, 191, 309, 583, 799`)**: `#[cfg(not(target_os = "windows"))]` lacked `Protector::new`/`init_protector`, duplicated `CoupledLogic`, and called Windows-only modules; `mod.rs:799` failed clippy (`absurd_extreme_comparisons`: `details.score >= 0`) plus 5 warnings. | (A) Leave non-Windows broken; (B) Gate Windows/non-Windows `ShieldedExecution` and `CoupledLogic` cleanly, add non-Windows `Protector::new`/`init_protector`/helpers, use `is_multiple_of`, and fix `mod.rs:790, 799` assertions. | Implemented **(B)** (`cargo clippy --all-targets` exits 0 with 0 warnings in `mod.rs`). | `cargo clippy --all-targets`, root `cargo test` (26/26). |
 | **M3-CHAL-01** | **Post-Init `erase_pe_header()` 136B vs 264B Stealth Mismatch (`anti_debug.rs:1705-1744, 1840` vs `mod.rs:444`)**: `anti_debug::ImageOptionalHeader64` omitted `data_directory: [ImageDataDirectory; 16]`, making `erase_pe_header()` wipe only `e_lfanew + 136` bytes while `Protector::verify_stealth_state()` requires all `264` bytes of `IMAGE_NT_HEADERS64` to be zero, falsely poisoning clean post-`init_protector()` runs after `erase_pe_header()`. | (A) Lower `verify_stealth_state()` check to 136B (leaves DataDirectory unzeroed); (B) Add `[ImageDataDirectory; 16]` (`128` bytes) to `ImageOptionalHeader64`, compile-time assert `size_of::<ImageNtHeaders64>() == 264`, expose `pe_nt_header_wipe_size()`, and validate `e_lfanew` bounds in `erase_pe_header()`. | Implemented **(B)** so `erase_pe_header()` zeroes the full DOS header + 264-byte NT header, matching `verify_stealth_state()`. | `test_protector.rs::prop_live_erase_pe_header_post_init_stealth_parity`, `prop_live_evaluate_stealth_header_state` (Debug & Release). |
 | **M3-CHAL-03** | **Missing `i64` `ContextualCorruption` & `Corruptible` (`mod.rs:695-730, 848-932`)**: `i64` lacked `ContextualCorruption` and `Corruptible` implementations, preventing `SecureResult<i64>::into_inner()` and `CoupledLogic<i64>` usage. | (A) Scope out `i64`; (B) Implement `ContextualCorruption` and `Corruptible` for `i64` with guaranteed non-zero delta corruption matching `u32`. | Implemented **(B)**. | `test_protector.rs::prop_live_secure_result_into_inner`, `prop_live_corruptible_utf8_and_soft_corruption_u32_max` (Debug & Release). |
 
-### 9.2 `F10` — `src/protector/anti_debug.rs` (Anti-Debug, VEH & TLS Initialization)
+### 9.2 `F10` â€” `src/protector/anti_debug.rs` (Anti-Debug, VEH & TLS Initialization)
 
 | Defect ID | Finding | Remediation Options Evaluated | Implemented Fix | Verification |
 |---|---|---|---|---|
@@ -622,13 +623,13 @@ This section consolidates every defect finding uncovered by the upgraded Bolero 
 | **M3-F10-08** | **`checkpoint_hypervisor_detection` Clean-Host `"Microsoft Hv"` Leak (`anti_debug.rs:1002-1025`)**: After the 5-second startup warmup, Layer A unconditionally added `total_suspicion += 10` for CPUID bit 31 even when Layer B identified `"Microsoft Hv"` (standard Windows Hyper-V / VBS / WSL2), causing `score = 5` (debug) / `10` (release) false suspicion on clean hosts and breaking `CANONICAL_CLEAN_TOKEN`. | (A) Document host virtualization penalty; (B) Return `false` cleanly on `"Microsoft Hv"` before accumulating Layer A/C suspicion, honoring the FLAW-15 clean-host virtualization exemption. | Implemented **(B)**. | `test_protector.rs::prop_live_protector_new_and_clean_run_secure` (after >5s warmup), `tier1_f09_01`, `tier2_f10_05`, `tier4_s01`. |
 | **M3-CHAL-02** | **`handle_debug_exception` Partial `Dr7` Clear (`anti_debug.rs:2333`)**: Cleared only `(*context).Dr7 &= !0xFF`, leaving upper `Dr7` bits (GD and R/W+LEN bits `8..31`, e.g. `0x0003_0001 -> 0x0003_0000`) non-zero after `EXCEPTION_SINGLE_STEP` sanitization and conflicting with `verify_drx_integrity`'s `Dr7 == 0` clean requirement. | (A) Clear `0xFFFF_00FF`; (B) Assign `(*context).Dr7 = 0;` so all enable, GD, and R/W+LEN bits are cleared cleanly. | Implemented **(B)**. | `test_anti_debug.rs::prop_anti_debug_drx_detection_and_sanitization` (Debug & Release). |
 
-### 9.3 `F11` — Crate Quality, Lints, Verification Runner & Documentation
+### 9.3 `F11` â€” Crate Quality, Lints, Verification Runner & Documentation
 
 | Defect ID | Finding | Remediation Options Evaluated | Implemented Fix | Verification |
 |---|---|---|---|---|
 | **M3-F11-01** | Unused dependency `lazy_static = "1.4"` in `Cargo.toml:9` and unused import `setup_anti_debug` in `src/main.rs:2`, plus formatting diffs and clippy warnings across root & `verification_suite`. | (A) Silence warnings; (B) Remove unused `lazy_static` and `setup_anti_debug`, fix lints in `src/main.rs` and `examples/guarded_logic.rs`, and format both workspaces (`cargo fmt`). | Implemented **(B)**. | `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test --examples --no-run`. |
 | **M3-F11-02** | `verification_suite/run_verification.ps1` omitted `--test-threads=1` (causing global-state concurrency flakes), omitted root `fmt`/`clippy`/`test`/`examples` checks, and hardcoded stale test/theorem counts (`125 / 125`, `47`, `30 / 30`). | (A) Patch `--test-threads=1` only; (B) Upgrade `run_verification.ps1` (and `run_verification.bat` wrapper) to run full root + `verification_suite` `fmt --check`, `clippy`, `test`, `examples`, `--lib -- --test-threads=1`, `e2e_hardening_suite -- --test-threads=1`, optional `-RunAllIntegration`, and dynamic step summary. | Implemented **(B)**. | `powershell -NoProfile -ExecutionPolicy Bypass -File verification_suite\run_verification.ps1`. |
-| **M3-F11-03** | Consolidated M1–M3 defect audit findings and post-M3 API/verification documentation updates were missing or stale in baseline docs. | (A) Create a separate new audit markdown file; (B) Fold all consolidated M1–M3 findings, remediation options, implemented fixes, legacy test analysis, and post-hardening verification results strictly into pre-existing documentation files (`docs/formal_verification.md`, `README.md`, `docs/api_reference.md`, `docs/integration_guide.md`) with zero newly created documentation files. | Implemented **(B)** (removing any standalone new doc file and keeping zero untracked `.md` files). | `git status --short`, `git ls-files --others --exclude-standard`, `e2e_hardening_suite::tier2_f11_01`. |
+| **M3-F11-03** | Consolidated M1â€“M3 defect audit findings and post-M3 API/verification documentation updates were missing or stale in baseline docs. | (A) Create a separate new audit markdown file; (B) Fold all consolidated M1â€“M3 findings, remediation options, implemented fixes, legacy test analysis, and post-hardening verification results strictly into pre-existing documentation files (`docs/formal_verification.md`, `README.md`, `docs/api_reference.md`, `docs/integration_guide.md`) with zero newly created documentation files. | Implemented **(B)** (removing any standalone new doc file and keeping zero untracked `.md` files). | `git status --short`, `git ls-files --others --exclude-standard`, `e2e_hardening_suite::tier2_f11_01`. |
 
 ---
 
@@ -636,13 +637,13 @@ This section consolidates every defect finding uncovered by the upgraded Bolero 
 
 In addition to the 3 pre-fix reproduction binaries analyzed in Section 5 (`adversarial_challenger_m1.rs:380`, `repro_defects.rs:244, 286`, `defect_proofs.rs:574, 725`):
 
-1. **`adversarial_challenger_m2.rs:746`** (`test_adversarial_task3_poisoned_corruptible_mathematical_edge_cases`): Asserts the pre-fix UTF-8 bug where `Corruptible::corrupt_if_needed("🦀", 1)` left `"🦀"` unmutated (`token % byte_len >= char_count`). Hardened `src/protector/mod.rs` indexes by `chars.len()` and flips scalar bit 0 (`cp ^ 1`), mutating `"🦀"` validly as required by `F9` and `e2e_hardening_suite::tier2_f09_03`.
+1. **`adversarial_challenger_m2.rs:746`** (`test_adversarial_task3_poisoned_corruptible_mathematical_edge_cases`): Asserts the pre-fix UTF-8 bug where `Corruptible::corrupt_if_needed("ðŸ¦€", 1)` left `"ðŸ¦€"` unmutated (`token % byte_len >= char_count`). Hardened `src/protector/mod.rs` indexes by `chars.len()` and flips scalar bit 0 (`cp ^ 1`), mutating `"ðŸ¦€"` validly as required by `F9` and `e2e_hardening_suite::tier2_f09_03`.
 2. **`e2e_layer2_test_suite.rs:831, 865`** (`test_tier1_f17_technical_documentation_presence`, `test_tier1_f18_readme_synchronization_spec`): Assert legacy standalone Layer-2 markdown artifacts (`ARCHITECTURE_LAYER5.md`, `verification_suite/README.md`) prohibited by the repository's zero-new-documentation-files policy.
 3. **Prior M3 Stale Notes Resolved**:
    - `e2e_hardening_suite.rs::tier1_f07_05_poison_thread_context_with_safe_stack` was reconciled in M4 Phase 1 (`142/142` passing).
    - The M3 cross-module VEH `INTEGRITY_LOCK` spinlock limitation was remediated in M4 Phase 2 (`GAP-1` below).
 
-### 10.1 Milestone M4 Phase 2 Tier 5 Adversarial Findings & Fixes (`GAP-1`–`GAP-12`)
+### 10.1 Milestone M4 Phase 2 Tier 5 Adversarial Findings & Fixes (`GAP-1`â€“`GAP-12`)
 
 | Gap ID | Finding | Implemented Fix | Verification |
 |---|---|---|---|
@@ -652,14 +653,14 @@ In addition to the 3 pre-fix reproduction binaries analyzed in Section 5 (`adver
 | **GAP-4** | **`checkpoint_timing_anomaly` Self-Inclusion Blind Spot & `GOLDEN_MARKER_HASH` Race (`anti_debug.rs`)**: Storing `delta` into `TIMING_WINDOW` before `evaluate_timing_window` masked all spikes at `n = 5..=8` in terminal contexts; `GOLDEN_MARKER_HASH` used non-atomic `load`+`store` without non-zero guard. | Extracted `evaluate_and_record_timing_sample` to evaluate against the prior `TIMING_WINDOW` snapshot and record only non-anomalous samples; upgraded `GOLDEN_MARKER_HASH` to `non_zero_golden_hash` + `compare_exchange(0, ...)`. | `anti_debug_invariants::theorem_timing_prior_window_detects_spike`, `test_anti_debug::prop_anti_debug_timing_mad_threshold_invariants`. |
 | **GAP-5** | **`tiny_vm` Single-Region `VirtualQuery` Blind Spot (`tiny_vm.rs`)**: `is_valid_readable_range` / `is_valid_writable_range` checked only the first `VirtualQuery` region, failing on valid cross-protection straddles (`PAGE_READONLY` -> `PAGE_READWRITE`). | Upgraded both helpers to walk contiguous committed, non-guard, readable/writable `VirtualQuery` regions across `[addr, addr + len)`. | `test_tiny_vm::prop_tiny_vm_unaligned_memory_read_write_and_reconstruct_str` (`PAGE_READONLY`->`PAGE_READWRITE`, `PAGE_READWRITE`->`PAGE_EXECUTE_READWRITE`, `PAGE_READONLY`->`PAGE_NOACCESS`). |
 | **GAP-6** | **`decoy_system` Missing `push imm32; ret` & `mov r64, imm64; call r64` Detours (`decoy_system.rs`)**: `is_decoy_payload_tampered` stopped decoding at `ip >= 5` after `0x68` and matched only `jmp r64` (`0xE0..=0xE7`). | Detected `0x68 <imm32> 0xC3` in `decoy_decode_next_ip` and `0xD0..=0xD7` (`call r64`) in 12/13-byte detour checks with zero false positives on clean prologues. | `anti_dump_decoy_invariants::theorem_hook_opcodes_always_detected`, `test_decoy_system::prop_decoy_system_prologue_scanner_soundness_and_completeness`. |
-| **GAP-7** | **`e2e_hardening_suite.rs` Case-Sensitive `.md` Scan & Stale Docs**: `collect_md_files` used `== Some("md")` and `docs/formal_verification.md` §§5/10 held stale M3 counts. | Switched `collect_md_files` to `.eq_ignore_ascii_case("md")` and updated `docs/formal_verification.md` + `README.md` with zero new `.md` files. | `e2e_hardening_suite::tier4_s06_r2_r3_docs_and_examples_contract`, `git ls-files --others`. |
+| **GAP-7** | **`e2e_hardening_suite.rs` Case-Sensitive `.md` Scan & Stale Docs**: `collect_md_files` used `== Some("md")` and `docs/formal_verification.md` Â§Â§5/10 held stale M3 counts. | Switched `collect_md_files` to `.eq_ignore_ascii_case("md")` and updated `docs/formal_verification.md` + `README.md` with zero new `.md` files. | `e2e_hardening_suite::tier4_s06_r2_r3_docs_and_examples_contract`, `git ls-files --others`. |
 | **GAP-8** | **Live VEH `ExitThread(0)` Lock-Leak & `decoy_system::add_tamper_suspicion` Spin-Deadlock (`global_state.rs`, `anti_dump.rs`, `enhanced_veh.rs`, `decoy_system.rs`)**: Unowned `INTEGRITY_LOCK: AtomicBool` (and `anti_dump::DECOY_WRITE_LOCK`) leaked permanently when `poison_thread_context()` redirected `Rip` to `is_process_being_debugged` -> `safe_exit_stub()` -> `ExitThread(0)` without unwinding `IntegrityLockGuard` (`probe1b` deadlock on subsequent threads); additionally, `decoy_system::add_tamper_suspicion()` called blocking `global_state::add_suspicion(High)`, causing immediate same-thread spin-deadlock during redirected `is_process_being_debugged()` checks (`probe1c`). | Replaced `INTEGRITY_LOCK` and `DECOY_WRITE_LOCK` with thread-ID-owned `INTEGRITY_LOCK_OWNER: AtomicU32` and `DECOY_WRITE_LOCK_OWNER: AtomicU32` (`GetCurrentThreadId()` on Windows, thread-unique non-zero ID on non-Windows) with CAS-guarded `Drop`; added `release_integrity_lock_if_owned_by_current_thread()` and `release_decoy_write_lock_if_owned_by_current_thread()` invoked inside `enhanced_veh::safe_exit_stub()` immediately before `ExitThread(0)` (never clearing another thread's lock); switched `decoy_system::add_tamper_suspicion()` to non-blocking `global_state::try_add_suspicion(DetectionSeverity::High)`. | `global_state_invariants::theorem_thread_owned_lock_release_preserves_exclusion`, `test_global_state::prop_thread_owned_lock_release_preserves_exclusion`, `test_enhanced_veh::prop_enhanced_veh_same_thread_integrity_lock_no_deadlock` (`probe1b` & `probe1c` in Debug & Release). |
 | **GAP-9** | **`DECOY_SEQ` Odd-Parity Permanent Deadlock on VEH `ExitThread(0)` (`anti_dump.rs:517-522`)**: When a thread interrupted inside `register_decoy_region()` or `clear_decoy_regions()` exited via `safe_exit_stub()` -> `ExitThread(0)`, `release_decoy_write_lock_if_owned_by_current_thread()` cleared `DECOY_WRITE_LOCK_OWNER` while leaving `DECOY_SEQ` odd, permanently hanging `read_decoy_regions_snapshot()` and `handle_guard_page_violation()` (`258` timeout) and parity-inverting subsequent writers. | Hardened `release_decoy_write_lock_if_owned_by_current_thread()` to verify `DECOY_WRITE_LOCK_OWNER.load(Acquire) == tid`, inspect `DECOY_SEQ.load(Acquire)`, issue `fence(SeqCst)` and store `seq.wrapping_add(1)` (`Release`) when `(seq & 1) != 0` **before** `compare_exchange(tid, 0)` (leaving both untouched when unowned), and exposed `get_decoy_seq()`. | `anti_dump_decoy_invariants::theorem_decoy_release_restores_even_seq_when_owned`, `test_anti_dump::prop_anti_dump_decoy_write_lock_seqlock_recovery_under_veh` (live `Dr0 = &DECOY_REGIONS[0].1` child probes during `register_decoy_region` Pass 1/2 & `clear_decoy_regions` in Debug & Release). |
 | **GAP-10** | **`safe_exit_stub()` Windows x64 Stack Misalignment `0xC0000005` Crash (`enhanced_veh.rs:475-480`)**: Because `is_process_being_debugged()` exits via `ret` (popping 8 bytes off `aligned_rsp` where `aligned_rsp % 16 == 8`), `safe_exit_stub()` entered with `RSP % 16 == 0` instead of `RSP % 16 == 8`, propagating an 8-byte misalignment into `ExitThread(0)` -> `LdrShutdownThread` and crashing (`0xC0000005`) FLS/TLS/`DLL_THREAD_DETACH` callbacks executing SSE `movaps` on 16-byte-aligned stack locals. | Implemented `safe_exit_stub()` on `all(target_os = "windows", target_arch = "x86_64")` via `#[unsafe(naked)]` `naked_asm!` (`and rsp, -16; sub rsp, 0x20; call {inner}; ud2`) calling `safe_exit_inner` with `RSP % 16 == 8` and 32-byte shadow space regardless of `ret` (`% 16 == 0`) or `call` (`% 16 == 8`) entry, while preserving non-x86_64 cfg parity. | `stealth_veh_invariants::theorem_safe_exit_stub_realigns_x64_stack`, `test_enhanced_veh::prop_enhanced_veh_safe_exit_stub_x64_abi_and_fls_sse_alignment` (live VEH `ExitThread(0)` child probe with `FlsAlloc` SSE `movaps` on `#[repr(align(16))]` local in Debug & Release). |
 | **GAP-11** | **`GLOBAL_DETECTION_VECTOR` `std::sync::Mutex` Permanent Process-Wide Deadlock on VEH `ExitThread(0)` (`anti_debug.rs:1307-1371`, `enhanced_veh.rs:468-472`)**: `GLOBAL_DETECTION_VECTOR` used a blocking `std::sync::Mutex<Option<DetectionVector>>` (allocating `Arc::new(())` under lock in `init_global_detection_vector`). When `master_veh_handler` -> `safe_exit_stub()` -> `ExitThread(0)` terminated a thread holding that lock without dropping `MutexGuard`, every subsequent `validate_license`, `encrypt_data`, `decrypt_data`, `checkpoint_memory_integrity`, `verify_global_detection_vector_integrity`, and `init_global_detection_vector` call across the process hung permanently (`258` timeout). | Replaced `GLOBAL_DETECTION_VECTOR` with lock-free seqlock + thread-ID-owned atomics (`DV_INITIALIZED`, `DV_TOKEN`, `DV_CHECKSUM`, `DV_LOCK_OWNER`, `DV_SEQ`) with `DvWriteGuard`, zero-allocation `read_detection_vector_snapshot()` for `get_current_token` / `verify_global_detection_vector_integrity`, zero heap allocation (`Arc::new(())`) under `DvWriteGuard` in `init_global_detection_vector` / `reset_global_detection_vector`, and `release_detection_vector_lock_if_owned_by_current_thread()` (repairing odd `DV_SEQ` parity before clearing `DV_LOCK_OWNER`) invoked in `enhanced_veh::safe_exit_inner()` (and non-x86_64 `safe_exit_stub()`) before `ExitThread(0)`. | `anti_debug_invariants::theorem_dv_release_restores_even_seq_when_owned`, `theorem_dv_snapshot_integrity_contract`, `test_anti_debug::prop_anti_debug_detection_vector_seqlock_recovery_under_veh` (live write-watchpoint, execute-BP, and non-owner VEH `ExitThread(0)` child probes in Debug & Release). |
 | **GAP-12** | **`SeedOrchestrator::hardened_recompose` MSB Differential Cancellation & `verification_suite --lib --release` Failure (`seed_orchestrator.rs:170-175`, `test_seed_orchestrator.rs:360-390`)**: Without downward bit diffusion, `s1 = b + C`, `s2 = (h ^ C1) * G`, and `s3 = (p <<< 13) + C2` preserved bit-31 linearity, causing 100%-probability differential cancellations on `(b ^ 0x8000_0000, h ^ 0x8000_0000, p)` and `(b, h ^ 0x8000_0000, p ^ 0x0004_0000)` across all $2^{96}$ inputs; additionally, `prop_hardened_shard_recomposition_differential_non_cancellation` asserted a pigeonhole-impossible zero-collision universal over a $96 \to 32$-bit map during unbounded Release fuzzing (failing on `BOLERO_RANDOM_SEED=74842842125433754715738034892297422713`). | Hardened `hardened_recompose` by composing pure `u32` bijections with downward bit diffusion (`rotate_left`, `x ^ ((x >> k) << 1)`, `x ^ (x >> 15/16)`, odd multiplications, and `p ^ (p >> 1)`) so each individual shard remains a strict mathematical bijection while bit-0 parity + carry diffusion eliminate all 100%-probability MSB and symmetric cancellations; synced `seed_orchestration.rs` (`spec_hardened_recompose`, `exec_hardened_recompose`, universal `theorem_hardened_recompose_breaks_msb_{bh,hp}_cancellation` & `theorem_hardened_recompose_breaks_symmetric_and_tri_msb_cancellation`) and `e2e_hardening_suite.rs` / `defect_layer2_proofs.rs`; upgraded `prop_hardened_shard_recomposition_differential_non_cancellation` to assert universal single-shard bijectivity, universal structured attack non-cancellation, exhaustive 32-bit avalanche, and shard asymmetry without pigeonhole-impossible unbounded `96 -> 32` universals. | `seed_orchestration::theorem_hardened_recompose_injective_{b,h,p}`, `theorem_hardened_recompose_breaks_msb_{bh,hp}_cancellation`, `test_seed_orchestrator::prop_hardened_shard_recomposition_differential_non_cancellation` (seeded & unseeded Release `--lib` `134/134` PASS, Debug `--lib` `134/134` PASS, `e2e_hardening_suite` `142/142` PASS). |
 
-### 10.2 Security Realignment Findings & Remediation (`R1`–`R4`)
+### 10.2 Security Realignment Findings & Remediation (`R1`â€“`R4`)
 
 Grounded in a 100% static reverse-engineering audit of `fdebug v0.3.0 CrackMe`, the following architectural, cryptographic, operational, and metadata-leakage flaws (including earlier M3 `validate_license` and `CANONICAL_CLEAN_TOKEN` contracts, now intentionally superseded) were remediated:
 
@@ -680,7 +681,7 @@ Two findings were proven empirically before remediation, then fixed test-first (
 | **POC-1** | **Stream/Seal Key Derivation From Public Material**: `Protector::derive_stream_key` mixed only public terms (`transformation_key`, `get_base_seed()`, `GLOBAL_ENCRYPTION_KEY`, `GLOBAL_VIRTUAL_MACHINE_KEY`). An attacker who knows the public exports can recompute the key, decrypt `encrypt_data` output, and forge `seal_authenticated` tags. | (A) Add more public mixing rounds; (B) Mix in a process-local secret that is never exported through the public API. | Implemented **(B)**: private `STREAM_SECRET: OnceLock<[u8; 32]>` seeded from stack address, CPU entropy, high-resolution time and an init sequence counter, prepended to the HMAC message (18 -> 50 bytes) in both the Windows and portable `derive_stream_key` paths (`src/protector/mod.rs`). | `test_public_key_material::deterministic_public_state_cannot_reproduce_keystream` exhaustively searches all $2^{16}$ `(enc, vm)` pairs over the observable keystream (`ct ^ pt`). Pre-fix it reproduced the framework keystream at `(enc=89, vm=13)`; post-fix no pair exists. |
 | **POC-2** | **Reversible Poison Latch**: `POISON_SEED`, `SUSPICION_SHARDS`, `GLOBAL_ENCRYPTION_KEY` and `GLOBAL_VIRTUAL_MACHINE_KEY` are `pub static`, while the "clean" values are computable from public exports (`base_seed ^ 0xCAFEBABE1337BEEF`, `0x42`). External code could therefore restore a clean-looking state and drive every downstream check back to its healthy branch. | (A) Make the statics private (breaks 35 verification files and the documented inspection surface); (B) Keep the statics but back the verdict with a private, one-way latch that nothing outside can clear. | Implemented **(B)**: private `TRIP_LATCH: AtomicBool` with no public setter or clearer. `arm_trip_latch()` is called from `trigger_silent_poisoning()` and `poison_encryption_on_dump_attempt()`; `is_poisoned_internal()`, `tiny_vm::is_environment_poisoned()`, `poison_state_is_clean()`, `compute_runtime_token_from_state()` and `derive_antidebug_stream_key()` all consult it first (`src/protector/global_state.rs`, `tiny_vm.rs`, `mod.rs`, `anti_debug.rs`). Reset hooks are gated behind the non-default `testing` feature, so the shipped release build has no latch reset at all. | `test_public_key_material::prop_trip_latch_and_suspicion_cannot_be_externally_reset` rewrites `POISON_SEED` with the public clean value, zeroes all 128 shards and clears both accumulators, then asserts the process still reports poisoned, the latch stays armed, and the token differs from the clean one. Verified RED with the latch bypassed and GREEN after the fix. |
 
-Both properties are additionally modelled deductively in `verification_suite/src/verus_proofs/public_key_material_proofs.rs` (29 proofs: rolling-key roundtrip, VM digest equality cancellation, capability mask coupling, poison latch algebra, token collapse).
+Both properties are additionally modelled deductively in `verification_suite/src/verus_proofs/public_key_material_proofs.rs` (17 proof functions: stream roundtrip, VM digest equality cancellation, capability mask coupling, poison latch algebra, token collapse, and stream-key public-state recomputability).
 
 ### 10.4 Compile-Time String Obfuscation Key Schedule (`STR-1`, `STR-2`, `STR-3`)
 
@@ -726,6 +727,6 @@ All final quality gates and verification suites executed across the hardened cod
 - `cargo fmt --check` (root & `verification_suite`): Exit `0`.
 - `cargo clippy --all-targets` (root) & `cargo clippy --lib` / `--test e2e_hardening_suite` (`verification_suite`): Exit `0`, zero clippy errors and zero warnings in hardened targets.
 - `cargo test -- --test-threads=1` (root) & `cargo build --examples` + `cargo build --release --example crackme`: Exit `0`.
-- `cargo test --manifest-path verification_suite/Cargo.toml --lib -- --test-threads=1` (Debug & Release): Pass across all 10 Bolero harness modules, 8 Verus proof modules (including updated `anti_debug_invariants.rs` and `silent_corruption_math.rs` specs), and module shims.
+- `cargo test --manifest-path verification_suite/Cargo.toml --lib -- --test-threads=1` (Debug & Release): Pass across all 17 Bolero harness modules, 10 Verus proof modules (including updated `anti_debug_invariants.rs` and `silent_corruption_math.rs` specs), and module shims (173 `--lib` tests total).
 - `cargo test --manifest-path verification_suite/Cargo.toml --test e2e_hardening_suite -- --test-threads=1`: Pass across all opaque-box hardening, R1/R2 acceptance, and zero-new-docs checks.
 - `powershell -NoProfile -ExecutionPolicy Bypass -File verification_suite/run_verification.ps1 -IncludeE2E`: Exit `0`.

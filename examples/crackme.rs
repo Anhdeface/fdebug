@@ -1,4 +1,4 @@
-//! CrackMe Example - A Normal License Check Built With fdebug
+//! CrackMe Example - Capability-Gated Licensed Payload Demo
 //!
 //! This example deliberately does nothing clever. It is written the way an
 //! ordinary developer would use the crate, and it is meant to be read that way:
@@ -13,7 +13,8 @@
 //!    in the source or the binary.
 //! 3. Call `app.authorize(&key, &COMMITMENT)`. You get either a
 //!    `VerifiedCapability` or a typed `VerificationError` -- no booleans.
-//! 4. Gate real work on the capability and `app.lease_key()`.
+//! 4. Gate real work on the capability and the authenticated sealed payload;
+//!    never print derived key material or a patchable granted/denied label.
 //!
 //! Run it:
 //!   `cargo run --example crackme -- FDEBUG-DEMO-LICENSE-2026`
@@ -104,7 +105,7 @@ fn imm(program: &mut Vec<u8>, value: u64) {
     program.extend_from_slice(&value.to_le_bytes());
 }
 
-/// Runs the license arithmetic inside TinyVM.
+/// Runs the licensed payload arithmetic inside TinyVM.
 ///
 /// The arithmetic never appears as a `cmp`/`jne` pair in the binary: it is a
 /// bytecode program executed by the indirect-threaded VM, so patching it
@@ -112,17 +113,25 @@ fn imm(program: &mut Vec<u8>, value: u64) {
 ///
 /// What this actually gives you, stated plainly:
 ///
-/// - **Opaque arithmetic**: the session material is computed by the VM, so an
-///   attacker who wants the value must emulate the VM, not read a constant.
+/// - **Opaque arithmetic**: the payload digest is mixed with a lease-bound
+///   witness inside the VM, so an attacker who wants the value must emulate
+///   the VM, not read a constant.
 /// - **Path-commitment trap**: `op_exit` only returns the value if the executed
 ///   path matches the commitment the program declared. A tracer that skipped,
 ///   reordered or speculated through the wrong branch gets `0`, which this
 ///   function treats as failure.
 ///
 /// It is *not* a second license check: the license was already proved by
-/// `verify_secret`. Overclaiming here would be exactly the "security theatre"
+/// `verify_secret` and the payload was already authenticated by
+/// `unseal_static`. Overclaiming here would be exactly the "security theatre"
 /// this crate is written to avoid.
-fn vm_session_material(witness: u64, context: u64) -> Option<u64> {
+/// Computes the expected authenticated payload digest inside TinyVM and
+/// compares it against the capability-derived witness.
+///
+/// Returns `Some(digest)` only when both the sealed payload and the VM path
+/// commitment are valid; a patched verification branch corrupts `witness` and
+/// makes the equality fail.
+fn vm_payload_digest(witness: u64, context: u64) -> Option<u64> {
     let mut program = Vec::new();
 
     // rotate_left(witness, 17) == (w << 17) | (w >> 47)
@@ -169,63 +178,55 @@ fn main() {
     // witness alive for as long as `app` is borrowed.
     let exit_code = App::run(policy, |app| {
         let mut key = read_key().into_bytes();
-
-        // A single credential check, already applying `policy`.
-        let result = app.authorize(&key, &COMMITMENT);
-
-        // Clear our copy of the input as a matter of habit.
+        let capability = app.authorize(&key, &COMMITMENT);
         key.iter_mut().for_each(|b| *b = 0);
 
-        // Gate the real work on the capability.
-        match result {
-            Ok(capability) => {
-                // The licensed banner is sealed, not guarded: a patched branch
-                // yields garbage instead of a banner.
-                let banner = capability
-                    .unseal_static(&BANNER)
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
-                    .unwrap_or_else(|_| "Access granted (banner unavailable).".to_string());
+        // No label, typed error branch, or key material is emitted here. The
+        // only observable win signal is the authenticated payload itself:
+        // every derived value is unstable unless the capability is genuine.
+        let Ok(capability) = capability else {
+            return 1;
+        };
 
-                let session_key = capability.derive_subkey(b"crackme:session:v1");
+        // The licensed banner is sealed, not guarded: a patched branch yields
+        // an authentication failure instead of a printable banner.
+        let Ok(banner) = capability.unseal_static(&BANNER) else {
+            return 1;
+        };
+        let owned = String::from_utf8_lossy(&banner).into_owned();
 
-                // The session material is computed in the VM, keyed by the
-                // capability and the live guardian lease. `None` means the VM
-                // did not take the path it declared.
-                let lease = app.lease_key().unwrap_or([0u8; 32]);
-                let context = u64::from_le_bytes(lease[..8].try_into().unwrap_or([0u8; 8]));
-                let witness = u64::from_le_bytes(session_key[..8].try_into().unwrap_or([0u8; 8]));
-
-                match vm_session_material(witness, context) {
-                    Some(material) => {
-                        println!("{banner}");
-                        println!("Protection level: {:?}", app.level());
-                        println!("Session key: {:02x?}", &session_key[..8]);
-                        println!("Session material: {material:016x}");
-                        0
-                    }
-                    None => {
-                        println!("Access denied: VM path commitment mismatch.");
-                        1
-                    }
-                }
-            }
-            Err(VerificationError::InvalidCredential) => {
-                println!("Access denied: wrong license key.");
-                1
-            }
-            Err(VerificationError::IntegrityTampered) => {
-                println!("Access denied: the binary was modified.");
-                1
-            }
-            Err(VerificationError::RuntimeStatePoisoned) => {
-                println!("Access denied: runtime state looks tampered with.");
-                1
-            }
-            Err(VerificationError::EnvironmentBlocked) => {
-                println!("Access denied: environment policy rejected this machine.");
-                1
-            }
+        let mut fold = [0u8; 8];
+        for (i, byte) in owned.as_bytes().iter().enumerate() {
+            fold[i % 8] ^= *byte;
         }
+        let banner_fold = u64::from_le_bytes(fold) | 1;
+
+        // The guardian lease is mandatory, not optional. A degraded/missing
+        // lease aborts before any licensed output can be produced, so killing
+        // the out-of-process watchdog cannot be short-circuited into a fixed
+        // zero context.
+        let Ok(lease) = app.lease_key() else {
+            return 1;
+        };
+        let context = match lease[..8].try_into() {
+            Ok(bytes) => u64::from_le_bytes(bytes),
+            Err(_) => return 1,
+        };
+        let witness = banner_fold ^ capability.integrity_binding() ^ context;
+
+        let Some(digest) = vm_payload_digest(witness, context) else {
+            return 1;
+        };
+
+        // The VM result is checked against the witness derived from the sealed
+        // banner, the verified capability, and the live guardian lease.
+        let expected = (witness.rotate_left(17) ^ context) | 1;
+        if digest != expected {
+            return 1;
+        }
+
+        println!("{owned}");
+        0
     });
 
     std::process::exit(exit_code);

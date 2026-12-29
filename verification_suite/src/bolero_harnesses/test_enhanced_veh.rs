@@ -17,9 +17,10 @@ use crate::protector::global_state::{
     add_suspicion, get_suspicion_score, initialize_veh_protection, reconstruct_threat_score,
     update_vm_key_with_result, with_integrity_lock, AddVectoredExceptionHandler, DetectionSeverity,
     CONTEXT, DIAGNOSTIC_MODE, EXCEPTION_POINTERS, EXCEPTION_RECORD, GLOBAL_ENCRYPTION_KEY,
-    GLOBAL_INTEGRITY_HASH, GLOBAL_LAST_DECAY_TIME, GLOBAL_STATE_INITIALIZED,
+    GLOBAL_INTEGRITY_HASH, GLOBAL_LAST_DECAY_TIME, GLOBAL_SIPHASH_V0, GLOBAL_SIPHASH_V1,
+    GLOBAL_SIPHASH_V2, GLOBAL_SIPHASH_V3, GLOBAL_STATE_INITIALIZED,
     GLOBAL_VIRTUAL_MACHINE_KEY, LAST_VM_HEARTBEAT, PENDING_VEH_SUSPICION, POISON_SEED,
-    PRE_INIT_SUSPICION, SUSPICION_SHARDS,
+    PRE_INIT_SUSPICION, SUSPICION_SHARDS, TRIGGERED_CHECKPOINTS,
 };
 use crate::protector::pe_integrity::INTEGRITY_TOKEN;
 use crate::protector::seed_orchestrator::{get_base_seed, SeedOrchestrator};
@@ -39,7 +40,7 @@ use windows::Win32::System::Memory::{
     PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
 };
 
-static VEH_SUITE_MUTEX: Mutex<()> = Mutex::new(());
+static VEH_SUITE_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 /// Complete RAII Global-State Isolation Guard for Enhanced VEH Bolero harnesses (acquired inside `.for_each`)
 struct VehGlobalStateGuard {
@@ -56,6 +57,12 @@ struct VehGlobalStateGuard {
     integrity_token: u64,
     last_vm_heartbeat: u64,
     trip_latched: bool,
+    siphash_v0: u64,
+    siphash_v1: u64,
+    siphash_v2: u64,
+    siphash_v3: u64,
+    last_decay: u64,
+    checkpoints: [u32; 8],
 }
 
 impl VehGlobalStateGuard {
@@ -79,11 +86,20 @@ impl VehGlobalStateGuard {
             integrity_token: INTEGRITY_TOKEN.load(Ordering::SeqCst),
             last_vm_heartbeat: LAST_VM_HEARTBEAT.load(Ordering::SeqCst),
             trip_latched: crate::protector::global_state::is_poison_latched(),
+            siphash_v0: GLOBAL_SIPHASH_V0.load(Ordering::SeqCst),
+            siphash_v1: GLOBAL_SIPHASH_V1.load(Ordering::SeqCst),
+            siphash_v2: GLOBAL_SIPHASH_V2.load(Ordering::SeqCst),
+            siphash_v3: GLOBAL_SIPHASH_V3.load(Ordering::SeqCst),
+            last_decay: GLOBAL_LAST_DECAY_TIME.load(Ordering::SeqCst),
+            checkpoints: core::array::from_fn(|i| TRIGGERED_CHECKPOINTS[i].load(Ordering::SeqCst)),
         }
     }
 
     fn reset_clean(&self, vm_key: u8) {
         for slot in SUSPICION_SHARDS.iter() {
+            slot.store(0, Ordering::SeqCst);
+        }
+        for slot in TRIGGERED_CHECKPOINTS.iter() {
             slot.store(0, Ordering::SeqCst);
         }
         PRE_INIT_SUSPICION.store(0, Ordering::SeqCst);
@@ -92,6 +108,13 @@ impl VehGlobalStateGuard {
         POISON_SEED.store(0, Ordering::SeqCst);
         GLOBAL_ENCRYPTION_KEY.store(0x42, Ordering::SeqCst);
         GLOBAL_VIRTUAL_MACHINE_KEY.store(vm_key, Ordering::SeqCst);
+        GLOBAL_LAST_DECAY_TIME.store(0, Ordering::SeqCst);
+        GLOBAL_INTEGRITY_HASH.store(0x1234_5678_ABCDEF00, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V0.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V1.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V2.store(0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V3.store(0, Ordering::SeqCst);
+        INTEGRITY_TOKEN.store(0xDEAD_BEEF_CAFE_BABE, Ordering::SeqCst);
         LAST_VM_HEARTBEAT.store(0, Ordering::SeqCst);
         crate::protector::global_state::reset_trip_latch_for_tests();
         SeedOrchestrator::invalidate_cache();
@@ -114,6 +137,14 @@ impl Drop for VehGlobalStateGuard {
         DIAGNOSTIC_MODE.store(self.diagnostic_mode, Ordering::SeqCst);
         INTEGRITY_TOKEN.store(self.integrity_token, Ordering::SeqCst);
         LAST_VM_HEARTBEAT.store(self.last_vm_heartbeat, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V0.store(self.siphash_v0, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V1.store(self.siphash_v1, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V2.store(self.siphash_v2, Ordering::SeqCst);
+        GLOBAL_SIPHASH_V3.store(self.siphash_v3, Ordering::SeqCst);
+        GLOBAL_LAST_DECAY_TIME.store(self.last_decay, Ordering::SeqCst);
+        for (i, &val) in self.checkpoints.iter().enumerate() {
+            TRIGGERED_CHECKPOINTS[i].store(val, Ordering::SeqCst);
+        }
         crate::protector::global_state::set_trip_latch_for_tests(self.trip_latched);
         SeedOrchestrator::invalidate_cache();
     }
@@ -395,6 +426,8 @@ fn prop_enhanced_veh_verify_drx_integrity_concurrent_key_mutation() {
 
             let stop = Arc::new(AtomicBool::new(false));
             let stop_c = Arc::clone(&stop);
+            let mut _stop_guard =
+                crate::bolero_harnesses::isolation::StopOnDrop::new(Arc::clone(&stop));
             let mutator = thread::spawn(move || {
                 let mut i = 1u64;
                 while !stop_c.load(Ordering::Relaxed) {
@@ -405,6 +438,7 @@ fn prop_enhanced_veh_verify_drx_integrity_concurrent_key_mutation() {
                     i = i.wrapping_add(1);
                 }
             });
+            _stop_guard.track(mutator);
 
             let clean_ctx = CONTEXT::default();
             for _ in 0..500 {
@@ -423,7 +457,6 @@ fn prop_enhanced_veh_verify_drx_integrity_concurrent_key_mutation() {
             }
 
             stop.store(true, Ordering::Relaxed);
-            let _ = mutator.join();
         });
 }
 

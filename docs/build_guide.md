@@ -1,6 +1,6 @@
 # Build Guide
 
-This guide details compilation prerequisites, `[profile.release]` hardening, `DIAGNOSTIC_MODE` metadata minimization, offline secret provisioning builds, `build.rs` entropy generation, and troubleshooting for `fuckDebug` (version 0.4.3).
+This guide details compilation prerequisites, `[profile.release]` hardening, `DIAGNOSTIC_MODE` metadata minimization, offline secret provisioning builds, `build.rs` entropy generation, and troubleshooting for `fuckDebug` (version 0.4.4).
 
 Related documentation:
 - [Architecture Specification](architecture.md)
@@ -25,7 +25,7 @@ Related documentation:
   ```toml
   [package]
   name = "fuckDebug"
-  version = "0.4.3"
+  version = "0.4.4"
   edition = "2021"
   build = "build.rs"
 
@@ -65,6 +65,8 @@ Configure a lowercase alias in downstream `Cargo.toml` manifests to avoid `non_s
 fdebug = { package = "fuckDebug", path = "../fdebug" }
 ```
 
+The crate also defines a non-default `testing` feature (`[features] testing = []` in `Cargo.toml`) that exposes test-only hooks such as `reset_trip_latch_for_tests()` / `set_trip_latch_for_tests()` in `global_state.rs`. Only `verification_suite` enables it (`fuckDebug = { path = "..", features = ["testing"] }`); **never enable it in a shipped build**, as it would expose a way to clear the one-way poison trip latch.
+
 ---
 
 ## 3. Release Hardening, `DIAGNOSTIC_MODE`, and Metadata Minimization
@@ -93,7 +95,7 @@ pub static DIAGNOSTIC_MODE: AtomicBool = AtomicBool::new(cfg!(debug_assertions))
 ```
 
 - In **Debug builds**, `DIAGNOSTIC_MODE` starts as `true`, allowing `TRIGGERED_CHECKPOINTS`, `tiny_vm::get_opcode_name`, `tiny_vm::get_error_message`, and `src/main.rs` `[DEBUG]` diagnostics / `crash.log` to assist development.
-- In **Release builds**, `DIAGNOSTIC_MODE` defaults to `false`, returning empty strings from `get_opcode_name` / `get_error_message` and suppressing checkpoint logging and `crash.log` creation. You can toggle it at runtime via `global_state::set_diagnostic_mode(enabled)` only in controlled internal test builds.
+- In **Release builds**, `DIAGNOSTIC_MODE` defaults to `false`, suppressing checkpoint logging and `crash.log` creation. `get_opcode_name` / `get_error_message` are additionally `#[cfg(any(debug_assertions, test))]`-gated, so the opcode-name oracle is **absent** from release binaries entirely (not merely returning empty strings) and cannot be re-enabled by patching `DIAGNOSTIC_MODE`. You can toggle `DIAGNOSTIC_MODE` at runtime via `global_state::set_diagnostic_mode(enabled)` only in controlled internal test builds.
 
 ### 3.3 Decoy & Anti-Dump `.rdata` Hygiene
 

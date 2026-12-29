@@ -1,4 +1,4 @@
-﻿# fdebug
+# fdebug
 
 `fdebug` (Cargo package `fuckDebug`) is a hardening and integrity-verification framework for Rust applications on Windows x86_64.
 
@@ -12,7 +12,7 @@ The package is named `fuckDebug`, so alias it on import:
 
 ```toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.4.1" }
+fdebug = { package = "fuckDebug", version = "0.4.4" }
 ```
 
 Requires Rust Edition 2021 and a Windows x86_64 target. The only external dependency is `windows = "0.51"`; all cryptography (SHA-256, HMAC, PBKDF2, CTR) is pure Rust.
@@ -24,27 +24,22 @@ Requires Rust Edition 2021 and a Windows x86_64 target. The only external depend
 Provision the commitment and sealed payload ahead of time (offline), then embed only the resulting constants:
 
 ```rust
-use fdebug::protector::{
-    get_dynamic_seed, EnvironmentPolicy, Protector, SecretCommitment, StaticSealedPayload,
-    VerificationError,
-};
+use fdebug::protector::prelude::*;
 
-fn authorize(candidate: &[u8], strict_env: bool) {
+fn authorize(candidate: &[u8], strict_env: bool) -> Option<Vec<u8>> {
     let policy = if strict_env {
         EnvironmentPolicy::strict_opt_in()
     } else {
         EnvironmentPolicy::default()
     };
-    let protector = Protector::new_with_policy(get_dynamic_seed(), policy);
 
-    match protector.verify_secret_with_env_gate(candidate, &COMMITMENT) {
-        Ok(capability) => match capability.unseal_static(&SEALED_BANNER) {
-            Ok(plaintext) => println!("[ACCESS GRANTED] {}", String::from_utf8_lossy(&plaintext)),
-            Err(err) => println!("[ACCESS DENIED] {:?}", err),
-        },
-        Err(VerificationError::EnvironmentBlocked) => println!("[ENVIRONMENT BLOCKED]"),
-        Err(err) => println!("[ACCESS DENIED] {:?}", err),
-    }
+    // One call: guardian_entry, Protector startup, guardian session lifetime.
+    // Fail closed: no granted/denied label is ever printed - the only success
+    // signal is the authenticated payload itself.
+    App::run(policy, |app| {
+        let capability = app.authorize(candidate, &COMMITMENT).ok()?;
+        capability.unseal_static(&SEALED_BANNER).ok()
+    })
 }
 ```
 
@@ -68,7 +63,7 @@ Literals are decoded on the stack at runtime under a 128-bit key mixed with per-
 ## Examples
 
 ```powershell
-cargo run --example crackme -- FDBG-DEMO-CAPA-9X7M-4K2P-8Q5W-3Z6J
+cargo run --example crackme -- FDEBUG-DEMO-LICENSE-2026
 ```
 
 Also available: `basic_protection`, `custom_vm_op`, `guarded_logic`, `stealth_system`.

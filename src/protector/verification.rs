@@ -452,14 +452,90 @@ pub struct VerifiedCapability {
     capability_key: [u8; 32],
     context: [u8; 16],
     integrity_binding: u64,
+    /// Non-public witness pad bound at issuance; never derived from public
+    /// commitment fields alone. Used only for subkey derivation so offline
+    /// sealed payloads keep their existing key.
+    subkey_witness: [u8; 32],
+}
+
+/// Witness that couples an issued capability key to the *executed* TinyVM path.
+/// It is derived from the VM's rolling path commitment plus build entropy, so
+/// zeroing the VM result or short-circuiting its dispatch loop yields a key pad
+/// that cannot be reproduced from public commitment data.
+#[inline(never)]
+fn derive_vm_key_pad(
+    commitment: &SecretCommitment,
+    vm_path_commitment: u64,
+    vm_exit_value: u64,
+) -> [u8; 32] {
+    let hi = (tiny_vm::BUILD_TIME_SECRET_U128 >> 64) as u64;
+    let lo = tiny_vm::BUILD_TIME_SECRET_U128 as u64;
+    let mut input = [0u8; 16 + 16 + 16 + 8 + 8];
+    let mut off = 0usize;
+    input[off..off + 8].copy_from_slice(&hi.to_le_bytes());
+    off += 8;
+    input[off..off + 8].copy_from_slice(&lo.to_le_bytes());
+    off += 8;
+    input[off..off + 16].copy_from_slice(&commitment.salt);
+    off += 16;
+    input[off..off + 16].copy_from_slice(&commitment.context);
+    off += 16;
+    input[off..off + 8].copy_from_slice(&vm_path_commitment.to_le_bytes());
+    off += 8;
+    input[off..off + 8].copy_from_slice(&vm_exit_value.to_le_bytes());
+    sha256(&input)
+}
+
+/// Non-public witness pad folded into `VerifiedCapability::derive_subkey`.
+///
+/// A cracker who patches out the coupled VM / PE / clean-state pipeline can
+/// recompute `capability_key` from public commitment fields and the candidate
+/// secret. Folding the 128-bit CSPRNG build secret, build identity, and runtime
+/// integrity/clean-state witnesses into `subkey_witness` makes offline
+/// synthesis of capability-derived subkeys infeasible without extracting
+/// build-specific secret material from the binary.
+#[inline(never)]
+fn derive_subkey_witness(
+    commitment: &SecretCommitment,
+    integrity_digest: u64,
+    clean_mask: u64,
+    vm_mask: u64,
+    vm_key_pad: &[u8; 32],
+) -> [u8; 32] {
+    let hi = (tiny_vm::BUILD_TIME_SECRET_U128 >> 64) as u64;
+    let lo = tiny_vm::BUILD_TIME_SECRET_U128 as u64;
+    let (d0, d1) = crate::protector::build_identity::SOURCE_TREE_DIGEST;
+    let mut input = [0u8; 32 + 16 + 16 + 8 + 8 + 8 + 8 + 32];
+    let mut off = 0usize;
+    input[off..off + 8].copy_from_slice(&hi.to_le_bytes());
+    off += 8;
+    input[off..off + 8].copy_from_slice(&lo.to_le_bytes());
+    off += 8;
+    input[off..off + 8].copy_from_slice(&d0.to_le_bytes());
+    off += 8;
+    input[off..off + 8].copy_from_slice(&d1.to_le_bytes());
+    off += 8;
+    input[off..off + 16].copy_from_slice(&commitment.salt);
+    off += 16;
+    input[off..off + 16].copy_from_slice(&commitment.context);
+    off += 16;
+    input[off..off + 8].copy_from_slice(&integrity_digest.to_le_bytes());
+    off += 8;
+    input[off..off + 8].copy_from_slice(&clean_mask.to_le_bytes());
+    off += 8;
+    input[off..off + 8].copy_from_slice(&vm_mask.to_le_bytes());
+    off += 8;
+    input[off..off + 32].copy_from_slice(vm_key_pad);
+    sha256(&input)
 }
 
 impl VerifiedCapability {
     /// Derives a domain-separated 256-bit subkey from this capability.
     pub fn derive_subkey(&self, label: &[u8]) -> [u8; 32] {
-        let mut msg = Vec::with_capacity(17 + 16 + label.len());
+        let mut msg = Vec::with_capacity(17 + 16 + 32 + label.len());
         msg.extend_from_slice(b"fdebug:subkey:v1:");
         msg.extend_from_slice(&self.context);
+        msg.extend_from_slice(&self.subkey_witness);
         msg.extend_from_slice(label);
         let subkey = hmac_sha256(&self.capability_key, &msg);
         volatile_zero(&mut msg);
@@ -530,6 +606,11 @@ impl Drop for VerifiedCapability {
                 write_volatile(byte, 0);
             }
         }
+        for byte in &mut self.subkey_witness {
+            unsafe {
+                write_volatile(byte, 0);
+            }
+        }
         std::sync::atomic::compiler_fence(Ordering::SeqCst);
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -573,14 +654,18 @@ fn digest_to_u64_lanes(d: &[u8; 32]) -> [u64; 4] {
 }
 
 /// Evaluates candidate digest equality inside a rolling-key encrypted `TinyVM` program.
-/// Returns `0` iff all four 64-bit digest lanes match AND VM execution succeeds cleanly.
+/// Returns `(mask, path_key_pad)`: `mask == 0` iff all four 64-bit digest lanes
+/// match AND VM execution succeeds cleanly; `path_key_pad` is bound to the
+/// rolling path commitment over every dispatched instruction, so a cracker
+/// cannot reproduce the issued capability key by forcing `mask` to 0.
 #[inline(never)]
 fn verify_digest_via_vm(
     cand_digest: &[u8; 32],
     expected_digest: &[u8; 32],
     commitment_hash: &[u8; 32],
     enforce_anti_trace: bool,
-) -> u64 {
+    commitment: &SecretCommitment,
+) -> (u64, [u8; 32]) {
     #[cfg(target_os = "windows")]
     {
         let cand_lanes = digest_to_u64_lanes(cand_digest);
@@ -659,7 +744,7 @@ fn verify_digest_via_vm(
         );
         volatile_zero(&mut plain_bc);
 
-        let vm_out = tiny_vm::vm_execute_with_options(
+        let vm_out = tiny_vm::vm_execute_with_path_commitment(
             &encoded,
             enc_key,
             dyn_seed,
@@ -667,18 +752,21 @@ fn verify_digest_via_vm(
             vm_key_snapshot,
             enforce_anti_trace,
         );
-        vm_out ^ sentinel
+        let mask = vm_out.0 ^ sentinel;
+        let key_pad = derive_vm_key_pad(commitment, vm_out.1, vm_out.0 ^ sentinel);
+        (mask, key_pad)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (commitment_hash, enforce_anti_trace);
+        let _ = (commitment_hash, enforce_anti_trace, commitment);
         let cand_lanes = digest_to_u64_lanes(cand_digest);
         let exp_lanes = digest_to_u64_lanes(expected_digest);
-        (cand_lanes[0] ^ exp_lanes[0])
+        let mask = (cand_lanes[0] ^ exp_lanes[0])
             | (cand_lanes[1] ^ exp_lanes[1])
             | (cand_lanes[2] ^ exp_lanes[2])
-            | (cand_lanes[3] ^ exp_lanes[3])
+            | (cand_lanes[3] ^ exp_lanes[3]);
+        (mask, [0u8; 32])
     }
 }
 
@@ -761,11 +849,12 @@ pub(crate) fn verify_commitment_coupled(
     let mut commitment_hash = sha256(&commit_buf);
     volatile_zero(&mut commit_buf);
 
-    let vm_mask = verify_digest_via_vm(
+    let (vm_mask, mut vm_key_pad) = verify_digest_via_vm(
         &cand_digest,
         &commitment.expected_digest,
         &commitment_hash,
         enable_timing_checks,
+        commitment,
     );
 
     let seal_domain = build_domain_tag(&seal_domain_prefix(), &commitment.context);
@@ -785,13 +874,28 @@ pub(crate) fn verify_commitment_coupled(
         }
     }
 
+    // The VM path witness is algebraically folded into `subkey_witness`, which
+    // governs all capability-derived subkeys (the downstream session keys that
+    // drive licensed work). Short-circuiting VM execution (e.g. patching
+    // `vm_mask` to 0) leaves `vm_key_pad` at the wrong value and therefore
+    // destroys every derived subkey, while preserving compatibility with
+    // pre-sealed static payloads under `capability_key`.
+    let mut subkey_witness = derive_subkey_witness(
+        commitment,
+        integrity_digest,
+        clean_mask,
+        vm_mask,
+        &vm_key_pad,
+    );
     let cap = VerifiedCapability {
         capability_key: raw_seal_key,
         context: commitment.context,
         integrity_binding: integrity_digest,
+        subkey_witness,
     };
-
+    volatile_zero(&mut subkey_witness);
     volatile_zero(&mut raw_seal_key);
+    volatile_zero(&mut vm_key_pad);
     volatile_zero(&mut cand_digest);
     volatile_zero(&mut commitment_hash);
     volatile_zero(&mut mask_digest);
@@ -961,6 +1065,7 @@ mod tests {
             ),
             context: ctx,
             integrity_binding: 1,
+            subkey_witness: [0x5A; 32],
         };
         assert_eq!(
             fake_cap.unseal_authenticated(&sealed),

@@ -15,9 +15,11 @@ use crate::protector::global_state::{
     trigger_silent_poisoning, try_add_suspicion, validate_global_integrity, with_integrity_lock,
     DetectionSeverity, DIAGNOSTIC_MODE, GLOBAL_ENCRYPTION_KEY, GLOBAL_INTEGRITY_HASH,
     GLOBAL_LAST_DECAY_TIME, GLOBAL_SIPHASH_V0, GLOBAL_SIPHASH_V1, GLOBAL_SIPHASH_V2,
-    GLOBAL_SIPHASH_V3, GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY, PENDING_VEH_SUSPICION,
+    GLOBAL_SIPHASH_V3, GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY, LAST_VM_HEARTBEAT,
+    PENDING_VEH_SUSPICION,
     POISON_SEED, PRE_INIT_SUSPICION, SUSPICION_SHARDS, TRIGGERED_CHECKPOINTS,
 };
+use crate::protector::pe_integrity::INTEGRITY_TOKEN;
 use crate::protector::seed_orchestrator::{get_base_seed, SeedOrchestrator};
 use crate::verus_proofs::global_state_invariants::{
     exec_drain_on_lock_acquire, exec_init_veh_state, exec_poison_enc_key_step,
@@ -25,7 +27,7 @@ use crate::verus_proofs::global_state_invariants::{
     exec_thread_lock_try_acquire, exec_try_add_suspicion,
 };
 
-static SUITE_MUTEX: Mutex<()> = Mutex::new(());
+static SUITE_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 /// Complete RAII Guard preserving and restoring ALL global state atomics across tests.
 struct GlobalStateRestoreGuard {
@@ -46,6 +48,8 @@ struct GlobalStateRestoreGuard {
     pre_init_suspicion: u32,
     pending_veh_suspicion: u32,
     trip_latched: bool,
+    integrity_token: u64,
+    last_vm_heartbeat: u64,
 }
 
 impl GlobalStateRestoreGuard {
@@ -77,6 +81,8 @@ impl GlobalStateRestoreGuard {
             pre_init_suspicion: PRE_INIT_SUSPICION.load(Ordering::SeqCst),
             pending_veh_suspicion: PENDING_VEH_SUSPICION.load(Ordering::SeqCst),
             trip_latched: crate::protector::global_state::is_poison_latched(),
+            integrity_token: INTEGRITY_TOKEN.load(Ordering::SeqCst),
+            last_vm_heartbeat: LAST_VM_HEARTBEAT.load(Ordering::SeqCst),
         }
     }
 }
@@ -102,6 +108,8 @@ impl Drop for GlobalStateRestoreGuard {
         GLOBAL_SIPHASH_V2.store(self.siphash_v2, Ordering::SeqCst);
         GLOBAL_SIPHASH_V3.store(self.siphash_v3, Ordering::SeqCst);
         GLOBAL_STATE_INITIALIZED.store(self.initialized, Ordering::SeqCst);
+        INTEGRITY_TOKEN.store(self.integrity_token, Ordering::SeqCst);
+        LAST_VM_HEARTBEAT.store(self.last_vm_heartbeat, Ordering::SeqCst);
         crate::protector::global_state::set_trip_latch_for_tests(self.trip_latched);
     }
 }
