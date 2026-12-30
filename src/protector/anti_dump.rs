@@ -783,6 +783,36 @@ pub fn init_anti_dump() -> bool {
     true // Initialization successful
 }
 
+/// Checks whether `ptrs` describes a `STATUS_GUARD_PAGE_VIOLATION` targeting a registered decoy
+/// region, without mutating page protection or triggering poisoning.
+///
+/// # Safety
+/// `ptrs` must be null or point to a valid `EXCEPTION_POINTERS` structure with valid
+/// `ExceptionRecord` when non-null.
+pub(crate) unsafe fn is_decoy_guard_page_fault(ptrs: *mut EXCEPTION_POINTERS) -> bool {
+    if ptrs.is_null() {
+        return false;
+    }
+    let record = (*ptrs).ExceptionRecord;
+    if record.is_null()
+        || (*record).ExceptionCode != STATUS_GUARD_PAGE_VIOLATION
+        || (*record).NumberParameters < 2
+    {
+        return false;
+    }
+    let fault_addr = (*record).ExceptionInformation[1];
+    let snapshot = read_decoy_regions_snapshot();
+    for &(base1, size) in &snapshot {
+        if base1 == 0 || size == 0 {
+            continue;
+        }
+        if fault_addr >= base1 && fault_addr < base1.saturating_add(size) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Public logic to check for guard page violations in decoy regions.
 /// Called by Master VEH (enhanced_veh.rs).
 /// Returns true if a Honeytrap was hit.

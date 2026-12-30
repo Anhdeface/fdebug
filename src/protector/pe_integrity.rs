@@ -420,11 +420,13 @@ pub unsafe fn init_shard_table() -> bool {
         if sec.name.get(..5) == Some(b".text".as_slice()) {
             continue;
         }
-        let Some(size) = sec.virtual_address.checked_add(sec.virtual_size) else {
+        let size = sec.virtual_size.max(sec.size_of_raw_data);
+        let Some(end_rva) = sec.virtual_address.checked_add(size) else {
             continue;
         };
-        let _ = size;
-        let size = sec.virtual_size;
+        if end_rva > (*nt).optional_header.size_of_image {
+            continue;
+        }
         let va = sec.virtual_address;
         let raw_ptr = sec.pointer_to_raw_data;
         let raw_size = sec.size_of_raw_data;
@@ -436,12 +438,14 @@ pub unsafe fn init_shard_table() -> bool {
         });
 
         let Some(file) = file_bytes.as_ref() else {
+            crate::protector::global_state::arm_trip_latch_external();
             POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
             return false;
         };
         let start = raw_ptr as usize;
         let end = start.saturating_add(raw_size as usize);
         if end > file.len() {
+            crate::protector::global_state::arm_trip_latch_external();
             POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
             return false;
         }
@@ -475,12 +479,14 @@ pub unsafe fn init_shard_table() -> bool {
     let disk_hashes = match disk_shard_hashes(text_raw_ptr, text_raw_size, text_size) {
         Some(h) => h,
         None => {
+            crate::protector::global_state::arm_trip_latch_external();
             POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
             return false;
         }
     };
     if disk_hashes.len() != hashes.len() || disk_hashes != hashes {
         // Memory disagrees with the file it was loaded from: tampered image.
+        crate::protector::global_state::arm_trip_latch_external();
         POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
         return false;
     }
@@ -521,6 +527,7 @@ pub fn heartbeat_check(seed: u32) -> u64 {
             unsafe {
                 if !init_shard_table() {
                     // PE Parsing failed -> Anti-Analysis environment?
+                    crate::protector::global_state::arm_trip_latch_external();
                     POISON_SEED.fetch_add(0xBADF_AA11, Ordering::Relaxed);
                     return 0xDEAD_DEAD_DEAD_DEAD; // Instant poison
                 }
@@ -563,6 +570,7 @@ pub fn heartbeat_check(seed: u32) -> u64 {
     if !is_match {
         // MISMATCH: Code Modification Detected!
         // Silent Defense: Poison the global seed ONCE before CAS loop
+        crate::protector::global_state::arm_trip_latch_external();
         POISON_SEED.fetch_add(0xBAD_C0DE_DEAD_1337, Ordering::Relaxed);
     }
 
@@ -623,6 +631,7 @@ pub fn verify_code_range_integrity(start_addr: usize, len: usize) -> Option<u64>
         None => {
             unsafe {
                 if !init_shard_table() {
+                    crate::protector::global_state::arm_trip_latch_external();
                     POISON_SEED.fetch_add(0xBADF_AA11, Ordering::Relaxed);
                     return None;
                 }
@@ -661,6 +670,7 @@ pub fn verify_code_range_integrity(start_addr: usize, len: usize) -> Option<u64>
         };
         let reference_hash = *table.hashes.get(shard_idx)?;
         if current_hash != reference_hash {
+            crate::protector::global_state::arm_trip_latch_external();
             POISON_SEED.fetch_add(0xBAD_C0DE_DEAD_1337, Ordering::Relaxed);
             let mut current = INTEGRITY_TOKEN.load(Ordering::Acquire);
             loop {
@@ -693,6 +703,7 @@ pub fn verify_all_shards_integrity() -> Option<u64> {
         None => {
             unsafe {
                 if !init_shard_table() {
+                    crate::protector::global_state::arm_trip_latch_external();
                     POISON_SEED.fetch_add(0xBADF_AA11, Ordering::Relaxed);
                     return None;
                 }
@@ -708,6 +719,7 @@ pub fn verify_all_shards_integrity() -> Option<u64> {
     // integrity check that silently degrades to "trust memory" is worse than
     // no check at all, because it reports success while proving nothing.
     if !table.disk_reference_valid || table.disk_hashes.len() != table.hashes.len() {
+        crate::protector::global_state::arm_trip_latch_external();
         POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
         return None;
     }
@@ -721,6 +733,7 @@ pub fn verify_all_shards_integrity() -> Option<u64> {
         match disk_shard_hashes(table.text_raw_ptr, table.text_raw_size, table.text_size) {
             Some(h) => h,
             None => {
+                crate::protector::global_state::arm_trip_latch_external();
                 POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
                 return None;
             }
@@ -748,6 +761,7 @@ pub fn verify_all_shards_integrity() -> Option<u64> {
             || disk_at_init != Some(current_hash)
             || disk_now != Some(current_hash)
         {
+            crate::protector::global_state::arm_trip_latch_external();
             POISON_SEED.fetch_add(0xBAD_C0DE_DEAD_1337, Ordering::Relaxed);
             let mut current = INTEGRITY_TOKEN.load(Ordering::Acquire);
             loop {
@@ -781,6 +795,7 @@ pub fn verify_all_shards_integrity() -> Option<u64> {
                 let start = region.raw_ptr as usize;
                 let end = start.saturating_add(region.raw_size as usize);
                 if end > file.len() {
+                    crate::protector::global_state::arm_trip_latch_external();
                     POISON_SEED.fetch_add(0xBADF_D15C, Ordering::Relaxed);
                     return None;
                 }
@@ -821,6 +836,7 @@ pub fn verify_all_shards_integrity() -> Option<u64> {
             // before init is not distinguishable here without a relocation-aware
             // model of `.rdata`.
             if current != mem_at_init || disk_now != disk_at_init {
+                crate::protector::global_state::arm_trip_latch_external();
                 POISON_SEED.fetch_add(0xBAD_C0DE_DEAD_1337, Ordering::Relaxed);
                 let mut cur = INTEGRITY_TOKEN.load(Ordering::Acquire);
                 loop {

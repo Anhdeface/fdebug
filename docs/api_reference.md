@@ -1,6 +1,6 @@
 # fuckDebug API Reference
 
-Authoritative technical reference for the public application programming interface (API) of crate `fuckDebug` (version 0.4.4).
+Authoritative technical reference for the public application programming interface (API) of crate `fuckDebug` (version 0.4.5).
 
 ---
 
@@ -8,7 +8,7 @@ Authoritative technical reference for the public application programming interfa
 
 ### 1.1 Package Identity
 - **Cargo Package Name**: `fuckDebug`
-- **Current Version**: `0.4.4`
+- **Current Version**: `0.4.5`
 - **Rust Edition**: `2021`
 - **Primary Target Platform**: Windows x86_64 (`target_os = "windows"`, `target_arch = "x86_64"`) with portable non-Windows compilation support for `verification`, `environment`, and `Protector` verification flows.
 - **External Dependencies**: `windows = "0.51"` only (zero external cryptographic crates).
@@ -18,7 +18,7 @@ Authoritative technical reference for the public application programming interfa
 #### Package Aliasing (Recommended)
 ```toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.4.4" }
+fdebug = { package = "fuckDebug", version = "0.4.5" }
 ```
 
 ```rust
@@ -32,7 +32,7 @@ use fdebug::protector::{
     SecureVault, StaticSealedPayload, VerificationError, VerifiedCapability,
 };```
 
-*(Direct import via `fuckDebug = "0.4.4"` is equally supported; `rustc` emits a benign `non_snake_case` lint unless aliased.)*
+*(Direct import via `fuckDebug = "0.4.5"` is equally supported; `rustc` emits a benign `non_snake_case` lint unless aliased.)*
 
 ---
 
@@ -45,7 +45,7 @@ The library root (`src/lib.rs`) exports `pub mod protector;`. Within `fuckDebug:
 - **`verification` (`pub mod verification`)**: Non-invertible cryptographic primitives (`sha256`, `hmac_sha256`, `derive_domain_key`, `constant_time_eq`, `constant_time_eq_32`), `SecretCommitment`, `VerifiedCapability`, `SealedPayload`, `StaticSealedPayload`, `seal_with_secret`, and `VerificationError`.
 - **`environment` (`pub mod environment`)**: Decoupled, opt-in environment/VM/CI/driver/timing policy (`EnvironmentPolicy`, `EnvironmentAssessment`, `assess_environment`, `is_ci_environment`).
 - **`seed_orchestrator`**: Asymmetric 3-pipeline ARX shard recomposition (`hardened_recompose`), fixed-point-free bijective KDF (`pure_bijective_kdf` / `inv_pure_bijective_kdf`), non-linear 8-bit projection, and immutable `BASE_SEED` helpers.
-- **`pe_integrity`** *(Windows)*: Sharded 1KB `.text` section checksumming (`heartbeat_check`, `verify_code_range_integrity`, `verify_all_shards_integrity`, `get_text_va_bounds`, `is_shard_table_initialized`).
+- **`pe_integrity`** *(Windows)*: Sharded 1KB `.text` and read-only PE section (`.rdata`, `.pdata`, `.reloc`, ...) checksumming across live memory, init-time disk, and fresh on-disk views (`heartbeat_check`, `verify_code_range_integrity`, `verify_all_shards_integrity`, `get_text_va_bounds`, `is_shard_table_initialized`).
 - **`global_state`** *(Windows)*: 128-shard suspicion telemetry (`SUSPICION_SHARDS`), `DIAGNOSTIC_MODE` (`cfg!(debug_assertions)`), `set_diagnostic_mode()`, lock-free `try_add_suspicion()`, and thread-owned `IntegrityLockGuard`.
 - **`anti_dump`** *(Windows)*: Opaque PRNG guard-page decoys, indirect `NtProtectVirtualMemory` syscalls, surgical PE header obfuscation, and `KUSER_SHARED_DATA` liveness monitoring.
 - **`anti_debug`** *(Windows)*: Hardware/PEB/timing/driver sensors, `.CRT$XLB` TLS callback, `sha256_ctr_xor`-backed `encrypt_data`/`decrypt_data`, and seqlocked `DetectionVector`. *(Note: `validate_license` and `CANONICAL_CLEAN_TOKEN` were intentionally removed as unsafe invertible primitives.)*
@@ -97,7 +97,7 @@ pub struct SecretCommitment {
 
 - `pub const MIN_RECOMMENDED_ITERATIONS: u32 = 10_000;`
 - `pub const fn new(salt: [u8; 16], context: [u8; 16], expected_digest: [u8; 32], iterations: u32) -> Self` â€” Constructs a commitment from precomputed public bytes with `integrity_bound: true`.
-- `pub const fn with_integrity_bound(mut self, bound: bool) -> Self` â€” Controls whether `verify_all_shards_integrity()` is enforced and folded into verification.
+- `pub const fn with_integrity_bound(mut self, bound: bool) -> Self` â€” Retained for source compatibility, but integrity binding is mandatory: passing `false` fails verification with `VerificationError::IntegrityTampered` across all platforms rather than downgrading to an unverified path.
 - `pub fn from_secret(secret: &[u8], salt: [u8; 16], context: [u8; 16], iterations: u32) -> Self` â€” **Offline/test provisioning helper only**. Never call `from_secret` with a literal secret in protected release binaries; embed precomputed `const` `SecretCommitment::new(...)` bytes instead.
 - `pub fn compute_candidate_digest(&self, candidate: &[u8]) -> [u8; 32]` â€” Computes the `"fdebug:verify:v1"` PBKDF2-HMAC-SHA256 digest for `candidate`.
 
@@ -245,12 +245,12 @@ Lower-level facade retained for advanced integrations and compatibility; most ca
 > no-op. Verification now yields a linear `VerifiedCapability` via `verify_secret()`.
 
 #### Cryptographic Verification & Sealing Methods
-- `pub fn authorize(&self, candidate: &[u8], commitment: &SecretCommitment) -> Result<VerifiedCapability, VerificationError>` â€” **the single credential check**: applies `policy.block_on_anomaly` first (returning `EnvironmentBlocked` distinctly), then delegates to `verify_secret`. `App::authorize` calls this.
+- `pub fn authorize(&self, candidate: &[u8], commitment: &SecretCommitment) -> Result<VerifiedCapability, VerificationError>` â€” **the single credential check** (available on both Windows and non-Windows targets): applies `policy.block_on_anomaly` first (returning `EnvironmentBlocked` distinctly), then delegates to `verify_secret`. `App::authorize` calls this.
 - `pub fn verify_secret(&self, candidate: &[u8], commitment: &SecretCommitment) -> Result<VerifiedCapability, VerificationError>`
-  Executes `verify_commitment_coupled(candidate, commitment, self.policy.enable_timing_checks)` coupling `.text` shard integrity, `TinyVM` digest validation, and runtime clean-state checks branchlessly into `capability_key`. Never blocks on VM/CI indicators. Retained as the underlying primitive; prefer `authorize`.
+  On Windows, enforces any configured Authenticode `require_signer` policy first (`VerificationError::IntegrityTampered` on mismatch), then executes `verify_commitment_coupled(candidate, commitment, self.policy.enable_timing_checks)` coupling `.text` + read-only section shard integrity, `TinyVM` digest validation, and runtime clean-state checks branchlessly into `capability_key`. Never blocks on VM/CI indicators. Retained as the underlying primitive; prefer `authorize`.
 - `pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> SealedPayload` / `pub fn unseal(&self, sealed: &SealedPayload) -> Result<Vec<u8>, VerificationError>` â€” **short names for the authenticated pair**; long names `seal_authenticated` / `unseal_authenticated` remain as aliases.
   `seal` generates a fresh per-call 16-byte nonce from CPU entropy + `KUSER_SHARED_DATA` time + atomic counter and seals with `sha256_ctr_xor` + `hmac_sha256` bound to clean `run_secure` state. `unseal` verifies the HMAC-SHA256 tag in constant time and decrypts; distinguishes `RuntimeStatePoisoned` from `InvalidCredential` if tampering occurred.
-- `pub fn verify_secret_with_env_gate(...)` â€” `#[deprecated]`, delegates to `authorize`.
+- `pub fn verify_secret_with_env_gate(...)` â€” `#[deprecated]` on all platforms, delegates to `authorize`.
 
 #### Length-Preserving Obfuscation (`obfuscate` / `deobfuscate`)
 - `pub fn obfuscate(&self, plaintext: &[u8]) -> Obfuscated`
@@ -267,8 +267,8 @@ Lower-level facade retained for advanced integrations and compatibility; most ca
 - `pub fn get_detection_details(&self) -> DetectionDetails`
 
 #### Guardian Witness Methods
-- `pub fn guard(&self) -> GuardianSession` â€” Underlying primitive used by `App::run`; equivalent to `GuardianSession::attach()`. Never fails.
-- `pub fn attach_guardian(&self) -> Option<GuardianLink>` â€” `#[deprecated]`, prefer `App::run`. Spawns the guardian process, preferring Guarded (`spawn_guarded`) and falling back to MonitorOnly (`spawn`). `None` means "no witness", never "compromised".
+- `pub fn guard(&self) -> GuardianSession` â€” Underlying primitive used by `App::run`; attaches the strongest protection available (`GuardianSession::attach_with_signer(self.signer)`), propagating any configured `require_signer` thumbprint to the spawned guardian. Never fails.
+- `pub fn attach_guardian(&self) -> Option<GuardianLink>` â€” `#[deprecated]`, prefer `App::run`. Spawns the guardian process, forwarding `self.signer` when configured (`spawn_guarded_with_signer` -> `spawn_with_signer`, else `spawn_guarded` -> `spawn`). `None` means "no witness", never "compromised".
 - `pub fn protected_main<F, R>(&self, body: F) -> R` â€” `#[deprecated]`, prefer `App::run`. Runs `body` while the guardian lives.
 
 Requires `guardian_entry()` at the top of `main` **only if you call the primitives directly**; `App::run` does it for you.
@@ -298,7 +298,7 @@ Requires `guardian_entry()` at the top of `main` **only if you call the primitiv
 - `pub fn get_text_va_bounds() -> Option<(usize, usize)>` / `pub fn get_text_section_bounds() -> Option<(u32, u32)>`
 - `pub fn heartbeat_check(seed: u32) -> u64` â€” Verifies one `.text` shard per call and updates `INTEGRITY_TOKEN`.
 - `pub fn verify_code_range_integrity(start_addr: usize, len: usize) -> Option<u64>` â€” Verifies all `.text` shards overlapping `[start_addr, start_addr + len)`.
-- `pub fn verify_all_shards_integrity() -> Option<u64>` â€” Verifies 100% of `.text` shards in `SHARD_TABLE` (or returns deterministic software binding on non-Windows).
+- `pub fn verify_all_shards_integrity() -> Option<u64>` â€” *(Windows-only)* Verifies 100% of `.text` shards in `SHARD_TABLE` (cross-checking live memory against both init-time and fresh on-disk views) plus all read-only file-backed sections (`.rdata`, `.pdata`, `.reloc`, ... over `virtual_size.max(size_of_raw_data)` bounded by `SizeOfImage`). On non-Windows targets, `verification` uses deterministic software domain binding instead.
 
 ### 8.2 `seed_orchestrator`
 - `reconstruct() -> u32`, `hardened_recompose(b, h, p) -> u32`, `pure_bijective_kdf(x) -> u32`, `inv_pure_bijective_kdf(y) -> u32`, `project_u8_hardened(seed) -> u8`, `arx_fold_token64(token, domain_sep) -> u32`, `evaluate_dynamic_seed(threat_score, poison_token) -> u32`, `reseed_with_token(dynamic_token) -> u32`, `invalidate_cache()`, `get_epoch() -> u64`, `get_base_seed() -> u32`.
@@ -307,13 +307,13 @@ Requires `guardian_entry()` at the top of `main` **only if you call the primitiv
 - `DetectionSeverity` (`Low = 10`, `Medium = 30`, `High = 60`, `Critical = 100`), `DetectionDetails`
 - `get_suspicion_score() -> u32`, `get_combined_score() -> u64`, `add_suspicion(severity)`, `try_add_suspicion(severity) -> bool`, `add_suspicion_at(severity, id)`, `recalculate_global_integrity()`, `validate_global_integrity() -> bool`, `initialize_veh_protection()` (warm-ups core integrity/VEH only; does not auto-run VM/CI/timing/driver checks).
 
-Curated anti-debug detectors re-exported through `protector` (these read state; they never mutate it):
+Curated anti-debug detectors re-exported through `protector` (when triggered, `checkpoint_*` and `check_drivers()` mutate suspicion, key-latch, or timing state; use `environment::assess_environment` for a pure read-only probe):
 - `check_drivers()`, `checkpoint_exception_handling()`, `checkpoint_hypervisor_detection()`, `checkpoint_integrity_self_hash() -> bool`, `checkpoint_memory_integrity()`, `checkpoint_timing_anomaly()`
 - `is_safe_development_environment() -> bool` -- consulted by `attach_guardian`; the guardian is not spawned in CI or on a known-safe development host.
 
 Curated TinyVM surface re-exported through `protector`: `encode_bytecode`, `encode_bytecode_array`, `encode_bytecode_array_with_keys`, `encode_bytecode_with_keys`, `vm_execute`, `vm_execute_committed`, `vm_execute_with_keys`, `vm_execute_with_options`, `VmOp`, `ANTI_TRACE_CYCLE_THRESHOLD`.
 
-- `anti_debug::encrypt_data(plaintext)` / `anti_debug::decrypt_data(ciphertext)` â€” Reachable via `protector::anti_debug`; `sha256_ctr_xor` with a deterministic domain nonce and poison-divergent keying. Same caveat as `Protector::obfuscate`: not a cipher, no integrity.
+- `anti_debug::encrypt_data(plaintext)` / `anti_debug::decrypt_data(ciphertext)` â€” Reachable via `protector::anti_debug`; `sha256_ctr_xor` with a deterministic domain nonce, keyed by the private process-local `stream_secret()` and unpoisoned runtime state. Same caveat as `Protector::obfuscate`: not a cipher, no integrity.
 - `anti_debug::checkpoint_integrity_self_hash() -> bool` â€” Verifies both marker bounds and `verify_code_range_integrity`.
 
 ### 8.4 `anti_dump`, `tiny_vm`, and `decoy_system`
@@ -331,13 +331,14 @@ Reachable as `protector::watchdog` and re-exported through `protector`. The guar
 
 #### High-level API
 - `App::run(policy, |app| ...)` â€” Recommended entry point: calls `guardian_entry()`, builds `Protector`, and owns the `GuardianSession` for the body. Exposes `app.authorize`, `app.lease_key`, `app.level`, `app.report`.
-- `Protector::guard(&self) -> GuardianSession` â€” Underlying primitive used by `App::run`; attaches the strongest protection available and returns a session that owns the guardian and its lease-bound key together. Never fails.
+- `Protector::guard(&self) -> GuardianSession` â€” Underlying primitive used by `App::run`; attaches the strongest protection available (`GuardianSession::attach_with_signer(self.signer)`), forwarding any configured `require_signer` thumbprint, and returns a session that owns the guardian and its lease-bound key together. Never fails.
 - `GuardianSession::level(&self) -> ProtectionLevel` â€” `Guarded` (debug port observed), `Monitored` (guardian runs without the port), or `Unwitnessed` (CI, safe development environment, or platform refusal).
 - `GuardianSession::working_key(&mut self) -> GuardedKey` â€” `Ok(key)` derived from the live lease, or `Err(garbage)` when the lease is invalid. There is no fallback to a previous key.
 - `GuardianSession::check(&mut self) -> Result<GuardianStatus, LeaseError>` and `GuardianSession::link(&mut self) -> Option<&mut GuardianLink>`.
 
 #### Low-level API
-- `GuardianLink::spawn() -> Option<GuardianLink>` (MonitorOnly) / `GuardianLink::spawn_guarded() -> Option<GuardianLink>` (Guarded) / `GuardianLink::spawn_guarded_with_signer([u8; 20]) -> Option<GuardianLink>` (Guarded, guardian verifies its own signer).
+- `GuardianLink::spawn() -> Option<GuardianLink>` (MonitorOnly) / `GuardianLink::spawn_guarded() -> Option<GuardianLink>` (Guarded) / `GuardianLink::spawn_guarded_with_signer([u8; 20]) -> Option<GuardianLink>` (Guarded, guardian verifies its own signer; `spawn_with_signer` is used internally when `Protector::require_signer` falls back to MonitorOnly).
+- Shared-memory transport uses an 8-byte-aligned `[AtomicU64; 8]` seqlock (`publish_frame_seqlock` / `read_frame_seqlock` over `FRAME_SIZE = 64` bytes with `SeqCst` fences and Acquire/Release word slots) so concurrent readers never observe torn frames.
 - `GuardianLink::check(&mut self) -> Result<GuardianStatus, LeaseError>`
 - `GuardianLink::working_key(&mut self) -> GuardedKey`
 - `GuardianLink::identity(&self) -> SessionIdentity`

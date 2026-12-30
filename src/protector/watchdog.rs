@@ -333,6 +333,15 @@ impl LeaseValidator {
         if now.saturating_sub(frame.tick) > self.max_age {
             return Err(LeaseError::Stale);
         }
+        // Strictly older is a replay. An equal `seq` is the same frame read
+        // twice, which is legitimate: a reader may poll faster than the
+        // guardian publishes, and re-reading must not be an error.
+        if frame.seq < self.last_seq {
+            return Err(LeaseError::Rollback);
+        }
+        if frame.generation < self.last_generation {
+            return Err(LeaseError::Rollback);
+        }
         if let Some(last) = self.last_tick {
             if frame.tick < last {
                 return Err(LeaseError::Rollback);
@@ -348,15 +357,6 @@ impl LeaseValidator {
                 self.last_generation = frame.generation;
                 return Err(LeaseError::Stale);
             }
-        }
-        // Strictly older is a replay. An equal `seq` is the same frame read
-        // twice, which is legitimate: a reader may poll faster than the
-        // guardian publishes, and re-reading must not be an error.
-        if frame.seq < self.last_seq {
-            return Err(LeaseError::Rollback);
-        }
-        if frame.generation < self.last_generation {
-            return Err(LeaseError::Rollback);
         }
         self.last_tick = Some(frame.tick);
         self.last_seq = frame.seq;
@@ -490,6 +490,84 @@ pub fn guardian_entry() {}
 mod win {
     use super::*;
     use std::ffi::c_void;
+    use std::sync::atomic::{fence, AtomicU64, Ordering};
+
+    /// Publishes a lease frame into the shared memory page using an aligned `[AtomicU64; 8]` seqlock.
+    ///
+    /// # Safety
+    /// `base` must be non-null, 8-byte aligned, and point to at least `FRAME_SIZE` writable bytes.
+    unsafe fn publish_frame_seqlock(base: *mut u8, frame: &LeaseFrame, key: &[u8; 32]) {
+        assert!(!base.is_null() && (base as usize).is_multiple_of(8));
+        assert!(frame.seq >= 2 && (frame.seq & 1) == 0);
+
+        let encoded = encode_frame(frame, key);
+        let mut words = [0u64; 8];
+        let (chunks, _) = encoded.as_chunks::<8>();
+        for (word, chunk) in words.iter_mut().zip(chunks.iter()) {
+            *word = u64::from_le_bytes(*chunk);
+        }
+
+        // SAFETY: `base` is non-null, 8-byte aligned, and maps `FRAME_SIZE` (64) bytes.
+        let slots = unsafe { &*(base as *const [AtomicU64; 8]) };
+        slots[0].store(frame.seq.wrapping_sub(1), Ordering::Release);
+        fence(Ordering::SeqCst);
+        for i in 1..8 {
+            slots[i].store(words[i], Ordering::Release);
+        }
+        fence(Ordering::SeqCst);
+        slots[0].store(frame.seq, Ordering::Release);
+    }
+
+    /// Reads and validates a lease frame from the shared memory page using an aligned `[AtomicU64; 8]` seqlock.
+    ///
+    /// # Safety
+    /// If `base` is non-null and 8-byte aligned, it must point to at least `FRAME_SIZE` readable bytes.
+    unsafe fn read_frame_seqlock(
+        base: *const u8,
+        key: &[u8; 32],
+    ) -> Result<LeaseFrame, LeaseError> {
+        if base.is_null() || !(base as usize).is_multiple_of(8) {
+            return Err(LeaseError::Torn);
+        }
+
+        // SAFETY: `base` is non-null, 8-byte aligned, and maps `FRAME_SIZE` (64) bytes.
+        let slots = unsafe { &*(base as *const [AtomicU64; 8]) };
+        for attempt in 0..4096u32 {
+            let seq1 = slots[0].load(Ordering::Acquire);
+            if seq1 == 0 {
+                return Err(LeaseError::Empty);
+            }
+            if (seq1 & 1) != 0 {
+                if attempt % 64 == 63 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+                continue;
+            }
+
+            let mut bytes = [0u8; FRAME_SIZE];
+            bytes[0..8].copy_from_slice(&seq1.to_le_bytes());
+            for i in 1..8 {
+                bytes[i * 8..(i + 1) * 8]
+                    .copy_from_slice(&slots[i].load(Ordering::Acquire).to_le_bytes());
+            }
+            fence(Ordering::SeqCst);
+            let seq2 = slots[0].load(Ordering::Acquire);
+            if seq1 != seq2 {
+                if attempt % 64 == 63 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+                continue;
+            }
+
+            return decode_frame(&bytes, key);
+        }
+
+        Err(LeaseError::Torn)
+    }
 
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -841,37 +919,39 @@ mod win {
             return;
         };
 
+        let map = HANDLE(map_raw as isize);
+        let target = HANDLE(target_raw as isize);
+        let pipe = HANDLE(pipe_raw as isize);
+
         // One-time key handoff: the parent writes 32 bytes then closes its end,
         // so the key never lands in the shared block where it could be read.
         let mut key = [0u8; 32];
         let mut read = 0u32;
         // SAFETY: pipe handle is inherited and only we hold the read end.
-        let ok = unsafe {
-            ReadFile(
-                HANDLE(pipe_raw as isize),
-                Some(&mut key),
-                Some(&mut read),
-                None,
-            )
-        };
+        let ok = unsafe { ReadFile(pipe, Some(&mut key), Some(&mut read), None) };
+        // SAFETY: pipe is no longer needed after reading the key.
+        unsafe {
+            let _ = CloseHandle(pipe);
+        }
         if ok.is_err() || read as usize != 32 {
+            // SAFETY: close inherited handles on early exit.
+            unsafe {
+                let _ = CloseHandle(map);
+                let _ = CloseHandle(target);
+            }
             return;
         }
         // SAFETY: inherited mapping handle, valid in this process.
-        let view = unsafe {
-            MapViewOfFile(
-                HANDLE(map_raw as isize),
-                FILE_MAP_ALL_ACCESS,
-                0,
-                0,
-                FRAME_SIZE,
-            )
-        };
+        let view = unsafe { MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, FRAME_SIZE) };
         let base = view.Value as *mut u8;
         if base.is_null() {
+            // SAFETY: close inherited handles on early exit.
+            unsafe {
+                let _ = CloseHandle(map);
+                let _ = CloseHandle(target);
+            }
             return;
         }
-        let target = HANDLE(target_raw as isize);
 
         let guarded = std::env::args().any(|a| a == ARG_GUARDED);
         // Optional signer requirement, passed by the parent as 20 hex bytes.
@@ -948,10 +1028,9 @@ mod win {
                 generation,
                 status,
             };
-            let encoded = encode_frame(&frame, &key);
-            // SAFETY: `base` maps FRAME_SIZE writable bytes.
+            // SAFETY: `base` is page-aligned and maps FRAME_SIZE writable bytes.
             unsafe {
-                std::ptr::copy_nonoverlapping(encoded.as_ptr(), base, FRAME_SIZE);
+                publish_frame_seqlock(base, &frame, &key);
             }
 
             // Attach only after the first lease is published: attaching freezes
@@ -965,6 +1044,13 @@ mod win {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(LEASE_PERIOD_MS));
+        }
+
+        // SAFETY: unmap view and close inherited handles cleanly on exit.
+        unsafe {
+            let _ = UnmapViewOfFile(view);
+            let _ = CloseHandle(map);
+            let _ = CloseHandle(target);
         }
     }
 
@@ -1037,6 +1123,10 @@ mod win {
         /// Never fails: in CI, in a safe development environment, or when the
         /// platform refuses, the session is simply [`ProtectionLevel::Unwitnessed`].
         pub fn attach() -> Self {
+            Self::attach_with_signer(None)
+        }
+
+        pub(crate) fn attach_with_signer(required_signer: Option<[u8; 20]>) -> Self {
             // Per-session nonce: `derive_run_key` is deterministic within a
             // process, so without this two independent sessions would share a
             // key and one could decode the other's data.
@@ -1056,7 +1146,11 @@ mod win {
                     local_key,
                 };
             }
-            if let Some(link) = GuardianLink::spawn_guarded() {
+            let guarded_link = match required_signer {
+                Some(tp) => GuardianLink::spawn_guarded_with_signer(tp),
+                None => GuardianLink::spawn_guarded(),
+            };
+            if let Some(link) = guarded_link {
                 link.register_as_legitimate_debugger();
                 let level = if wait_for_debug_port(std::time::Duration::from_millis(500)) {
                     ProtectionLevel::Guarded
@@ -1071,7 +1165,11 @@ mod win {
                     local_key,
                 };
             }
-            if let Some(link) = GuardianLink::spawn() {
+            let monitor_link = match required_signer {
+                Some(tp) => GuardianLink::spawn_with_signer(tp),
+                None => GuardianLink::spawn(),
+            };
+            if let Some(link) = monitor_link {
                 link.register_as_legitimate_debugger();
                 return Self {
                     link: Some(link),
@@ -1194,6 +1292,12 @@ mod win {
             Self::spawn_inner(&exe, true, Some(signer))
         }
 
+        /// [`Self::spawn`] with a required signer thumbprint.
+        pub(crate) fn spawn_with_signer(signer: [u8; 20]) -> Option<Self> {
+            let exe = std::env::current_exe().ok()?;
+            Self::spawn_inner(&exe, false, Some(signer))
+        }
+
         /// [`Self::spawn_guarded`] against an explicit guardian executable.
         pub fn spawn_guarded_with_exe(exe: &std::path::Path) -> Option<Self> {
             Self::spawn_inner(exe, true, None)
@@ -1241,6 +1345,7 @@ mod win {
                 let mut key_read = HANDLE::default();
                 let mut key_write = HANDLE::default();
                 if CreatePipe(&mut key_read, &mut key_write, Some(&sa), 0).is_err() {
+                    let _ = UnmapViewOfFile(view);
                     let _ = CloseHandle(map);
                     return None;
                 }
@@ -1250,6 +1355,7 @@ mod win {
                     match OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE, true, pid) {
                         Ok(h) => h,
                         Err(_) => {
+                            let _ = UnmapViewOfFile(view);
                             let _ = CloseHandle(map);
                             let _ = CloseHandle(key_read);
                             let _ = CloseHandle(key_write);
@@ -1269,6 +1375,7 @@ mod win {
                 let mut attr_buf = vec![0u8; attr_size.max(1)];
                 let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr() as *mut c_void);
                 if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size).is_err() {
+                    let _ = UnmapViewOfFile(view);
                     let _ = CloseHandle(map);
                     let _ = CloseHandle(key_read);
                     let _ = CloseHandle(key_write);
@@ -1345,6 +1452,7 @@ mod win {
 
                 DeleteProcThreadAttributeList(attr_list);
                 if !spawned {
+                    let _ = UnmapViewOfFile(view);
                     let _ = CloseHandle(map);
                     let _ = CloseHandle(key_read);
                     let _ = CloseHandle(key_write);
@@ -1443,16 +1551,8 @@ mod win {
             if !self.guardian_alive() {
                 return Err(LeaseError::Stale);
             }
-            let mut bytes = [0u8; FRAME_SIZE];
-            // SAFETY: `base` maps FRAME_SIZE readable bytes for our lifetime.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.base as *const u8,
-                    bytes.as_mut_ptr(),
-                    FRAME_SIZE,
-                );
-            }
-            let frame = decode_frame(&bytes, &self.key)?;
+            // SAFETY: `self.base` is page-aligned and maps FRAME_SIZE readable bytes for our lifetime.
+            let frame = unsafe { read_frame_seqlock(self.base as *const u8, &self.key)? };
             self.validator.validate(frame, unbiased_now())?;
             Ok(frame)
         }

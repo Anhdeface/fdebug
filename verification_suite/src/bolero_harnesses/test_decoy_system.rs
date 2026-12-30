@@ -18,16 +18,16 @@ use crate::protector::decoy_system::{
 use crate::protector::global_state::{
     self, DIAGNOSTIC_MODE, GLOBAL_ENCRYPTION_KEY, GLOBAL_INTEGRITY_HASH, GLOBAL_LAST_DECAY_TIME,
     GLOBAL_SIPHASH_V0, GLOBAL_SIPHASH_V1, GLOBAL_SIPHASH_V2, GLOBAL_SIPHASH_V3,
-    GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY, LAST_VM_HEARTBEAT,
-    PENDING_VEH_SUSPICION, POISON_SEED, PRE_INIT_SUSPICION, SUSPICION_SHARDS,
-    TRIGGERED_CHECKPOINTS,
+    GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY, LAST_VM_HEARTBEAT, PENDING_VEH_SUSPICION,
+    POISON_SEED, PRE_INIT_SUSPICION, SUSPICION_SHARDS, TRIGGERED_CHECKPOINTS,
 };
 use crate::protector::pe_integrity::INTEGRITY_TOKEN;
 use crate::verus_proofs::anti_dump_decoy_invariants::{
     exec_decoy_checksum_step, exec_is_decoy_payload_tampered_16, exec_nonzero_golden_hash,
 };
 
-static DECOY_SUITE_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
+static DECOY_SUITE_MUTEX: &'static std::sync::Mutex<()> =
+    crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 /// RAII Global-State Isolation Guard for Decoy System Bolero harnesses (acquired inside `.for_each`)
 struct DecoySystemStateGuard {

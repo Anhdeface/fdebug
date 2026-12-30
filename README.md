@@ -4,7 +4,7 @@
 
 It is built around one idea: instead of gating access on a `bool` that can be patched with a single byte, verification yields a `VerifiedCapability` - a derived key that only exists when the secret is correct, `.text` is intact, and the runtime state is clean. Without that key, sealed payloads cannot be unsealed.
 
-Secrets never live in the binary: it carries only one-way commitments (PBKDF2-HMAC-SHA256) and authenticated ciphertext (HMAC-SHA256).
+Secrets never live in the binary: it carries only one-way `SecretCommitment` digests (PBKDF2-HMAC-SHA256) and authenticated `StaticSealedPayload` / `SealedPayload` ciphertexts (HMAC-SHA256).
 
 ## Installation
 
@@ -12,7 +12,7 @@ The package is named `fuckDebug`, so alias it on import:
 
 ```toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.4.4" }
+fdebug = { package = "fuckDebug", version = "0.4.5" }
 ```
 
 Requires Rust Edition 2021 and a Windows x86_64 target. The only external dependency is `windows = "0.51"`; all cryptography (SHA-256, HMAC, PBKDF2, CTR) is pure Rust.
@@ -21,7 +21,7 @@ Requires Rust Edition 2021 and a Windows x86_64 target. The only external depend
 
 ### Verify and unseal a payload
 
-Provision the commitment and sealed payload ahead of time (offline), then embed only the resulting constants:
+Provision the `SecretCommitment` and `StaticSealedPayload` ahead of time (offline), then embed only the resulting constants:
 
 ```rust
 use fdebug::protector::prelude::*;

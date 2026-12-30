@@ -30,10 +30,41 @@ use crate::protector::{anti_debug, global_state, pe_integrity, tiny_vm};
 /// recover it with `strings` or a hex scan.
 #[inline(never)]
 fn verify_domain_prefix() -> [u8; 16] {
-    let buf = crate::dynamic_str!("fdebug:verify:v1");
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&buf);
-    out
+    #[cfg(target_os = "windows")]
+    {
+        let buf = crate::dynamic_str!("fdebug:verify:v1");
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&buf);
+        out
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        const MASK: u8 = 0x5A;
+        const ENC: [u8; 16] = [
+            b'f' ^ MASK,
+            b'd' ^ MASK,
+            b'e' ^ MASK,
+            b'b' ^ MASK,
+            b'u' ^ MASK,
+            b'g' ^ MASK,
+            b':' ^ MASK,
+            b'v' ^ MASK,
+            b'e' ^ MASK,
+            b'r' ^ MASK,
+            b'i' ^ MASK,
+            b'f' ^ MASK,
+            b'y' ^ MASK,
+            b':' ^ MASK,
+            b'v' ^ MASK,
+            b'1' ^ MASK,
+        ];
+        let key = black_box(MASK);
+        let mut out = [0u8; 16];
+        for (dst, &src) in out.iter_mut().zip(ENC.iter()) {
+            *dst = src ^ key;
+        }
+        out
+    }
 }
 
 /// Seal-domain separator, decoded from its obfuscated form at first use.
@@ -42,10 +73,39 @@ fn verify_domain_prefix() -> [u8; 16] {
 /// trailing NULs; the zero padding is reproduced here explicitly.
 #[inline(never)]
 fn seal_domain_prefix() -> [u8; 16] {
-    let buf = crate::dynamic_str!("fdebug:seal:v1");
-    let mut out = [0u8; 16];
-    out[..14].copy_from_slice(&buf);
-    out
+    #[cfg(target_os = "windows")]
+    {
+        let buf = crate::dynamic_str!("fdebug:seal:v1");
+        let mut out = [0u8; 16];
+        out[..14].copy_from_slice(&buf);
+        out
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        const MASK: u8 = 0x5A;
+        const ENC: [u8; 14] = [
+            b'f' ^ MASK,
+            b'd' ^ MASK,
+            b'e' ^ MASK,
+            b'b' ^ MASK,
+            b'u' ^ MASK,
+            b'g' ^ MASK,
+            b':' ^ MASK,
+            b's' ^ MASK,
+            b'e' ^ MASK,
+            b'a' ^ MASK,
+            b'l' ^ MASK,
+            b':' ^ MASK,
+            b'v' ^ MASK,
+            b'1' ^ MASK,
+        ];
+        let key = black_box(MASK);
+        let mut out = [0u8; 16];
+        for (dst, &src) in out[..14].iter_mut().zip(ENC.iter()) {
+            *dst = src ^ key;
+        }
+        out
+    }
 }
 
 const SHA256_K: [u32; 64] = [
@@ -468,8 +528,8 @@ fn derive_vm_key_pad(
     vm_path_commitment: u64,
     vm_exit_value: u64,
 ) -> [u8; 32] {
-    let hi = (tiny_vm::BUILD_TIME_SECRET_U128 >> 64) as u64;
-    let lo = tiny_vm::BUILD_TIME_SECRET_U128 as u64;
+    let hi = (crate::protector::build_identity::BUILD_TIME_SECRET_U128 >> 64) as u64;
+    let lo = crate::protector::build_identity::BUILD_TIME_SECRET_U128 as u64;
     let mut input = [0u8; 16 + 16 + 16 + 8 + 8];
     let mut off = 0usize;
     input[off..off + 8].copy_from_slice(&hi.to_le_bytes());
@@ -502,8 +562,8 @@ fn derive_subkey_witness(
     vm_mask: u64,
     vm_key_pad: &[u8; 32],
 ) -> [u8; 32] {
-    let hi = (tiny_vm::BUILD_TIME_SECRET_U128 >> 64) as u64;
-    let lo = tiny_vm::BUILD_TIME_SECRET_U128 as u64;
+    let hi = (crate::protector::build_identity::BUILD_TIME_SECRET_U128 >> 64) as u64;
+    let lo = crate::protector::build_identity::BUILD_TIME_SECRET_U128 as u64;
     let (d0, d1) = crate::protector::build_identity::SOURCE_TREE_DIGEST;
     let mut input = [0u8; 32 + 16 + 16 + 8 + 8 + 8 + 8 + 32];
     let mut off = 0usize;
@@ -834,7 +894,11 @@ pub(crate) fn verify_commitment_coupled(
         }
         #[cfg(not(target_os = "windows"))]
         {
-            (software_binding_for_context(&commitment.context), 0)
+            if !commitment.integrity_bound {
+                (0, 1)
+            } else {
+                (software_binding_for_context(&commitment.context), 0)
+            }
         }
     };
 
@@ -1008,6 +1072,7 @@ mod tests {
         );
 
         let mask = evaluate_clean_state_mask();
+        #[cfg(target_os = "windows")]
         assert_eq!(
             mask,
             0,
@@ -1018,6 +1083,8 @@ mod tests {
             global_state::GLOBAL_ENCRYPTION_KEY.load(Ordering::SeqCst),
             global_state::GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst),
         );
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(mask, 0, "clean state mask should be 0");
         let cap = verify_commitment_coupled(secret, &commitment, false)
             .expect("valid secret should yield capability");
         assert_eq!(cap.context_tag(), ctx);

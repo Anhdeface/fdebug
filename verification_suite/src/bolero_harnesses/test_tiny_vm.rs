@@ -22,8 +22,8 @@ use crate::protector::seed_orchestrator::{get_base_seed, SeedOrchestrator};
 use crate::protector::tiny_vm::{
     anti_trace_mutate_key, anti_trace_should_trip, diffuse_token, encode_bytecode,
     encode_bytecode_array, encode_bytecode_array_with_keys, encode_bytecode_with_keys,
-    is_anti_trace_heartbeat_active, is_environment_poisoned, vm_execute_with_keys,
-    ANTI_TRACE_CYCLE_THRESHOLD, TinyVm, VmOp,
+    is_anti_trace_heartbeat_active, is_environment_poisoned, vm_execute_with_keys, TinyVm, VmOp,
+    ANTI_TRACE_CYCLE_THRESHOLD,
 };
 use crate::protector::vm_execute;
 use crate::verus_proofs::tiny_vm_semantics::{
@@ -33,7 +33,8 @@ use crate::verus_proofs::tiny_vm_semantics::{
     exec_u64_from_le_bytes, VmCallStackModel,
 };
 
-static TINYVM_SUITE_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
+static TINYVM_SUITE_MUTEX: &'static std::sync::Mutex<()> =
+    crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 /// RAII Global-State Isolation Guard for TinyVM Bolero harnesses (acquired inside `.for_each`)
 struct TinyVmStateGuard {
@@ -1354,8 +1355,8 @@ fn prop_tiny_vm_anti_trace_requires_dual_clock_corroboration() {
     check!()
         .with_arbitrary::<(u64, u64)>()
         .for_each(|&(cycle_delta, tsc_delta)| {
-            let both_over = cycle_delta > ANTI_TRACE_CYCLE_THRESHOLD
-                && tsc_delta > ANTI_TRACE_CYCLE_THRESHOLD;
+            let both_over =
+                cycle_delta > ANTI_TRACE_CYCLE_THRESHOLD && tsc_delta > ANTI_TRACE_CYCLE_THRESHOLD;
             assert_eq!(
                 anti_trace_should_trip(cycle_delta, tsc_delta),
                 both_over,

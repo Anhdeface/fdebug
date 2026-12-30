@@ -2,13 +2,14 @@
 //!
 //! Exhaustive property-based testing and fuzz harnesses across all 10 modules.
 
+pub use crate::isolation;
 pub mod test_anti_crack;
 pub mod test_anti_crack_core;
 pub mod test_anti_crack_lease;
 pub mod test_anti_crack_vm;
-pub mod isolation;
 pub mod test_anti_debug;
 pub mod test_anti_dump;
+pub mod test_audit_defects;
 pub mod test_decoy_system;
 pub mod test_enhanced_veh;
 pub mod test_global_state;

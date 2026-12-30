@@ -1,6 +1,6 @@
 # Build Guide
 
-This guide details compilation prerequisites, `[profile.release]` hardening, `DIAGNOSTIC_MODE` metadata minimization, offline secret provisioning builds, `build.rs` entropy generation, and troubleshooting for `fuckDebug` (version 0.4.4).
+This guide details compilation prerequisites, `[profile.release]` hardening, `DIAGNOSTIC_MODE` metadata minimization, offline secret provisioning builds, `build.rs` entropy generation, and troubleshooting for `fuckDebug` (version 0.4.5).
 
 Related documentation:
 - [Architecture Specification](architecture.md)
@@ -25,7 +25,7 @@ Related documentation:
   ```toml
   [package]
   name = "fuckDebug"
-  version = "0.4.4"
+  version = "0.4.5"
   edition = "2021"
   build = "build.rs"
 
@@ -110,7 +110,7 @@ Do **not** embed raw secrets or call `SecretCommitment::from_secret` / `seal_wit
 
 ## 4. Build-Time Entropy Engine (`build.rs`)
 
-`build.rs` emits **two** artifacts:
+`build.rs` emits **three** artifacts:
 
 1. `$OUT_DIR/dynamic_seed.rs` - a non-zero `u32` literal (`BUILD_TIME_SEED`) imported into `src/protector/seed_orchestrator.rs` as Shard 1 of `hardened_recompose(b, h, p)`:
    1. Queries nanosecond `SystemTime` since `UNIX_EPOCH`.
@@ -123,7 +123,9 @@ Do **not** embed raw secrets or call `SecretCommitment::from_secret` / `seal_wit
    3. Can be pinned for reproducible builds or test vectors via `FDEBUG_BUILD_SECRET128` (hex, up to 32 digits). An invalid value is a hard build error so a typo cannot silently downgrade the entropy.
    4. Is regenerated per build: two consecutive builds of the same tree produce unrelated secrets.
 
-Both artifacts rerun on changes to `build.rs` or `src/protector/tiny_vm.rs`.
+3. `$OUT_DIR/source_digest.rs` - the **128-bit build-time source tree digest** (two `u64` halves imported into `src/protector/build_identity.rs` as `SOURCE_TREE_DIGEST`) computed over `src/` so binaries carry an auditable `"built from what"` identity alongside Authenticode `"built by whom"`.
+
+All three artifacts rerun on changes to `build.rs`, `src/protector/tiny_vm.rs`, or `src` (`cargo:rerun-if-changed=src`), and `FDEBUG_BUILD_SECRET128` updates.
 
 ### Customizing `build.rs` for Deterministic CI Seeds
 
@@ -186,4 +188,4 @@ target/
 - **`non_snake_case` warning**: Alias `fdebug = { package = "fuckDebug", ... }` in `Cargo.toml` or add `#![allow(non_snake_case)]`.
 - **`LNK1181: cannot open input file 'kernel32.lib'`**: Run from an x64 Native Tools / Developer Command Prompt with Windows 10/11 SDK installed.
 - **Parallel test flakiness**: Always pass `-- --test-threads=1` or set `$env:RUST_TEST_THREADS = "1"`.
-- **Stale `OUT_DIR` cache**: Run `cargo clean` if incremental build artifacts retain outdated `$OUT_DIR/dynamic_seed.rs` or `dynamic_seed128.rs`.
+- **Stale `OUT_DIR` cache**: Run `cargo clean` if incremental build artifacts retain outdated `$OUT_DIR/dynamic_seed.rs`, `dynamic_seed128.rs`, or `source_digest.rs`.

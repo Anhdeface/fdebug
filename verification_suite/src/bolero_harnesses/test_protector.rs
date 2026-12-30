@@ -30,7 +30,8 @@ use crate::verus_proofs::silent_corruption_math::{
     exec_soft_corruption_delay, exec_stream_xor_roundtrip,
 };
 
-static PROTECTOR_SUITE_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
+static PROTECTOR_SUITE_MUTEX: &'static std::sync::Mutex<()> =
+    crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 struct ProtectorStateGuard {
     _lock: MutexGuard<'static, ()>,

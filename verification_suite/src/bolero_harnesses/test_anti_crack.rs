@@ -11,8 +11,8 @@
 //! green only after the demos remove those cheap win signals while preserving
 //! the public crate API.
 
-use bolero::check;
 use crate::suite_isolation;
+use bolero::check;
 use std::path::{Path, PathBuf};
 
 fn examples_dir() -> PathBuf {
@@ -147,9 +147,7 @@ fn prop_no_success_fallback_after_unseal_failure() {
                 continue;
             };
             let stripped = strip_line_comments(&src);
-            if stripped.contains("unwrap_or_else(|_|")
-                && stripped.contains("unseal_static")
-            {
+            if stripped.contains("unwrap_or_else(|_|") && stripped.contains("unseal_static") {
                 violations.push(file.display().to_string());
             }
         }
@@ -169,8 +167,7 @@ fn prop_authorize_result_must_gate_sealed_payload_only() {
     suite_isolation!();
     check!().with_iterations(1).for_each(|_| {
         let crackme = examples_dir().join("crackme.rs");
-        let src = std::fs::read_to_string(&crackme)
-            .expect("examples/crackme.rs must exist");
+        let src = std::fs::read_to_string(&crackme).expect("examples/crackme.rs must exist");
         let stripped = strip_line_comments(&src);
 
         assert!(
@@ -235,8 +232,7 @@ fn prop_examples_fail_closed_on_unseal_failure() {
     suite_isolation!();
     check!().with_iterations(1).for_each(|_| {
         let basic = examples_dir().join("basic_protection.rs");
-        let src = std::fs::read_to_string(&basic)
-            .expect("examples/basic_protection.rs must exist");
+        let src = std::fs::read_to_string(&basic).expect("examples/basic_protection.rs must exist");
         let stripped = strip_line_comments(&src);
         assert!(
             stripped.contains("verify_secret(") && stripped.contains("unseal_authenticated("),

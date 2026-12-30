@@ -338,13 +338,9 @@ pub enum StringKeySchedule {
 /// the width of the offline key space is exactly the entropy injected here -
 /// which is why the source is a CSPRNG and not a clock mix.
 ///
-/// `build.rs` writes the secret as two `u64` halves for readability.
-const BUILD_TIME_SECRET_HALVES: (u64, u64) =
-    include!(concat!(env!("OUT_DIR"), "/dynamic_seed128.rs"));
-
-/// The 128-bit build secret, reassembled from its emitted halves.
-pub const BUILD_TIME_SECRET_U128: u128 =
-    ((BUILD_TIME_SECRET_HALVES.0 as u128) << 64) | (BUILD_TIME_SECRET_HALVES.1 as u128);
+/// `build.rs` writes the secret as two `u64` halves for readability; hosted in
+/// `build_identity` for cross-platform availability and re-exported here.
+pub const BUILD_TIME_SECRET_U128: u128 = crate::protector::build_identity::BUILD_TIME_SECRET_U128;
 
 /// The schedule currently compiled into `dynamic_str!`.
 pub const ACTIVE_STRING_KEY_SCHEDULE: StringKeySchedule = StringKeySchedule::HardenedBuildMixed;
@@ -1496,12 +1492,14 @@ unsafe fn op_super_dup_add(
     state: &mut VmExecutionState,
     encryption_key: u8,
 ) {
-    let top = vm.peek();
-    vm.push(top);
-    if vm.sp >= 2 {
-        let b = vm.pop();
-        let a = vm.pop();
-        vm.push(a.wrapping_add(b));
+    if vm.sp >= 1 {
+        let top = vm.peek();
+        vm.push(top);
+        if vm.sp >= 2 {
+            let b = vm.pop();
+            let a = vm.pop();
+            vm.push(a.wrapping_add(b));
+        }
     }
     fetch_next_instruction(bytecode, state, encryption_key);
 }

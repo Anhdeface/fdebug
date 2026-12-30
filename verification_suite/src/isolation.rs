@@ -29,9 +29,8 @@ use fuckDebug::protector::decoy_system;
 use fuckDebug::protector::global_state::{
     self, DIAGNOSTIC_MODE, GLOBAL_ENCRYPTION_KEY, GLOBAL_INTEGRITY_HASH, GLOBAL_LAST_DECAY_TIME,
     GLOBAL_SIPHASH_V0, GLOBAL_SIPHASH_V1, GLOBAL_SIPHASH_V2, GLOBAL_SIPHASH_V3,
-    GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY, LAST_VM_HEARTBEAT,
-    PENDING_VEH_SUSPICION, POISON_SEED, PRE_INIT_SUSPICION, SUSPICION_SHARDS,
-    TRIGGERED_CHECKPOINTS,
+    GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY, LAST_VM_HEARTBEAT, PENDING_VEH_SUSPICION,
+    POISON_SEED, PRE_INIT_SUSPICION, SUSPICION_SHARDS, TRIGGERED_CHECKPOINTS,
 };
 use fuckDebug::protector::pe_integrity::INTEGRITY_TOKEN;
 use fuckDebug::protector::seed_orchestrator::SeedOrchestrator;
@@ -187,9 +186,12 @@ impl Drop for SuiteStateGuard {
         INTEGRITY_TOKEN.store(s.integrity_token, Ordering::SeqCst);
         LAST_VM_HEARTBEAT.store(s.last_vm_heartbeat, Ordering::SeqCst);
         anti_debug::GOLDEN_MARKER_HASH.store(s.golden_marker_hash, Ordering::SeqCst);
-        decoy_system::EXPECTED_KERNEL_DEBUGGER_HASH.store(s.expected_kernel_dbg_hash, Ordering::SeqCst);
-        decoy_system::EXPECTED_PROCESS_DEBUGGED_HASH.store(s.expected_proc_dbg_hash, Ordering::SeqCst);
-        decoy_system::EXPECTED_ANTI_TAMPER_HASH.store(s.expected_anti_tamper_hash, Ordering::SeqCst);
+        decoy_system::EXPECTED_KERNEL_DEBUGGER_HASH
+            .store(s.expected_kernel_dbg_hash, Ordering::SeqCst);
+        decoy_system::EXPECTED_PROCESS_DEBUGGED_HASH
+            .store(s.expected_proc_dbg_hash, Ordering::SeqCst);
+        decoy_system::EXPECTED_ANTI_TAMPER_HASH
+            .store(s.expected_anti_tamper_hash, Ordering::SeqCst);
         global_state::set_trip_latch_for_tests(s.trip_latched);
         anti_debug::reset_timing_window();
         anti_debug::reset_global_detection_vector();

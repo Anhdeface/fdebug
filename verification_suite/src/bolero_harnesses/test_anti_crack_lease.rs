@@ -15,8 +15,8 @@
 //!
 //! RED on the v0.4.3 example, GREEN after the fix. Public API unchanged.
 
-use bolero::check;
 use crate::suite_isolation;
+use bolero::check;
 use std::path::PathBuf;
 
 fn crackme_path() -> PathBuf {
@@ -39,8 +39,7 @@ fn strip_line_comments(src: &str) -> String {
 fn prop_lease_key_has_no_fixed_fallback() {
     suite_isolation!();
     check!().with_iterations(1).for_each(|_| {
-        let src = std::fs::read_to_string(crackme_path())
-            .expect("examples/crackme.rs must exist");
+        let src = std::fs::read_to_string(crackme_path()).expect("examples/crackme.rs must exist");
         let stripped = strip_line_comments(&src);
         assert!(
             stripped.contains("app.lease_key()"),
@@ -68,8 +67,7 @@ fn prop_lease_key_has_no_fixed_fallback() {
 fn prop_licensed_output_is_bound_to_live_lease() {
     suite_isolation!();
     check!().with_iterations(1).for_each(|_| {
-        let src = std::fs::read_to_string(crackme_path())
-            .expect("examples/crackme.rs must exist");
+        let src = std::fs::read_to_string(crackme_path()).expect("examples/crackme.rs must exist");
         let stripped = strip_line_comments(&src);
 
         // The lease must be consumed through `?`/early-return rather than a

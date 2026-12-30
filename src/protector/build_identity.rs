@@ -31,6 +31,17 @@
 /// Two 64-bit lanes; see `build.rs::source_tree_digest`.
 pub const SOURCE_TREE_DIGEST: (u64, u64) = include!(concat!(env!("OUT_DIR"), "/source_digest.rs"));
 
+/// Per-build secret emitted by `build.rs` (`OUT_DIR/dynamic_seed128.rs`).
+///
+/// 128 bits drawn from the operating system CSPRNG (`RtlGenRandom` on Windows,
+/// `/dev/urandom` elsewhere) at build time.
+pub(crate) const BUILD_TIME_SECRET_HALVES: (u64, u64) =
+    include!(concat!(env!("OUT_DIR"), "/dynamic_seed128.rs"));
+
+/// The 128-bit build secret, reassembled from its emitted halves.
+pub(crate) const BUILD_TIME_SECRET_U128: u128 =
+    ((BUILD_TIME_SECRET_HALVES.0 as u128) << 64) | (BUILD_TIME_SECRET_HALVES.1 as u128);
+
 /// Returns the digest as 32 lowercase hex characters.
 pub fn source_tree_digest_hex() -> String {
     format!("{:016x}{:016x}", SOURCE_TREE_DIGEST.0, SOURCE_TREE_DIGEST.1)

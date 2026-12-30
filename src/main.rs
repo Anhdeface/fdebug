@@ -9,6 +9,7 @@ use fuckDebug::protector::{
 fn main() {
     // Must be first: the guardian is a re-execution of this binary, and it
     // exits here before any application code (or a second guardian) runs.
+    #[cfg(target_os = "windows")]
     fuckDebug::protector::guardian_entry();
 
     #[cfg(debug_assertions)]
@@ -65,6 +66,7 @@ fn main() {
         b"Authenticated capability payload verified cleanly",
     );
 
+    #[allow(deprecated)]
     match protector.verify_secret(&ephemeral_secret, &commitment) {
         Ok(capability) => match capability.unseal_authenticated(&sealed) {
             Ok(plaintext) => {
@@ -113,10 +115,15 @@ fn main() {
     if score >= 100 {
         // Obfuscated so the verdict text never lands in `.rdata`; a static
         // analyst scanning the binary cannot read the failure message.
-        let msg = fuckDebug::dynamic_str!(
-            "[!] DATA INTEGRITY COMPROMISED - Execution poisoned by debugger"
-        );
-        println!("{}", String::from_utf8_lossy(&msg));
+        #[cfg(target_os = "windows")]
+        {
+            let msg = fuckDebug::dynamic_str!(
+                "[!] DATA INTEGRITY COMPROMISED - Execution poisoned by debugger"
+            );
+            println!("{}", String::from_utf8_lossy(&msg));
+        }
+        #[cfg(not(target_os = "windows"))]
+        println!("[!] DATA INTEGRITY COMPROMISED - Execution poisoned by debugger");
 
         #[cfg(all(debug_assertions, target_os = "windows"))]
         {
@@ -131,7 +138,12 @@ fn main() {
             }
         }
     } else {
-        let msg = fuckDebug::dynamic_str!("[+] Operational environment safe.");
-        println!("{}", String::from_utf8_lossy(&msg));
+        #[cfg(target_os = "windows")]
+        {
+            let msg = fuckDebug::dynamic_str!("[+] Operational environment safe.");
+            println!("{}", String::from_utf8_lossy(&msg));
+        }
+        #[cfg(not(target_os = "windows"))]
+        println!("[+] Operational environment safe.");
     }
 }

@@ -18,9 +18,9 @@ use crate::protector::global_state::{
     update_vm_key_with_result, with_integrity_lock, AddVectoredExceptionHandler, DetectionSeverity,
     CONTEXT, DIAGNOSTIC_MODE, EXCEPTION_POINTERS, EXCEPTION_RECORD, GLOBAL_ENCRYPTION_KEY,
     GLOBAL_INTEGRITY_HASH, GLOBAL_LAST_DECAY_TIME, GLOBAL_SIPHASH_V0, GLOBAL_SIPHASH_V1,
-    GLOBAL_SIPHASH_V2, GLOBAL_SIPHASH_V3, GLOBAL_STATE_INITIALIZED,
-    GLOBAL_VIRTUAL_MACHINE_KEY, LAST_VM_HEARTBEAT, PENDING_VEH_SUSPICION, POISON_SEED,
-    PRE_INIT_SUSPICION, SUSPICION_SHARDS, TRIGGERED_CHECKPOINTS,
+    GLOBAL_SIPHASH_V2, GLOBAL_SIPHASH_V3, GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY,
+    LAST_VM_HEARTBEAT, PENDING_VEH_SUSPICION, POISON_SEED, PRE_INIT_SUSPICION, SUSPICION_SHARDS,
+    TRIGGERED_CHECKPOINTS,
 };
 use crate::protector::pe_integrity::INTEGRITY_TOKEN;
 use crate::protector::seed_orchestrator::{get_base_seed, SeedOrchestrator};
@@ -40,7 +40,8 @@ use windows::Win32::System::Memory::{
     PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
 };
 
-static VEH_SUITE_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
+static VEH_SUITE_MUTEX: &'static std::sync::Mutex<()> =
+    crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 /// Complete RAII Global-State Isolation Guard for Enhanced VEH Bolero harnesses (acquired inside `.for_each`)
 struct VehGlobalStateGuard {

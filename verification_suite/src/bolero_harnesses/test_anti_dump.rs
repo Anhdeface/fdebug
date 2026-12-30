@@ -25,9 +25,9 @@ use crate::protector::global_state::{
     self, initialize_veh_protection, AddVectoredExceptionHandler, CONTEXT, DIAGNOSTIC_MODE,
     EXCEPTION_POINTERS, EXCEPTION_RECORD, GLOBAL_ENCRYPTION_KEY, GLOBAL_INTEGRITY_HASH,
     GLOBAL_LAST_DECAY_TIME, GLOBAL_SIPHASH_V0, GLOBAL_SIPHASH_V1, GLOBAL_SIPHASH_V2,
-    GLOBAL_SIPHASH_V3, GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY,
-    LAST_VM_HEARTBEAT, PENDING_VEH_SUSPICION, POISON_SEED, PRE_INIT_SUSPICION,
-    SUSPICION_SHARDS, TRIGGERED_CHECKPOINTS,
+    GLOBAL_SIPHASH_V3, GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY, LAST_VM_HEARTBEAT,
+    PENDING_VEH_SUSPICION, POISON_SEED, PRE_INIT_SUSPICION, SUSPICION_SHARDS,
+    TRIGGERED_CHECKPOINTS,
 };
 use crate::protector::pe_integrity::INTEGRITY_TOKEN;
 use crate::shims::enhanced_veh_shim::master_veh_handler;
@@ -36,7 +36,8 @@ use crate::verus_proofs::anti_dump_decoy_invariants::{
     exec_validate_dos_lfanew,
 };
 
-static ANTI_DUMP_SUITE_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
+static ANTI_DUMP_SUITE_MUTEX: &'static std::sync::Mutex<()> =
+    crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 /// RAII Global-State Isolation Guard for Anti-Dump Bolero harnesses (acquired inside `.for_each`)
 struct AntiDumpStateGuard {

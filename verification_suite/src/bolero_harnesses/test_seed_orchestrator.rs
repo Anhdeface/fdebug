@@ -15,7 +15,8 @@ use bolero::check;
 use std::sync::Mutex;
 use std::thread;
 
-static SEED_ORCH_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
+static SEED_ORCH_MUTEX: &'static std::sync::Mutex<()> =
+    crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 /// RAII Guard to serialize and restore `RECONSTRUCTED_SEED` to clean baseline across tests.
 struct SeedOrchestratorRestoreGuard {

@@ -162,12 +162,7 @@ fn prop_debug_port_status_is_degraded() {
 #[test]
 fn prop_guardian_debugged_is_distinct_from_target_debug_port() {
     let healthy = frame(2, 1_000, 1, STATUS_TARGET_ALIVE);
-    let traced = frame(
-        2,
-        1_000,
-        1,
-        STATUS_TARGET_ALIVE | STATUS_GUARDIAN_DEBUGGED,
-    );
+    let traced = frame(2, 1_000, 1, STATUS_TARGET_ALIVE | STATUS_GUARDIAN_DEBUGGED);
     let mut v = LeaseValidator::new(DEFAULT_MAX_AGE_100NS);
     assert_eq!(v.validate(healthy, 1_000), Ok(()));
     let mut v = LeaseValidator::new(DEFAULT_MAX_AGE_100NS);
@@ -253,7 +248,10 @@ fn prop_pause_between_frames_is_detected_by_cadence() {
 
     let first = frame(2, 10_000, 1, STATUS_TARGET_ALIVE);
     assert_eq!(
-        v.validate(decode_frame(&encode_frame(&first, &key()), &key()).unwrap(), 10_000),
+        v.validate(
+            decode_frame(&encode_frame(&first, &key()), &key()).unwrap(),
+            10_000
+        ),
         Ok(())
     );
 
@@ -279,7 +277,10 @@ fn prop_normal_cadence_is_accepted() {
         let tick = 10_000 + i * 2_000;
         let f = frame(2 + i * 2, tick, 1, STATUS_TARGET_ALIVE);
         assert_eq!(
-            v.validate(decode_frame(&encode_frame(&f, &key()), &key()).unwrap(), tick),
+            v.validate(
+                decode_frame(&encode_frame(&f, &key()), &key()).unwrap(),
+                tick
+            ),
             Ok(()),
             "frame {i} at normal cadence must be accepted"
         );
@@ -305,12 +306,18 @@ fn prop_max_gap_can_be_disabled() {
     let mut v = LeaseValidator::new(DEFAULT_MAX_AGE_100NS).with_max_gap(u64::MAX);
     let a = frame(2, 1_000, 1, STATUS_TARGET_ALIVE);
     assert_eq!(
-        v.validate(decode_frame(&encode_frame(&a, &key()), &key()).unwrap(), 1_000),
+        v.validate(
+            decode_frame(&encode_frame(&a, &key()), &key()).unwrap(),
+            1_000
+        ),
         Ok(())
     );
     let b = frame(4, 4_000_000, 1, STATUS_TARGET_ALIVE);
     assert_eq!(
-        v.validate(decode_frame(&encode_frame(&b, &key()), &key()).unwrap(), 4_000_000),
+        v.validate(
+            decode_frame(&encode_frame(&b, &key()), &key()).unwrap(),
+            4_000_000
+        ),
         Ok(())
     );
 }

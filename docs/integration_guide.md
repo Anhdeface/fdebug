@@ -1,6 +1,6 @@
 # fuckDebug Integration Guide
 
-Practical security engineering patterns, offline secret provisioning, environment/CI trade-offs, and testing rules for integrating `fuckDebug` (version 0.4.4) into Windows x86_64 applications.
+Practical security engineering patterns, offline secret provisioning, environment/CI trade-offs, and testing rules for integrating `fuckDebug` (version 0.4.5) into Windows x86_64 applications.
 
 ---
 
@@ -9,7 +9,7 @@ Practical security engineering patterns, offline secret provisioning, environmen
 ```toml
 # Cargo.toml
 [dependencies]
-fdebug = { package = "fuckDebug", version = "0.4.4" }
+fdebug = { package = "fuckDebug", version = "0.4.5" }
 ```
 
 - **Target Operating System**: Windows x86_64 (`x86_64-pc-windows-msvc` or `x86_64-pc-windows-gnu`), with portable compilation parity for `verification`, `environment`, and `Protector` secret verification on non-Windows targets.
@@ -111,7 +111,7 @@ pub fn unlock_feature(candidate_key: &[u8], strict_env: bool) -> Result<Vec<u8>,
 
 **Why this holds against static & dynamic attacks**:
 - `.rdata` contains only `expected_digest` (`"fdebug:verify:v1"`) and `(nonce, aad, ciphertext, tag)` (`"fdebug:seal:v1"`). Neither `secret` nor `capability_key` exists in the binary.
-- `verify_secret` hashes 100% of `.text` shards (`verify_all_shards_integrity()`), checks the digest inside encrypted `TinyVM`, and XORs `sha256(combined_mask)` branchlessly into `capability_key` when any tamper/wrong-key/poison condition occurs.
+- `verify_secret` enforces any configured `require_signer` Authenticode policy first on Windows (`Protector::new_with_policy(...).require_signer(thumbprint)`), hashes 100% of `.text` and read-only PE sections (`verify_all_shards_integrity()`), checks the digest inside encrypted `TinyVM`, and XORs `sha256(combined_mask)` branchlessly into `capability_key` when any tamper/wrong-key/poison condition occurs.
 - `capability.unseal_static(&APP_PAYLOAD)` checks the HMAC-SHA256 tag in constant time before decrypting, defeating single-byte branch patches.
 
 ---
@@ -237,7 +237,7 @@ Operational rules:
 - `working_key()` also fails on a cadence violation, not just age: a guardian paused by a debugger and resumed publishes a fresh frame, but the gap between frames exceeds `DEFAULT_MAX_GAP_100NS`. Tune with `LeaseValidator::with_max_gap` if your target machine has heavy scheduling contention.
 - Guarded mode sets the PEB `BeingDebugged` flag for the real guardian. `anti_debug` suppresses only the debug-port indicator, and only while `legit_guardian` matches both the guardian PID and its creation timestamp.
 - `working_key()` also fails when the guardian reports a problem with *itself*: `STATUS_GUARDIAN_DEBUGGED` (a debugger attached to the witness, or hardware breakpoints armed on it) or `STATUS_GUARDIAN_UNTRUSTED` (its own signature did not verify). These are distinct from `STATUS_DEBUG_PORT`, which describes the protected process and is deliberately not raised in Guarded mode.
-- Use `spawn_guarded_with_signer(thumbprint)` when you ship signed binaries. The guardian then verifies its own Authenticode signature each lease round, so a substituted guardian degrades the lease instead of silently witnessing. Leave it unset for unsigned development builds.
+- Use `Protector::require_signer(thumbprint)` (which `Protector::guard()` and `attach_guardian()` forward automatically to the spawned guardian via `GuardianSession::attach_with_signer`) or `GuardianLink::spawn_guarded_with_signer(thumbprint)` when you ship signed binaries. The guardian then verifies its own Authenticode signature each lease round, so a substituted guardian degrades the lease instead of silently witnessing. Leave it unset for unsigned development builds.
 
 ---
 

@@ -11,9 +11,8 @@ use std::sync::{Arc, Barrier, Mutex};
 use crate::protector::global_state::{
     self, DIAGNOSTIC_MODE, GLOBAL_ENCRYPTION_KEY, GLOBAL_INTEGRITY_HASH, GLOBAL_LAST_DECAY_TIME,
     GLOBAL_SIPHASH_V0, GLOBAL_SIPHASH_V1, GLOBAL_SIPHASH_V2, GLOBAL_SIPHASH_V3,
-    GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY, LAST_VM_HEARTBEAT,
-    PENDING_VEH_SUSPICION, POISON_SEED, PRE_INIT_SUSPICION, SUSPICION_SHARDS,
-    TRIGGERED_CHECKPOINTS,
+    GLOBAL_STATE_INITIALIZED, GLOBAL_VIRTUAL_MACHINE_KEY, LAST_VM_HEARTBEAT, PENDING_VEH_SUSPICION,
+    POISON_SEED, PRE_INIT_SUSPICION, SUSPICION_SHARDS, TRIGGERED_CHECKPOINTS,
 };
 use crate::shims::pe_integrity_shim::{
     adjust_text_bounds_with_anchor, evolve_token_match, evolve_token_mismatch,
@@ -26,7 +25,8 @@ use crate::verus_proofs::pe_integrity_math::{
     exec_splitmix64_core,
 };
 
-static PE_GUARD_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
+static PE_GUARD_MUTEX: &'static std::sync::Mutex<()> =
+    crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 /// Unified RAII Guard preserving and restoring INTEGRITY_TOKEN, POISON_SEED, and LAST_VM_HEARTBEAT.
 struct PeIntegrityStateGuard {

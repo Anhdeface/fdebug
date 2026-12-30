@@ -11,8 +11,8 @@
 //! After the fix subkeys are bound to non-public build/runtime witness material,
 //! so the forged subkey is rejected: GREEN.
 
-use bolero::check;
 use crate::suite_isolation;
+use bolero::check;
 use fuckDebug::protector::verification::{derive_domain_key, hmac_sha256};
 use fuckDebug::protector::{
     seal_with_secret, EnvironmentPolicy, Protector, SecretCommitment, StaticSealedPayload,

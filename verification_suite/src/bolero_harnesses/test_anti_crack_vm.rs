@@ -12,8 +12,8 @@
 //! so bypassing VM execution destroys derived subkeys while preserving
 //! compatibility with pre-sealed static payloads: GREEN.
 
-use bolero::check;
 use crate::suite_isolation;
+use bolero::check;
 use fuckDebug::protector::verification::{derive_domain_key, hmac_sha256};
 use fuckDebug::protector::{EnvironmentPolicy, Protector, SecretCommitment};
 

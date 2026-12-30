@@ -39,7 +39,8 @@ use crate::verus_proofs::anti_debug_invariants::{
     exec_latch_enc_key_poison, exec_release_dv_lock_if_owned, exec_rotate_dv_token,
 };
 
-static ANTI_DEBUG_SUITE_MUTEX: &'static std::sync::Mutex<()> = crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
+static ANTI_DEBUG_SUITE_MUTEX: &'static std::sync::Mutex<()> =
+    crate::bolero_harnesses::isolation::SUITE_STATE_MUTEX_REF;
 
 struct AntiDebugStateGuard {
     _lock: MutexGuard<'static, ()>,

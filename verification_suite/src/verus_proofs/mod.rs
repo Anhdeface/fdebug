@@ -20,6 +20,7 @@ use builtin_macros::*;
 
 pub mod anti_debug_invariants;
 pub mod anti_dump_decoy_invariants;
+pub mod audit_defect_invariants;
 pub mod global_state_invariants;
 pub mod pe_integrity_math;
 pub mod public_key_material_proofs;

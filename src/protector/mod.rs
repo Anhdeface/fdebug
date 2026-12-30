@@ -502,8 +502,17 @@ pub(crate) fn compute_runtime_token_from_state(score: u32, poison: u64) -> u64 {
     let expected_clean_poison = (base_seed as u64) ^ 0xCAFE_BABE_1337_BEEF;
     // The one-way latch has the final say: a rewritten POISON_SEED cannot make
     // this look clean again. See global_state::poison_state_is_clean.
-    let poison_clean =
-        (poison == 0 || poison == expected_clean_poison) && global_state::poison_state_is_clean();
+    let is_latch_clean = {
+        #[cfg(target_os = "windows")]
+        {
+            global_state::poison_state_is_clean()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            true
+        }
+    };
+    let poison_clean = (poison == 0 || poison == expected_clean_poison) && is_latch_clean;
     let clean_token = expected_clean_token_for_process();
     if score == 0 && poison_clean {
         clean_token
@@ -533,7 +542,7 @@ pub(crate) fn compute_runtime_token_from_state(score: u32, poison: u64) -> u64 {
 static STREAM_SECRET: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
 
 /// Returns the process-local secret mixed into every stream/seal key derivation.
-fn stream_secret() -> &'static [u8; 32] {
+pub(crate) fn stream_secret() -> &'static [u8; 32] {
     STREAM_SECRET.get_or_init(|| {
         static INIT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = INIT_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -658,6 +667,7 @@ impl Protector {
         ProtectionReport {
             policy: self.policy,
             environment: self.assess_environment(),
+            detection: self.get_detection_details(),
         }
     }
 
@@ -802,7 +812,16 @@ impl Protector {
         )
     }
 
+    #[deprecated(note = "use authorize; it applies the policy this Protector was built with")]
     pub fn verify_secret_with_env_gate(
+        &self,
+        candidate: &[u8],
+        commitment: &SecretCommitment,
+    ) -> Result<VerifiedCapability, VerificationError> {
+        self.authorize(candidate, commitment)
+    }
+
+    pub fn authorize(
         &self,
         candidate: &[u8],
         commitment: &SecretCommitment,
@@ -810,6 +829,7 @@ impl Protector {
         if self.policy.block_on_anomaly && self.assess_environment().any_anomaly() {
             return Err(VerificationError::EnvironmentBlocked);
         }
+        #[allow(deprecated)]
         self.verify_secret(candidate, commitment)
     }
 }
@@ -922,7 +942,11 @@ impl Protector {
         {
             return None;
         }
-        GuardianLink::spawn_guarded().or_else(GuardianLink::spawn)
+        match self.signer {
+            Some(tp) => GuardianLink::spawn_guarded_with_signer(tp)
+                .or_else(|| GuardianLink::spawn_with_signer(tp)),
+            None => GuardianLink::spawn_guarded().or_else(GuardianLink::spawn),
+        }
     }
 
     /// Starts a guardian and returns the session that owns it.
@@ -931,7 +955,7 @@ impl Protector {
     /// [`App::run`], which also calls `guardian_entry()` and owns the session
     /// for the duration of your code.
     pub fn guard(&self) -> GuardianSession {
-        GuardianSession::attach()
+        GuardianSession::attach_with_signer(self.signer)
     }
 
     /// Runs `body` under the strongest protection available, with the leased
@@ -1784,6 +1808,7 @@ macro_rules! setup_anti_debug {
 pub use setup_anti_debug;
 
 #[cfg(not(target_os = "windows"))] // Structs moved to global_state.rs
+#[derive(Debug, Clone, Copy)]
 pub struct DetectionDetails {
     pub is_debugged: bool,
     pub score: u32,

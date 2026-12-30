@@ -56,6 +56,7 @@ struct GlobalStateIsolationGuard {
     saved_poison: u64,
     saved_vm_key: u8,
     saved_init: bool,
+    saved_trip_latched: bool,
 }
 
 impl GlobalStateIsolationGuard {
@@ -64,6 +65,7 @@ impl GlobalStateIsolationGuard {
             saved_poison: POISON_SEED.load(Ordering::SeqCst),
             saved_vm_key: GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst),
             saved_init: global_state::GLOBAL_STATE_INITIALIZED.load(Ordering::SeqCst),
+            saved_trip_latched: global_state::is_poison_latched(),
         }
     }
 }
@@ -73,6 +75,7 @@ impl Drop for GlobalStateIsolationGuard {
         POISON_SEED.store(self.saved_poison, Ordering::SeqCst);
         GLOBAL_VIRTUAL_MACHINE_KEY.store(self.saved_vm_key, Ordering::SeqCst);
         global_state::GLOBAL_STATE_INITIALIZED.store(self.saved_init, Ordering::SeqCst);
+        global_state::set_trip_latch_for_tests(self.saved_trip_latched);
     }
 }
 

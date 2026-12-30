@@ -15,5 +15,8 @@ pub mod shims;
 // 3. Verus formal proof specifications and deductive models
 pub mod verus_proofs;
 
-// 4. Bolero property-based and fuzz testing harnesses
+// 4. Shared global-state isolation guard for property harnesses
+pub mod isolation;
+
+// 5. Bolero property-based and fuzz testing harnesses
 pub mod bolero_harnesses;

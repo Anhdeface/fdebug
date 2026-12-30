@@ -538,6 +538,7 @@ impl DetectionVector {
     fn set_debugged(&mut self) {
         // Critical threat level reached: execute silent corruption strategy.
         // We corrupt the encryption and VM keys to cause logic errors later in execution.
+        crate::protector::global_state::arm_trip_latch_external();
 
         // Silent corruption: Change encryption key when debugger is detected
         GLOBAL_ENCRYPTION_KEY.store(0xFF, Ordering::SeqCst); // Corrupted key
@@ -835,12 +836,35 @@ pub fn checkpoint_memory_integrity() -> bool {
 
     // Execute the bytecode in the VM with a context key
     let context_key = get_cpu_entropy() as u64; // Use entropy as context key
-    let vm_result = vm_execute(&memory_check_bytecode, encryption_key, context_key);
+    let mut vm_result = vm_execute(&memory_check_bytecode, encryption_key, context_key);
+
+    // If the environment is already poisoned, `vm_execute` traps to 0 by design.
+    // Re-read PEB.BeingDebugged + PEB.NtGlobalFlag directly so repeated checkpoint
+    // calls still detect an attached debugger and non-involutorily latch the VM key.
+    if vm_result == 0 && crate::protector::tiny_vm::is_environment_poisoned() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let peb: *const u8;
+            let being_debugged: u8;
+            let nt_global_flag: u32;
+            std::arch::asm!(
+                "mov {peb}, gs:[0x60]",
+                "mov {out_dbg}, byte ptr [{peb} + 0x02]",
+                "mov {out_flg:e}, dword ptr [{peb} + 0xBC]",
+                peb = out(reg) peb,
+                out_dbg = out(reg_byte) being_debugged,
+                out_flg = out(reg) nt_global_flag,
+                options(nostack, preserves_flags)
+            );
+            vm_result = (being_debugged as u64).wrapping_add(nt_global_flag as u64);
+        }
+    }
 
     // THE KILLER FEATURE: Use VM result directly as key modifier
     // If there's a debugger, vm_result will be non-zero, atomically corrupting the key
     if vm_result != 0 {
         update_vm_key_with_result(vm_result);
+        crate::protector::global_state::latch_vm_key_poison();
     }
 
     // Enhanced interpretation of the result to reduce false positives
@@ -1664,9 +1688,13 @@ fn derive_antidebug_stream_key() -> [u8; 32] {
     let cur_poison = POISON_SEED.load(Ordering::SeqCst);
     let poison_clean = crate::protector::global_state::poison_state_is_clean();
 
-    let state_bytes = [enc_base, vm_base, u8::from(poison_clean)];
+    let mut state_material = [0u8; 3 + 32];
+    state_material[0] = enc_base;
+    state_material[1] = vm_base;
+    state_material[2] = u8::from(poison_clean);
+    state_material[3..35].copy_from_slice(crate::protector::stream_secret());
     let base_hmac =
-        crate::protector::verification::hmac_sha256(&state_bytes, &base_seed.to_le_bytes());
+        crate::protector::verification::hmac_sha256(&state_material, &base_seed.to_le_bytes());
     let mut msg = Vec::with_capacity(38);
     msg.extend_from_slice(b"fdebug:antidebug-stream-key:v1");
     if !poison_clean {
@@ -2672,6 +2700,7 @@ pub unsafe fn handle_debug_exception(exception_info: *mut EXCEPTION_POINTERS) ->
 
     // Detect Software Breakpoint (INT3)
     if code == EXCEPTION_BREAKPOINT {
+        crate::protector::global_state::arm_trip_latch_external();
         latch_encryption_key_poison();
         try_add_suspicion(DetectionSeverity::High);
         return true;
@@ -2710,6 +2739,7 @@ pub unsafe fn handle_debug_exception(exception_info: *mut EXCEPTION_POINTERS) ->
 
         if dr_active || is_tf {
             // Poison and sanitize context registers BEFORE suspicion accounting
+            crate::protector::global_state::arm_trip_latch_external();
             POISON_SEED.store(0xDEADC0DEBADC0DE, Ordering::SeqCst);
 
             // Clear DRx registers (including all DR7 enable, GD, and R/W+LEN bits) to detach

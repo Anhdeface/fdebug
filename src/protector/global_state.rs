@@ -1691,6 +1691,40 @@ pub fn update_vm_key_with_result(vm_result: u64) {
     }
 }
 
+/// Arm the one-way trip latch from sibling protector modules (including `verification_suite` shims).
+#[doc(hidden)]
+#[inline(always)]
+pub fn arm_trip_latch_external() {
+    arm_trip_latch();
+}
+
+/// Non-involutorily latches `GLOBAL_VIRTUAL_MACHINE_KEY` with MSB set and arms
+/// the one-way trip latch so repeated calls can never return the key to `0x42`.
+pub(crate) fn latch_vm_key_poison() {
+    arm_trip_latch();
+    let entropy = anchor_seed();
+    let mut cur_vm = GLOBAL_VIRTUAL_MACHINE_KEY.load(Ordering::SeqCst);
+    loop {
+        let latched = cur_vm | 0x80;
+        let mut mixed = latched.wrapping_mul(37) ^ (((entropy >> 8) & 0xFF) as u8 | 1) | 0x80;
+        if mixed == cur_vm || mixed == 0x42 {
+            mixed = (mixed ^ 0x01) | 0x80;
+            if mixed == cur_vm || mixed == 0x42 {
+                mixed = (mixed ^ 0x03) | 0x80;
+            }
+        }
+        match GLOBAL_VIRTUAL_MACHINE_KEY.compare_exchange_weak(
+            cur_vm,
+            mixed,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur_vm = actual,
+        }
+    }
+}
+
 /// Poison GLOBAL_ENCRYPTION_KEY and POISON_SEED on dump attempt detection
 /// using non-involutory, non-stuttering MSB-latched CAS transitions.
 pub fn poison_encryption_on_dump_attempt() {

@@ -395,23 +395,27 @@ pub unsafe extern "system" fn master_veh_handler(exception_info: *mut EXCEPTION_
     let exc_code = record.ExceptionCode;
 
     // Guard page violations (0x80000001) from decoy honeytraps must NOT be dropped by Phase 1!
+    // Non-decoy guard page faults (e.g., OS thread stack growth / foreign DLL guard pages)
+    // must pass straight through to the OS before Phase 2 stack validation.
     let is_guard_page = exc_code == 0x80000001;
 
-    if !is_guard_page {
-        if let Some((rva, size)) = get_full_text_section_bounds(base_addr) {
-            let Some(start) = (base_addr as u64).checked_add(rva as u64) else {
-                return EXCEPTION_CONTINUE_SEARCH;
-            };
-            if evaluate_veh_phase1(exc_addr, rip, start, size as u64, exc_code)
-                == EXCEPTION_CONTINUE_SEARCH
-            {
-                // Exception from outside .text -> External code/hooks/system
-                return EXCEPTION_CONTINUE_SEARCH;
-            }
-        } else {
-            // Validation data not ready, fail open to avoid crashing legitimate early exceptions
+    if is_guard_page {
+        if !crate::protector::anti_dump::is_decoy_guard_page_fault(exception_info) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+    } else if let Some((rva, size)) = get_full_text_section_bounds(base_addr) {
+        let Some(start) = (base_addr as u64).checked_add(rva as u64) else {
+            return EXCEPTION_CONTINUE_SEARCH;
+        };
+        if evaluate_veh_phase1(exc_addr, rip, start, size as u64, exc_code)
+            == EXCEPTION_CONTINUE_SEARCH
+        {
+            // Exception from outside .text -> External code/hooks/system
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    } else {
+        // Validation data not ready, fail open to avoid crashing legitimate early exceptions
+        return EXCEPTION_CONTINUE_SEARCH;
     }
 
     // ========================================================================
