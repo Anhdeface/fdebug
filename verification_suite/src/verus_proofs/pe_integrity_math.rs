@@ -41,7 +41,16 @@ verus! {
             mismatch_mul().wrapping_mul(mismatch_mul_inv()) == 1u64,
             mismatch_mul_inv().wrapping_mul(mismatch_mul()) == 1u64,
     {
-        assert_bitvector_by({});
+        assert(
+            sm_c1().wrapping_mul(sm_c1_inv()) == 1u64
+                && sm_c1_inv().wrapping_mul(sm_c1()) == 1u64
+                && sm_c2().wrapping_mul(sm_c2_inv()) == 1u64
+                && sm_c2_inv().wrapping_mul(sm_c2()) == 1u64
+                && sm_c3().wrapping_mul(sm_c3_inv()) == 1u64
+                && sm_c3_inv().wrapping_mul(sm_c3()) == 1u64
+                && mismatch_mul().wrapping_mul(mismatch_mul_inv()) == 1u64
+                && mismatch_mul_inv().wrapping_mul(mismatch_mul()) == 1u64
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -78,12 +87,99 @@ verus! {
     }
 
     /// Theorem: SplitMix64 match core is a two-sided bijection on Z_{2^64}.
+    proof fn lemma_sm_xorshift31_inv(x: u64)
+        ensures
+            ((x ^ (x >> 31u64)) ^ ((x ^ (x >> 31u64)) >> 31u64) ^ ((x ^ (x >> 31u64)) >> 62u64)) == x,
+            ((x ^ (x >> 31u64) ^ (x >> 62u64)) ^ ((x ^ (x >> 31u64) ^ (x >> 62u64)) >> 31u64)) == x,
+    {
+        assert(
+            ((x ^ (x >> 31u64)) ^ ((x ^ (x >> 31u64)) >> 31u64) ^ ((x ^ (x >> 31u64)) >> 62u64)) == x
+                && ((x ^ (x >> 31u64) ^ (x >> 62u64)) ^ ((x ^ (x >> 31u64) ^ (x >> 62u64)) >> 31u64)) == x
+        ) by (bit_vector);
+    }
+
+    proof fn lemma_sm_xorshift27_inv(x: u64)
+        ensures
+            ((x ^ (x >> 27u64)) ^ ((x ^ (x >> 27u64)) >> 27u64) ^ ((x ^ (x >> 27u64)) >> 54u64)) == x,
+            ((x ^ (x >> 27u64) ^ (x >> 54u64)) ^ ((x ^ (x >> 27u64) ^ (x >> 54u64)) >> 27u64)) == x,
+    {
+        assert(
+            ((x ^ (x >> 27u64)) ^ ((x ^ (x >> 27u64)) >> 27u64) ^ ((x ^ (x >> 27u64)) >> 54u64)) == x
+                && ((x ^ (x >> 27u64) ^ (x >> 54u64)) ^ ((x ^ (x >> 27u64) ^ (x >> 54u64)) >> 27u64)) == x
+        ) by (bit_vector);
+    }
+
+    proof fn lemma_sm_xorshift30_inv(x: u64)
+        ensures
+            ((x ^ (x >> 30u64)) ^ ((x ^ (x >> 30u64)) >> 30u64) ^ ((x ^ (x >> 30u64)) >> 60u64)) == x,
+            ((x ^ (x >> 30u64) ^ (x >> 60u64)) ^ ((x ^ (x >> 30u64) ^ (x >> 60u64)) >> 30u64)) == x,
+    {
+        assert(
+            ((x ^ (x >> 30u64)) ^ ((x ^ (x >> 30u64)) >> 30u64) ^ ((x ^ (x >> 30u64)) >> 60u64)) == x
+                && ((x ^ (x >> 30u64) ^ (x >> 60u64)) ^ ((x ^ (x >> 30u64) ^ (x >> 60u64)) >> 30u64)) == x
+        ) by (bit_vector);
+    }
+
+    proof fn lemma_sm_mul_inv(x: u64, c: u64, cinv: u64)
+        requires c.wrapping_mul(cinv) == 1u64
+        ensures
+            x.wrapping_mul(c).wrapping_mul(cinv) == x,
+            x.wrapping_mul(cinv).wrapping_mul(c) == x,
+    {
+        assert(
+            c.wrapping_mul(cinv) == 1u64
+                ==> (x.wrapping_mul(c).wrapping_mul(cinv) == x
+                    && x.wrapping_mul(cinv).wrapping_mul(c) == x)
+        ) by (bit_vector);
+    }
+
+    proof fn lemma_sm_rot13_inv(x: u64)
+        ensures
+            spec_rotr64_13(spec_rotl64_13(x)) == x,
+            spec_rotl64_13(spec_rotr64_13(x)) == x,
+    {
+        assert(
+            spec_rotr64_13(spec_rotl64_13(x)) == x
+                && spec_rotl64_13(spec_rotr64_13(x)) == x
+        ) by (bit_vector);
+    }
+
     pub proof fn theorem_splitmix64_core_invertible(token: u64, current_hash: u32)
         ensures
             spec_inv_splitmix64_core(spec_splitmix64_core(token, current_hash), current_hash) == token,
             spec_splitmix64_core(spec_inv_splitmix64_core(token, current_hash), current_hash) == token,
     {
-        assert_bitvector_by({});
+        lemma_splitmix64_constants_inverses();
+        // Forward -> inverse
+        let y0 = spec_rotl64_13(token) ^ (current_hash as u64);
+        let m1 = y0.wrapping_mul(sm_c1());
+        let y1 = m1 ^ (m1 >> 30u64);
+        let m2 = y1.wrapping_mul(sm_c2());
+        let y2 = m2 ^ (m2 >> 27u64);
+        let m3 = y2.wrapping_mul(sm_c3());
+        lemma_sm_xorshift31_inv(m3);
+        lemma_sm_mul_inv(y2, sm_c3(), sm_c3_inv());
+        lemma_sm_xorshift27_inv(m2);
+        lemma_sm_mul_inv(y1, sm_c2(), sm_c2_inv());
+        lemma_sm_xorshift30_inv(m1);
+        lemma_sm_mul_inv(y0, sm_c1(), sm_c1_inv());
+        assert(((spec_rotl64_13(token) ^ (current_hash as u64)) ^ (current_hash as u64)) == spec_rotl64_13(token)) by (bit_vector);
+        lemma_sm_rot13_inv(token);
+        // Inverse -> forward
+        let im3 = token ^ (token >> 31u64) ^ (token >> 62u64);
+        let iy2 = im3.wrapping_mul(sm_c3_inv());
+        let im2 = iy2 ^ (iy2 >> 27u64) ^ (iy2 >> 54u64);
+        let iy1 = im2.wrapping_mul(sm_c2_inv());
+        let im1 = iy1 ^ (iy1 >> 30u64) ^ (iy1 >> 60u64);
+        let iy0 = im1.wrapping_mul(sm_c1_inv());
+        lemma_sm_rot13_inv(iy0 ^ (current_hash as u64));
+        assert(((iy0 ^ (current_hash as u64)) ^ (current_hash as u64)) == iy0) by (bit_vector);
+        lemma_sm_mul_inv(im1, sm_c1(), sm_c1_inv());
+        lemma_sm_xorshift30_inv(iy1);
+        lemma_sm_mul_inv(im2, sm_c2(), sm_c2_inv());
+        lemma_sm_xorshift27_inv(iy2);
+        lemma_sm_mul_inv(im3, sm_c3(), sm_c3_inv());
+        lemma_sm_xorshift31_inv(token);
     }
 
     /// Theorem: SplitMix64 match core is injective in `token` for any fixed hash.
@@ -91,7 +187,8 @@ verus! {
         requires t1 != t2
         ensures spec_splitmix64_core(t1, current_hash) != spec_splitmix64_core(t2, current_hash)
     {
-        assert_bitvector_by({});
+        theorem_splitmix64_core_invertible(t1, current_hash);
+        theorem_splitmix64_core_invertible(t2, current_hash);
     }
 
     /// Theorem: SplitMix64 match core is injective in `current_hash` for any fixed token.
@@ -99,7 +196,34 @@ verus! {
         requires h1 != h2
         ensures spec_splitmix64_core(token, h1) != spec_splitmix64_core(token, h2)
     {
-        assert_bitvector_by({});
+        assert(
+            h1 != h2 ==> (spec_rotl64_13(token) ^ (h1 as u64)) != (spec_rotl64_13(token) ^ (h2 as u64))
+        ) by (bit_vector);
+        let y0_1 = spec_rotl64_13(token) ^ (h1 as u64);
+        let y0_2 = spec_rotl64_13(token) ^ (h2 as u64);
+        lemma_splitmix64_constants_inverses();
+        lemma_sm_mul_inv(y0_1, sm_c1(), sm_c1_inv());
+        lemma_sm_mul_inv(y0_2, sm_c1(), sm_c1_inv());
+        let m1_1 = y0_1.wrapping_mul(sm_c1());
+        let m1_2 = y0_2.wrapping_mul(sm_c1());
+        lemma_sm_xorshift30_inv(m1_1);
+        lemma_sm_xorshift30_inv(m1_2);
+        let y1_1 = m1_1 ^ (m1_1 >> 30u64);
+        let y1_2 = m1_2 ^ (m1_2 >> 30u64);
+        lemma_sm_mul_inv(y1_1, sm_c2(), sm_c2_inv());
+        lemma_sm_mul_inv(y1_2, sm_c2(), sm_c2_inv());
+        let m2_1 = y1_1.wrapping_mul(sm_c2());
+        let m2_2 = y1_2.wrapping_mul(sm_c2());
+        lemma_sm_xorshift27_inv(m2_1);
+        lemma_sm_xorshift27_inv(m2_2);
+        let y2_1 = m2_1 ^ (m2_1 >> 27u64);
+        let y2_2 = m2_2 ^ (m2_2 >> 27u64);
+        lemma_sm_mul_inv(y2_1, sm_c3(), sm_c3_inv());
+        lemma_sm_mul_inv(y2_2, sm_c3(), sm_c3_inv());
+        let m3_1 = y2_1.wrapping_mul(sm_c3());
+        let m3_2 = y2_2.wrapping_mul(sm_c3());
+        lemma_sm_xorshift31_inv(m3_1);
+        lemma_sm_xorshift31_inv(m3_2);
     }
 
     /// Theorem: Trapdoor escape guarantees `evolve_token_match` never outputs 0 or DEAD_TOKEN.
@@ -108,7 +232,10 @@ verus! {
             spec_evolve_match(token, current_hash) != 0u64,
             spec_evolve_match(token, current_hash) != dead_token(),
     {
-        assert_bitvector_by({});
+        assert(
+            spec_evolve_match(token, current_hash) != 0u64
+                && spec_evolve_match(token, current_hash) != dead_token()
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -141,7 +268,21 @@ verus! {
             spec_inv_evolve_mismatch_core(spec_evolve_mismatch_core(token)) == token,
             spec_evolve_mismatch_core(spec_inv_evolve_mismatch_core(token)) == token,
     {
-        assert_bitvector_by({});
+        lemma_splitmix64_constants_inverses();
+        let x = spec_rotl64_13(token ^ mismatch_xor());
+        let p = x.wrapping_mul(mismatch_mul());
+        assert(p.wrapping_add(1u64).wrapping_sub(1u64) == p) by (bit_vector);
+        lemma_sm_mul_inv(x, mismatch_mul(), mismatch_mul_inv());
+        lemma_sm_rot13_inv(token ^ mismatch_xor());
+        assert(((token ^ mismatch_xor()) ^ mismatch_xor()) == token) by (bit_vector);
+
+        let unadd = token.wrapping_sub(1u64);
+        let unmul = unadd.wrapping_mul(mismatch_mul_inv());
+        let rx = spec_rotr64_13(unmul) ^ mismatch_xor();
+        assert((((spec_rotr64_13(token.wrapping_sub(1u64).wrapping_mul(mismatch_mul_inv())) ^ mismatch_xor()) ^ mismatch_xor()) == spec_rotr64_13(token.wrapping_sub(1u64).wrapping_mul(mismatch_mul_inv())))) by (bit_vector);
+        lemma_sm_rot13_inv(unmul);
+        lemma_sm_mul_inv(unadd, mismatch_mul(), mismatch_mul_inv());
+        assert(token.wrapping_sub(1u64).wrapping_add(1u64) == token) by (bit_vector);
     }
 
     /// Theorem: Mismatch core is strictly injective on u64.
@@ -149,7 +290,8 @@ verus! {
         requires t1 != t2
         ensures spec_evolve_mismatch_core(t1) != spec_evolve_mismatch_core(t2)
     {
-        assert_bitvector_by({});
+        theorem_mismatch_core_invertible(t1);
+        theorem_mismatch_core_invertible(t2);
     }
 
     /// Theorem: Trapdoor escape guarantees `evolve_token_mismatch` never outputs 0 or DEAD_TOKEN.
@@ -158,7 +300,10 @@ verus! {
             spec_evolve_mismatch(token) != 0u64,
             spec_evolve_mismatch(token) != dead_token(),
     {
-        assert_bitvector_by({});
+        assert(
+            spec_evolve_mismatch(token) != 0u64
+                && spec_evolve_mismatch(token) != dead_token()
+        ) by (bit_vector);
     }
 
     /// Theorem: Non-fixed-point and non-involution on canonical golden/clean tokens (1..3 steps).
@@ -174,7 +319,17 @@ verus! {
             spec_evolve_mismatch(0xDEADBEEFCAFEBABEu64) != 0xDEADBEEFCAFEBABEu64,
             spec_evolve_mismatch(spec_evolve_mismatch(0xDEADBEEFCAFEBABEu64)) != 0xDEADBEEFCAFEBABEu64,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_evolve_mismatch(canonical_clean_token()) != canonical_clean_token()
+                && spec_evolve_mismatch(spec_evolve_mismatch(canonical_clean_token())) != canonical_clean_token()
+                && spec_evolve_mismatch(spec_evolve_mismatch(spec_evolve_mismatch(canonical_clean_token()))) != canonical_clean_token()
+                && spec_evolve_mismatch(0u64) != 0u64
+                && spec_evolve_mismatch(spec_evolve_mismatch(0u64)) != 0u64
+                && spec_evolve_mismatch(dead_token()) != dead_token()
+                && spec_evolve_mismatch(spec_evolve_mismatch(dead_token())) != dead_token()
+                && spec_evolve_mismatch(0xDEADBEEFCAFEBABEu64) != 0xDEADBEEFCAFEBABEu64
+                && spec_evolve_mismatch(spec_evolve_mismatch(0xDEADBEEFCAFEBABEu64)) != 0xDEADBEEFCAFEBABEu64
+        ) by (bit_vector);
     }
 
     // ========================================================================

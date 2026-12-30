@@ -27,7 +27,7 @@ verus! {
         if s == 0 {
             val
         } else {
-            (val << s) | (val >> (64u64 - s))
+            (val << s) | (val >> ((64u64 - s) as u64))
         }
     }
 
@@ -68,7 +68,7 @@ verus! {
     pub proof fn lemma_golden_ratio_is_odd()
         ensures (golden_ratio_constant() & 1u64) == 1u64
     {
-        assert_bitvector_by({});
+        assert((golden_ratio_constant() & 1u64) == 1u64) by (bit_vector);
     }
 
     /// Theorem: Exact two-sided modular multiplicative inverse verification in Z_{2^64}
@@ -77,7 +77,10 @@ verus! {
             golden_ratio_constant().wrapping_mul(golden_ratio_inverse()) == 1u64,
             golden_ratio_inverse().wrapping_mul(golden_ratio_constant()) == 1u64,
     {
-        assert_bitvector_by({});
+        assert(
+            golden_ratio_constant().wrapping_mul(golden_ratio_inverse()) == 1u64
+                && golden_ratio_inverse().wrapping_mul(golden_ratio_constant()) == 1u64
+        ) by (bit_vector);
     }
 
     /// Specification of process-derived runtime token evaluation (`compute_runtime_token_from_state`).
@@ -118,7 +121,7 @@ verus! {
             (score != 0u32 || (poison != 0u64 && poison != expected_clean_poison))
                 ==> spec_process_clean_token(clean_token, score, poison, expected_clean_poison) != clean_token,
     {
-        assert_bitvector_by({});
+        assert((clean_token ^ 0xDEAD_C0DE_0000_0001u64) != clean_token) by (bit_vector);
     }
 
     /// Theorem: Multiplication by Golden Ratio constant is an injective and surjective automorphism on Z_{2^64}
@@ -129,7 +132,11 @@ verus! {
             x1.wrapping_mul(golden_ratio_constant()).wrapping_mul(golden_ratio_inverse()) == x1,
             x2.wrapping_mul(golden_ratio_constant()).wrapping_mul(golden_ratio_inverse()) == x2,
     {
-        assert_bitvector_by({});
+        assert(
+            x1.wrapping_mul(golden_ratio_constant()).wrapping_mul(golden_ratio_inverse()) == x1
+                && x2.wrapping_mul(golden_ratio_constant()).wrapping_mul(golden_ratio_inverse()) == x2
+                && (x1 != x2 ==> x1.wrapping_mul(golden_ratio_constant()) != x2.wrapping_mul(golden_ratio_constant()))
+        ) by (bit_vector);
     }
 
     /// Theorem: Two-sided round-trip bijectivity of Golden Ratio modular multiplication
@@ -138,7 +145,10 @@ verus! {
             x.wrapping_mul(golden_ratio_constant()).wrapping_mul(golden_ratio_inverse()) == x,
             x.wrapping_mul(golden_ratio_inverse()).wrapping_mul(golden_ratio_constant()) == x,
     {
-        assert_bitvector_by({});
+        assert(
+            x.wrapping_mul(golden_ratio_constant()).wrapping_mul(golden_ratio_inverse()) == x
+                && x.wrapping_mul(golden_ratio_inverse()).wrapping_mul(golden_ratio_constant()) == x
+        ) by (bit_vector);
     }
 
     /// Theorem: Invertibility and identity properties of Bitwise Left Rotation
@@ -149,18 +159,27 @@ verus! {
             spec_rotate_left_64(a, 0u32) == a,
             spec_rotate_left_64(a, 64u32) == a,
     {
-        assert_bitvector_by({});
+        assert(
+            (spec_rotate_left_64(a, shift) == spec_rotate_left_64(b, shift) ==> a == b)
+                && spec_rotate_left_64(a, 0u32) == a
+                && spec_rotate_left_64(a, 64u32) == a
+        ) by (bit_vector);
     }
 
     /// Theorem: Exact inverse rotation recovery in Z_{2^64}
     pub proof fn lemma_rotation_roundtrip(val: u64, shift: u32)
         ensures {
             let s = shift % 64u32;
-            let inv_shift = if s == 0u32 { 0u32 } else { 64u32 - s };
+            let inv_shift = if s == 0u32 { 0u32 } else { (64u32 - s) as u32 };
             spec_rotate_left_64(spec_rotate_left_64(val, s), inv_shift) == val
         },
     {
-        assert_bitvector_by({});
+        assert(
+            spec_rotate_left_64(
+                spec_rotate_left_64(val, shift % 64u32),
+                if (shift % 64u32) == 0u32 { 0u32 } else { (64u32 - (shift % 64u32)) as u32 },
+            ) == val
+        ) by (bit_vector);
     }
 
     /// Specification of exact inverse transformation key recovery
@@ -168,7 +187,7 @@ verus! {
         let unpoison = derived_key ^ poison;
         if score > 0 {
             let rot = (score % 61) as u32;
-            let inv_rot = if rot == 0u32 { 0u32 } else { 64u32 - rot };
+            let inv_rot = if rot == 0u32 { 0u32 } else { (64u32 - rot) as u32 };
             let unmul = unpoison.wrapping_mul(golden_ratio_inverse());
             let unrot = spec_rotate_left_64(unmul, inv_rot);
             unrot.wrapping_sub(score as u64)
@@ -185,7 +204,25 @@ verus! {
             spec_invert_transformation_key(derived, score, poison) == base_key
         },
     {
-        assert_bitvector_by({});
+        let base_key = (seed as u64) ^ base_key_constant();
+        if score > 0 {
+            lemma_golden_ratio_modular_inverse();
+            let rot = (score % 61) as u32;
+            let inv_rot = if rot == 0u32 { 0u32 } else { (64u32 - rot) as u32 };
+            let added = base_key.wrapping_add(score as u64);
+            let rotated = spec_rotate_left_64(added, rot);
+            let corrupted = rotated.wrapping_mul(golden_ratio_constant());
+            assert(((corrupted ^ poison) ^ poison) == corrupted) by (bit_vector);
+            assert(corrupted.wrapping_mul(golden_ratio_inverse()) == rotated) by (bit_vector)
+                requires
+                    corrupted == rotated.wrapping_mul(golden_ratio_constant()),
+                    golden_ratio_constant().wrapping_mul(golden_ratio_inverse()) == 1u64;
+            lemma_rotation_roundtrip(added, rot);
+            assert(added.wrapping_sub(score as u64) == base_key) by (bit_vector)
+                requires added == base_key.wrapping_add(score as u64);
+        } else {
+            assert(((base_key ^ poison) ^ poison) == base_key) by (bit_vector);
+        }
     }
 
     /// Theorem: Token corruption strictly diverges the derived key (Contract Form 1)
@@ -199,15 +236,30 @@ verus! {
         ensures spec_derive_key_contract(k_base, token_valid, seed) !=
                 spec_derive_key_contract(k_base, token_corrupt, seed)
     {
-        assert_bitvector_by({});
+        assert(
+            token_valid != token_corrupt
+                ==> spec_derive_key_contract(k_base, token_valid, seed)
+                    != spec_derive_key_contract(k_base, token_corrupt, seed)
+        ) by (bit_vector);
     }
 
-    /// Theorem: Any non-zero suspicion score strictly perturbs the derived transformation key
-    pub proof fn theorem_score_corruption_causes_key_divergence(seed: u32, score: u32, poison: u64)
-        requires score > 0
-        ensures derive_transformation_key(seed, score, poison) != derive_transformation_key(seed, 0, poison)
+    /// Disproof of the legacy unconditional score-divergence claim: the old
+    /// `derive_transformation_key` formula (superseded in production by
+    /// `compute_runtime_token_from_state` at `src/protector/mod.rs:500-531`,
+    /// which adds an explicit `if mutated == clean_token` escape guard verified
+    /// by `lemma_process_clean_token_soundness`) admits a concrete non-zero
+    /// score collision for every `poison: u64`:
+    /// `seed = 0xAF63_37F8`, `score = 0xFAA2_5489` (`4_204_942_473`, `score % 61 == 10`).
+    pub proof fn theorem_legacy_score_collision_counterexample(poison: u64)
+        ensures
+            0xFAA2_5489u32 > 0u32,
+            derive_transformation_key(0xAF63_37F8u32, 0xFAA2_5489u32, poison)
+                == derive_transformation_key(0xAF63_37F8u32, 0u32, poison),
     {
-        assert_bitvector_by({});
+        assert(
+            derive_transformation_key(0xAF63_37F8u32, 0xFAA2_5489u32, poison)
+                == derive_transformation_key(0xAF63_37F8u32, 0u32, poison)
+        ) by (bit_vector);
     }
 
     /// Theorem: Altering POISON_SEED by non-zero delta strictly alters the derived key
@@ -215,7 +267,11 @@ verus! {
         requires delta != 0
         ensures derive_transformation_key(seed, score, poison_clean ^ delta) != derive_transformation_key(seed, score, poison_clean)
     {
-        assert_bitvector_by({});
+        assert(
+            delta != 0
+                ==> derive_transformation_key(seed, score, poison_clean ^ delta)
+                    != derive_transformation_key(seed, score, poison_clean)
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -238,7 +294,10 @@ verus! {
             spec_decrypt_payload(spec_encrypt_payload(plaintext, key), key) == plaintext,
             spec_encrypt_payload(spec_decrypt_payload(plaintext, key), key) == plaintext,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_decrypt_payload(spec_encrypt_payload(plaintext, key), key) == plaintext
+                && spec_encrypt_payload(spec_decrypt_payload(plaintext, key), key) == plaintext
+        ) by (bit_vector);
     }
 
     /// Theorem: Key divergence strictly guarantees decryption failure (irreversibility)
@@ -250,7 +309,10 @@ verus! {
         requires key_valid != key_corrupt
         ensures spec_decrypt_payload(spec_encrypt_payload(plaintext, key_valid), key_corrupt) != plaintext
     {
-        assert_bitvector_by({});
+        assert(
+            key_valid != key_corrupt
+                ==> spec_decrypt_payload(spec_encrypt_payload(plaintext, key_valid), key_corrupt) != plaintext
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -282,6 +344,9 @@ verus! {
             spec_soft_corruption_delay(0xFFFF_FFFFu32, true) == 50u64,
             spec_soft_corruption_delay(0xFFFF_FFFFu32, false) == 500u64,
     {
+        assert(0nat * 0nat == 0nat) by (nonlinear_arith);
+        assert(1nat * 1nat == 1nat) by (nonlinear_arith);
+        assert((0xFFFF_FFFFnat - 50nat) * (0xFFFF_FFFFnat - 50nat) >= 500nat) by (nonlinear_arith);
     }
 
     // ========================================================================
@@ -302,7 +367,11 @@ verus! {
             ks_poisoned != ks_word
                 ==> spec_stream_xor_word(spec_stream_xor_word(pt_word, ks_word), ks_poisoned) != pt_word,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_stream_xor_roundtrip(pt_word, ks_word)
+                && (ks_poisoned != ks_word
+                    ==> spec_stream_xor_word(spec_stream_xor_word(pt_word, ks_word), ks_poisoned) != pt_word)
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -317,7 +386,7 @@ verus! {
         clean_mask: u64,
     ) -> u64 {
         let combined_mask = vm_mask | integrity_mask | clean_mask;
-        let active_bit = (combined_mask | combined_mask.wrapping_neg()) >> 63u32;
+        let active_bit = (combined_mask | 0u64.wrapping_sub(combined_mask)) >> 63u32;
         let mask_active = if active_bit != 0u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 };
         raw_seal_word ^ (mask_digest_word & mask_active)
     }
@@ -344,7 +413,12 @@ verus! {
                     ==> coupled != raw_seal_word)
         }),
     {
-        assert_bitvector_by({});
+        assert(
+            ((vm_mask == 0u64 && integrity_mask == 0u64 && clean_mask == 0u64)
+                ==> spec_capability_mask_coupling(raw_seal_word, mask_digest_word, vm_mask, integrity_mask, clean_mask) == raw_seal_word)
+                && (((vm_mask != 0u64 || integrity_mask != 0u64 || clean_mask != 0u64) && mask_digest_word != 0u64)
+                    ==> spec_capability_mask_coupling(raw_seal_word, mask_digest_word, vm_mask, integrity_mask, clean_mask) != raw_seal_word)
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -380,7 +454,12 @@ verus! {
             mutated != cp && mutated >= 0x80u32 && spec_is_valid_unicode_scalar(mutated)
         }),
     {
-        assert_bitvector_by({});
+        assert(
+            (cp >= 0x80u32 && spec_is_valid_unicode_scalar(cp))
+                ==> (spec_corrupt_non_ascii_scalar(cp) != cp
+                    && spec_corrupt_non_ascii_scalar(cp) >= 0x80u32
+                    && spec_is_valid_unicode_scalar(spec_corrupt_non_ascii_scalar(cp)))
+        ) by (bit_vector);
     }
 }
 

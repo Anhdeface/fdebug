@@ -183,15 +183,12 @@ Write-Step "Step 5" "Inspecting Standalone Formal Tooling (Verus & cargo-bolero)
 $verusCmd = Get-Command verus -ErrorAction SilentlyContinue
 if ($verusCmd) {
     Write-Success "Standalone Verus found at: $($verusCmd.Source)"
-    try {
-        Write-Info "Executing Verus verification..."
-        & verus (Join-Path $VerificationSuiteDir "src\verus_proofs\mod.rs")
-    } catch {
-        Write-Warn "Verus execution returned: $_"
+    Invoke-GateStep "Standalone Verus (--rlimit 40)" {
+        & verus --rlimit 40 --crate-type lib (Join-Path $VerificationSuiteDir "src\verus_proofs\mod.rs")
     }
 } else {
     Write-Info "Standalone 'verus' binary: Not in PATH (Optional)."
-    Write-Info "  Dual-mode Verus specs/theorems in src/verus_proofs/ (8 modules) compile and run via 'verus_builtin' / 'verus_builtin_macros'."
+    Write-Info "  Dual-mode Verus specs/theorems in src/verus_proofs/ (11 modules) compile and run via 'verus_builtin' / 'verus_builtin_macros'."
 }
 
 $boleroCmd = Get-Command cargo-bolero -ErrorAction SilentlyContinue
@@ -200,7 +197,7 @@ if ($boleroCmd) {
     & cargo bolero --version
 } else {
     Write-Info "Standalone 'cargo-bolero' CLI: Not installed (Optional)."
-    Write-Info "  All 10 protector module Bolero harnesses execute directly via 'cargo test --lib -- --test-threads=1'."
+    Write-Info "  All 18 Bolero harness modules execute directly via 'cargo test --lib -- --test-threads=1'."
 }
 
 # ==============================================================================

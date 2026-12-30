@@ -33,7 +33,15 @@ verus! {
             token != other
                 ==> spec_compute_token_checksum(token) != spec_compute_token_checksum(other),
     {
-        assert_bitvector_by({});
+        assert(spec_dv_mul_const().wrapping_mul(spec_dv_mul_inv()) == 1u64) by (bit_vector);
+        assert(
+            token.wrapping_mul(spec_dv_mul_const()).wrapping_mul(spec_dv_mul_inv()) == token
+                && token.wrapping_mul(spec_dv_mul_inv()).wrapping_mul(spec_dv_mul_const()) == token
+        ) by (bit_vector);
+        assert(((token.wrapping_mul(spec_dv_mul_const()) ^ spec_dv_checksum_mask()) ^ spec_dv_checksum_mask()) == token.wrapping_mul(spec_dv_mul_const())) by (bit_vector);
+        assert((((token ^ spec_dv_checksum_mask()).wrapping_mul(spec_dv_mul_inv())).wrapping_mul(spec_dv_mul_const()) ^ spec_dv_checksum_mask()) == token) by (bit_vector);
+        assert(spec_inv_token_checksum(spec_compute_token_checksum(token)) == token);
+        assert(spec_inv_token_checksum(spec_compute_token_checksum(other)) == other) by (bit_vector);
     }
 
     // ========================================================================
@@ -64,7 +72,15 @@ verus! {
             spec_rotate_dv_token(spec_rotate_dv_token(token, false), true)
                 != spec_rotate_dv_token(spec_rotate_dv_token(token, true), true),
     {
-        assert_bitvector_by({});
+        assert(
+            spec_inv_rotate_dv_token(spec_rotate_dv_token(token, is_safe), is_safe) == token
+                && spec_rotate_dv_token(spec_inv_rotate_dv_token(token, is_safe), is_safe) == token
+                && (token != other
+                    ==> spec_rotate_dv_token(token, is_safe) != spec_rotate_dv_token(other, is_safe))
+                && spec_rotate_dv_token(token, true) != spec_rotate_dv_token(token, false)
+                && spec_rotate_dv_token(spec_rotate_dv_token(token, false), true)
+                    != spec_rotate_dv_token(spec_rotate_dv_token(token, true), true)
+        ) by (bit_vector);
     }
 
     pub proof fn theorem_dv_token_no_fixed_points_or_two_cycles(token: u64, is_safe: bool)
@@ -72,7 +88,10 @@ verus! {
             spec_rotate_dv_token(token, is_safe) != token,
             spec_rotate_dv_token(spec_rotate_dv_token(token, is_safe), is_safe) != token,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_rotate_dv_token(token, is_safe) != token
+                && spec_rotate_dv_token(spec_rotate_dv_token(token, is_safe), is_safe) != token
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -158,7 +177,10 @@ verus! {
             spec_constant_time_eq_32(a0, a1, a2, a3, b0, b1, b2, b3)
                 <==> (a0 == b0 && a1 == b1 && a2 == b2 && a3 == b3),
     {
-        assert_bitvector_by({});
+        assert(
+            spec_constant_time_eq_32(a0, a1, a2, a3, b0, b1, b2, b3)
+                <==> (a0 == b0 && a1 == b1 && a2 == b2 && a3 == b3)
+        ) by (bit_vector);
     }
 
     pub open spec fn spec_coupled_verify_gate(
@@ -209,7 +231,7 @@ verus! {
                     ==> res != 0u8)
         }),
     {
-        assert_bitvector_by({});
+        // Pure boolean/u64 comparison — Z3 proves directly without bit_vector.
     }
 
     // ========================================================================
@@ -243,7 +265,15 @@ verus! {
                 && step2 != step1
         }),
     {
-        assert_bitvector_by({});
+        assert(
+            (spec_latch_enc_key_poison(cur, entropy1) & 0x80u8) != 0u8
+                && spec_latch_enc_key_poison(cur, entropy1) != 0x42u8
+                && spec_latch_enc_key_poison(cur, entropy1) != cur
+                && (spec_latch_enc_key_poison(spec_latch_enc_key_poison(cur, entropy1), entropy2) & 0x80u8) != 0u8
+                && spec_latch_enc_key_poison(spec_latch_enc_key_poison(cur, entropy1), entropy2) != 0x42u8
+                && spec_latch_enc_key_poison(spec_latch_enc_key_poison(cur, entropy1), entropy2)
+                    != spec_latch_enc_key_poison(cur, entropy1)
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -319,7 +349,9 @@ verus! {
                 ==> !out.0)
         }),
     {
-        assert_bitvector_by({});
+        assert((dr7 & 0x2000u64) != 0u64 ==> (dr7 & !0x400u64) != 0u64) by (bit_vector);
+        assert((eflags & !0x100u32) & 0x100u32 == 0u32) by (bit_vector);
+        assert((0x400u64 & !0x400u64) == 0u64 && (0x400u64 & 0x2000u64) == 0u64) by (bit_vector);
     }
 
     // ========================================================================
@@ -419,7 +451,7 @@ verus! {
                 && (owner == 0u32 ==> (!res.0 && res.1 == 0u32 && res.2 == seq))
         }),
     {
-        assert_bitvector_by({});
+        assert((seq & 1u64) != 0u64 ==> (seq.wrapping_add(1u64) & 1u64) == 0u64) by (bit_vector);
     }
 
     pub proof fn theorem_dv_snapshot_integrity_contract(
@@ -435,7 +467,6 @@ verus! {
                         && (out.1 <==> (checksum == spec_compute_token_checksum(token)))))
         }),
     {
-        assert_bitvector_by({});
     }
 }
 

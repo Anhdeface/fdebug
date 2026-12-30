@@ -17,6 +17,8 @@
 //!          is reproducible by an attacker who reads the public exports.
 
 use super::*;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{seq, Seq};
 
 verus! {
 

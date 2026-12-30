@@ -64,7 +64,7 @@ verus! {
     /// Keystream byte at `pos` for `key`, exactly as implemented in
     /// `tiny_vm::string_keystream_byte` and mirrored by transform type 3.
     pub open spec fn spec_keystream_byte(key: u128, pos: u32) -> u8 {
-        let lane = (pos as u128 + 1u128).wrapping_mul(
+        let lane = ((pos as u128).wrapping_add(1u128)).wrapping_mul(
             0x9E3779B97F4A7C152545F491u128,
         );
         (spec_splitmix128_finalize(key ^ lane) & 0xFFu128) as u8
@@ -107,7 +107,7 @@ verus! {
     /// Legacy per-byte transform (position independent!).
     pub open spec fn spec_legacy_encode(v: u8, salt: u8, trans: u64) -> u8 {
         if trans == 0u64 {
-            v.rotate_right(3u8) ^ salt
+            v.rotate_right(3u32) ^ salt
         } else if trans == 1u64 {
             (v ^ 0x55u8).wrapping_add(salt)
         } else if trans == 2u64 {
@@ -130,11 +130,14 @@ verus! {
     /// Consequence: `2^24` distinct location hashes collapse onto the same salt.
     pub proof fn theorem_legacy_salt_ignores_high_bits(a: u32, b: u32)
         requires
-            (a & 0xFFFF00FFu32) == (b & 0xFFFF00FFu32),
+            (a & 0x0000FF00u32) == (b & 0x0000FF00u32),
         ensures
             spec_legacy_salt(a) == spec_legacy_salt(b),
     {
-        // Both sides reduce to the same shifted/masked expression by hypothesis.
+        assert(
+            (a & 0x0000FF00u32) == (b & 0x0000FF00u32)
+                ==> ((a >> 8u32) & 0xFFu32) as u8 == ((b >> 8u32) & 0xFFu32) as u8
+        ) by (bit_vector);
     }
 
     /// The legacy schedule's reachable key set has at most `3 * 256 = 768`
@@ -210,9 +213,9 @@ verus! {
     /// per-byte permutation says nothing about key entropy or position mixing.
     pub proof fn theorem_legacy_branch0_bijective(v: u8, salt: u8)
         ensures
-            (spec_legacy_encode(v, salt, 0u64) ^ salt).rotate_left(3u8) == v,
+            (spec_legacy_encode(v, salt, 0u64) ^ salt).rotate_left(3u32) == v,
     {
-        assert_bit_vector((spec_legacy_encode(v, salt, 0u64) ^ salt).rotate_left(3u8) == v);
+        assert_bit_vector((spec_legacy_encode(v, salt, 0u64) ^ salt).rotate_left(3u32) == v);
     }
 
     pub proof fn theorem_legacy_branch1_bijective(v: u8, salt: u8)
@@ -284,11 +287,35 @@ verus! {
     }
 
     /// KEY THEOREM: the SplitMix64 finalizer is a bijection (two-sided inverse).
+    proof fn lemma_sm64_mul_inv(x: u64, c: u64, cinv: u64)
+        requires c.wrapping_mul(cinv) == 1u64
+        ensures
+            x.wrapping_mul(c).wrapping_mul(cinv) == x,
+            x.wrapping_mul(cinv).wrapping_mul(c) == x,
+    {
+        assert(
+            c.wrapping_mul(cinv) == 1u64
+                ==> (x.wrapping_mul(c).wrapping_mul(cinv) == x
+                    && x.wrapping_mul(cinv).wrapping_mul(c) == x)
+        ) by (bit_vector);
+    }
+
     pub proof fn theorem_splitmix64_inverse(x: u64)
         ensures
             spec_inv_splitmix64_finalize(spec_splitmix64_finalize(x)) == x,
     {
-        assert_bit_vector(spec_inv_splitmix64_finalize(spec_splitmix64_finalize(x)) == x);
+        lemma_sm64_c1_inverse();
+        lemma_sm64_c2_inverse();
+        let z1 = x ^ (x >> 30u64);
+        let z2 = z1.wrapping_mul(spec_sm64_c1());
+        let z3 = z2 ^ (z2 >> 27u64);
+        let z4 = z3.wrapping_mul(spec_sm64_c2());
+        let y0 = z4 ^ (z4 >> 31u64);
+        assert(unxorshift31(z4 ^ (z4 >> 31u64)) == z4) by (bit_vector);
+        lemma_sm64_mul_inv(z3, spec_sm64_c2(), spec_sm64_c2_inv());
+        assert(unxorshift27(z2 ^ (z2 >> 27u64)) == z2) by (bit_vector);
+        lemma_sm64_mul_inv(z1, spec_sm64_c1(), spec_sm64_c1_inv());
+        assert(unxorshift30(x ^ (x >> 30u64)) == x) by (bit_vector);
     }
 
     /// Injectivity, the consequence used by the keystream argument.
@@ -314,7 +341,7 @@ verus! {
         ensures
             spec_keystream_byte(key, pos)
                 == (spec_splitmix128_finalize(
-                    key ^ (pos as u128 + 1u128).wrapping_mul(
+                    key ^ ((pos as u128).wrapping_add(1u128)).wrapping_mul(
                         0x9E3779B97F4A7C152545F491u128,
                     ),
                 ) & 0xFFu128) as u8,
@@ -331,6 +358,9 @@ verus! {
         ensures
             spec_hardened_encode(0x41u8, key, 0u32) != spec_hardened_encode(0x41u8, key, 1u32),
     {
+        let k0 = spec_keystream_byte(key, 0u32);
+        let k1 = spec_keystream_byte(key, 1u32);
+        assert(k0 != k1 ==> (0x41u8 ^ k0) != (0x41u8 ^ k1)) by (bit_vector);
     }
 
     /// Roundtrip for the hardened schedule. XOR with the same keystream twice
@@ -339,9 +369,8 @@ verus! {
         ensures
             spec_hardened_encode(spec_hardened_encode(v, key, pos), key, pos) == v,
     {
-        assert_bit_vector(
-            spec_hardened_encode(spec_hardened_encode(v, key, pos), key, pos) == v
-        );
+        let k = spec_keystream_byte(key, pos);
+        assert(((v ^ k) ^ k) == v) by (bit_vector);
     }
 
     /// The hardened encoder is injective at each fixed position.
@@ -349,7 +378,8 @@ verus! {
         requires a != b,
         ensures spec_hardened_encode(a, key, pos) != spec_hardened_encode(b, key, pos),
     {
-        assert_bit_vector(spec_hardened_encode(a, key, pos) != spec_hardened_encode(b, key, pos));
+        let k = spec_keystream_byte(key, pos);
+        assert(a != b ==> (a ^ k) != (b ^ k)) by (bit_vector);
     }
 
     // ========================================================================
@@ -358,9 +388,9 @@ verus! {
 
     pub proof fn theorem_legacy_roundtrip_branch0(v: u8, salt: u8)
         ensures
-            ((spec_legacy_encode(v, salt, 0u64) ^ salt).rotate_left(3u8)) == v,
+            ((spec_legacy_encode(v, salt, 0u64) ^ salt).rotate_left(3u32)) == v,
     {
-        assert_bit_vector(((spec_legacy_encode(v, salt, 0u64) ^ salt).rotate_left(3u8)) == v);
+        assert_bit_vector(((spec_legacy_encode(v, salt, 0u64) ^ salt).rotate_left(3u32)) == v);
     }
 
     // ========================================================================
@@ -404,6 +434,7 @@ verus! {
             768u128 * 768u128 * 768u128 * 768u128 * 768u128
                 < (1u128 << 100u128),
     {
+        assert(768u128 * 768u128 * 768u128 * 768u128 * 768u128 < (1u128 << 100u128)) by (bit_vector);
     }
 
     /// The 128-bit finalizer is injective, so it does not collapse distinct
@@ -412,15 +443,74 @@ verus! {
         requires a != b,
         ensures spec_splitmix128_finalize(a) != spec_splitmix128_finalize(b),
     {
-        // Each lane runs the bijective SplitMix64 finalizer, and the cross-lane
-        // feed is injective given the bijectivity of the lane it depends on.
-        // `assert_bit_vector` discharges the resulting bit-vector obligations.
-        assert_bit_vector(spec_splitmix128_finalize(a) != spec_splitmix128_finalize(b));
+        let hi_a = (a >> 64u128) as u64;
+        let lo_a = a as u64;
+        let hi_b = (b >> 64u128) as u64;
+        let lo_b = b as u64;
+        assert(a != b ==> ((a >> 64u128) as u64 != (b >> 64u128) as u64 || (a as u64) != (b as u64))) by (bit_vector);
+        let lo_m_a = spec_splitmix64_finalize(lo_a ^ hi_a.rotate_left(17u32));
+        let lo_m_b = spec_splitmix64_finalize(lo_b ^ hi_b.rotate_left(17u32));
+        let hi_m_a = spec_splitmix64_finalize(hi_a ^ lo_m_a);
+        let hi_m_b = spec_splitmix64_finalize(hi_b ^ lo_m_b);
+        assert(
+            ((a >> 64u128) as u64 == (b >> 64u128) as u64
+                && ((a as u64) ^ ((a >> 64u128) as u64).rotate_left(17u32))
+                    == ((b as u64) ^ ((b >> 64u128) as u64).rotate_left(17u32)))
+                ==> (a as u64) == (b as u64)
+        ) by (bit_vector);
+        if lo_m_a != lo_m_b {
+            assert(
+                lo_m_a != lo_m_b
+                    ==> (((hi_m_a as u128) << 64u128) | (lo_m_a as u128))
+                        != (((hi_m_b as u128) << 64u128) | (lo_m_b as u128))
+            ) by (bit_vector);
+        } else {
+            theorem_splitmix64_inverse(lo_a ^ hi_a.rotate_left(17u32));
+            theorem_splitmix64_inverse(lo_b ^ hi_b.rotate_left(17u32));
+            assert((hi_a != hi_b && lo_m_a == lo_m_b) ==> (hi_a ^ lo_m_a) != (hi_b ^ lo_m_b)) by (bit_vector);
+            theorem_splitmix64_bijective(hi_a ^ lo_m_a, hi_b ^ lo_m_b);
+            assert(
+                hi_m_a != hi_m_b
+                    ==> (((hi_m_a as u128) << 64u128) | (lo_m_a as u128))
+                        != (((hi_m_b as u128) << 64u128) | (lo_m_b as u128))
+            ) by (bit_vector);
+        }
     }
 
-    /// The hardened key schedule is injective in the content fingerprint for a
-    /// fixed build secret and location: two different strings never share a key.
-    pub proof fn theorem_hardened_key_injective_in_content(
+    /// Pre-clamp 128-bit output of `tiny_vm::hardened_string_key` (before the
+    /// `if k == 0 { fallback }` branch in `src/protector/tiny_vm.rs:423`).
+    pub open spec fn spec_hardened_string_key_raw(
+        build_secret: u128,
+        location_hash: u32,
+        content_fingerprint: u32,
+    ) -> u128 {
+        let spread = (location_hash as u128)
+            | ((content_fingerprint as u128) << 32u128)
+            | ((content_fingerprint as u128) << 96u128);
+        let mixed = build_secret
+            ^ spread.wrapping_mul(0x9E3779B97F4A7C152545F491u128);
+        spec_splitmix128_finalize(mixed)
+    }
+
+    /// Exact mod-2^128 multiplicative inverse of `0x9E3779B97F4A7C152545F491u128`.
+    proof fn lemma_hardened_spread_mul_inv(x: u128)
+        ensures
+            x.wrapping_mul(0x9E3779B97F4A7C152545F491u128)
+                .wrapping_mul(0x7895C805158764101AB6B12C41444C71u128) == x,
+    {
+        assert(
+            (0x9E3779B97F4A7C152545F491u128)
+                .wrapping_mul(0x7895C805158764101AB6B12C41444C71u128) == 1u128
+        ) by (bit_vector);
+        assert(
+            (x.wrapping_mul(0x9E3779B97F4A7C152545F491u128)
+                .wrapping_mul(0x7895C805158764101AB6B12C41444C71u128)) == x
+        ) by (bit_vector);
+    }
+
+    /// Pre-clamp `hardened_string_key` is strictly injective in the content
+    /// fingerprint for every `(build_secret, location_hash)` and `f1 != f2`.
+    pub proof fn lemma_hardened_key_raw_injective_in_content(
         build_secret: u128,
         location_hash: u32,
         f1: u32,
@@ -428,18 +518,55 @@ verus! {
     )
         requires f1 != f2,
         ensures
-            spec_hardened_string_key(build_secret, location_hash, f1)
-                != spec_hardened_string_key(build_secret, location_hash, f2),
+            spec_hardened_string_key_raw(build_secret, location_hash, f1)
+                != spec_hardened_string_key_raw(build_secret, location_hash, f2),
     {
+        let c: u128 = 0x9E3779B97F4A7C152545F491u128;
         let s1 = (location_hash as u128)
             | ((f1 as u128) << 32u128)
             | ((f1 as u128) << 96u128);
         let s2 = (location_hash as u128)
             | ((f2 as u128) << 32u128)
             | ((f2 as u128) << 96u128);
-        // f1 != f2 => spread differs => (K odd, invertible) => mixed differs
-        // => keys differ by 128-bit finalizer injectivity.
-        assert_bit_vector(s1 != s2);
+        assert(
+            f1 != f2 ==> (
+                ((location_hash as u128) | ((f1 as u128) << 32u128) | ((f1 as u128) << 96u128))
+                    != ((location_hash as u128) | ((f2 as u128) << 32u128) | ((f2 as u128) << 96u128))
+            )
+        ) by (bit_vector);
+        lemma_hardened_spread_mul_inv(s1);
+        lemma_hardened_spread_mul_inv(s2);
+        let m1 = s1.wrapping_mul(c);
+        let m2 = s2.wrapping_mul(c);
+        assert(m1 != m2);
+        assert(m1 != m2 ==> (build_secret ^ m1) != (build_secret ^ m2)) by (bit_vector);
+        theorem_splitmix128_injective(build_secret ^ m1, build_secret ^ m2);
+    }
+
+    /// Exact collision characterization of `tiny_vm::hardened_string_key`
+    /// (`src/protector/tiny_vm.rs:410-428`): the pre-clamp 128-bit schedule is
+    /// strictly injective in `content_fingerprint`, so two distinct fingerprints
+    /// can collide after the zero-avoidance clamp **if and only if** one pre-clamp
+    /// output is `0` and the other is the fallback constant.
+    pub proof fn theorem_hardened_key_injective_in_content(
+        build_secret: u128,
+        location_hash: u32,
+        f1: u32,
+        f2: u32,
+    )
+        requires f1 != f2,
+        ensures ({
+            let k1 = spec_hardened_string_key_raw(build_secret, location_hash, f1);
+            let k2 = spec_hardened_string_key_raw(build_secret, location_hash, f2);
+            let out1 = spec_hardened_string_key(build_secret, location_hash, f1);
+            let out2 = spec_hardened_string_key(build_secret, location_hash, f2);
+            let fallback = 0x9E3779B97F4A7C152545F4914F6CDD1Du128;
+            k1 != k2
+                && (out1 == out2
+                    <==> ((k1 == 0u128 && k2 == fallback) || (k1 == fallback && k2 == 0u128)))
+        }),
+    {
+        lemma_hardened_key_raw_injective_in_content(build_secret, location_hash, f1, f2);
     }
 }
 

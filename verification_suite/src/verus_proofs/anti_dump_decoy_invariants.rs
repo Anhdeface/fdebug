@@ -36,7 +36,23 @@ verus! {
                     && (base as nat) + (sz as nat) >= (addr as nat) + (size as nat)
             }),
     {
-        assert_bitvector_by({});
+        let base = spec_page_align_base(addr);
+        let end_unaligned = addr.saturating_add(size);
+        let end_aligned = end_unaligned.saturating_add(0xFFFusize) & !0xFFFusize;
+        let sz = spec_page_align_size(addr, size);
+        assert(((addr & !0xFFFusize) & 0xFFFusize) == 0usize) by (bit_vector);
+        assert((addr & !0xFFFusize) <= addr) by (bit_vector);
+        assert(((addr & !0xFFFusize) as nat) + 0xFFFnat >= (addr as nat)) by (bit_vector);
+        assert(end_unaligned == (addr + size) as usize);
+        let end_plus = end_unaligned.saturating_add(0xFFFusize);
+        assert(end_plus == (end_unaligned + 0xFFFusize) as usize);
+        assert(end_aligned == (end_plus & !0xFFFusize));
+        assert((end_plus & !0xFFFusize) & 0xFFFusize == 0usize) by (bit_vector);
+        assert((end_plus & !0xFFFusize) as nat + 0xFFFnat >= end_plus as nat) by (bit_vector);
+        assert(end_aligned >= end_unaligned);
+        assert(end_aligned >= base);
+        assert(sz == (end_aligned - base) as usize);
+        assert((base & 0xFFFusize == 0usize && end_aligned & 0xFFFusize == 0usize && end_aligned >= base) ==> ((end_aligned - base) as usize & 0xFFFusize) == 0usize) by (bit_vector);
     }
 
     pub proof fn theorem_page_align_region_zero_size(addr: usize)
@@ -44,7 +60,10 @@ verus! {
             (spec_page_align_base(addr) & 0xFFFusize) == 0usize,
             spec_page_align_size(addr, 0usize) == 0usize,
     {
-        assert_bitvector_by({});
+        assert(
+            (spec_page_align_base(addr) & 0xFFFusize) == 0usize
+                && spec_page_align_size(addr, 0usize) == 0usize
+        ) by (bit_vector);
     }
 
     pub proof fn theorem_page_align_region_overflow_safe(addr: usize, size: usize)
@@ -52,7 +71,29 @@ verus! {
             (spec_page_align_base(addr) & 0xFFFusize) == 0usize,
             (spec_page_align_size(addr, size) & 0xFFFusize) == 0usize,
     {
-        assert_bitvector_by({});
+        let base = spec_page_align_base(addr);
+        assert((addr & !0xFFFusize) & 0xFFFusize == 0usize) by (bit_vector);
+        if size == 0usize {
+            assert((0usize & 0xFFFusize) == 0usize) by (bit_vector);
+        } else {
+            let end_unaligned = addr.saturating_add(size);
+            let end_plus = end_unaligned.saturating_add(0xFFFusize);
+            let end_aligned = end_plus & !0xFFFusize;
+            assert((end_plus & !0xFFFusize) & 0xFFFusize == 0usize) by (bit_vector);
+            if end_aligned >= base {
+                assert(spec_page_align_size(addr, size) == (end_aligned - base) as usize);
+                assert(
+                    (base & 0xFFFusize == 0usize
+                        && end_aligned & 0xFFFusize == 0usize
+                        && end_aligned >= base)
+                        ==> (((end_aligned - base) as usize & 0xFFFusize) == 0usize)
+                ) by (bit_vector);
+                assert((spec_page_align_size(addr, size) & 0xFFFusize) == 0usize);
+            } else {
+                assert(spec_page_align_size(addr, size) == 0usize);
+                assert((0usize & 0xFFFusize) == 0usize) by (bit_vector);
+            }
+        }
     }
 
     // ========================================================================
@@ -400,6 +441,14 @@ verus! {
                 0x20u8, 0x33u8, 0xC0u8, 0x48u8, 0x83u8, 0xC4u8, 0x20u8, 0xC3u8,
             ]),
     {
+        assert(
+            (0x48u8 & 0xF8u8) == 0x48u8
+                && (0x49u8 & 0xF8u8) == 0x48u8
+                && (0x41u8 & 0xF0u8) == 0x40u8
+                && (0x5Cu8 >> 6u8) == 1u8
+                && (0x5Cu8 & 7u8) == 4u8
+                && (0x25u8 & 0x38u8) == 0x20u8
+        ) by (bit_vector);
     }
 
     pub proof fn theorem_hook_opcodes_always_detected(p: [u8; 16])
@@ -416,6 +465,12 @@ verus! {
         ensures
             spec_is_decoy_payload_tampered_16(p),
     {
+        assert(
+            (0x48u8 & 0xF8u8) == 0x48u8
+                && (0x49u8 & 0xF8u8) == 0x48u8
+                && (0x41u8 & 0xF0u8) == 0x40u8
+                && (0x25u8 & 0x38u8) == 0x20u8
+        ) by (bit_vector);
     }
 
     pub open spec fn spec_nonzero_golden_hash(raw: u32) -> u32 {
@@ -443,7 +498,10 @@ verus! {
         ensures
             b1 == b2,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_decoy_checksum_step(acc, b1) == spec_decoy_checksum_step(acc, b2)
+                ==> b1 == b2
+        ) by (bit_vector);
     }
 
     pub proof fn theorem_decoy_checksum_two_byte_non_commutative(b1: u8, b2: u8)
@@ -453,7 +511,11 @@ verus! {
             spec_decoy_checksum_step(spec_decoy_checksum_step(0u32, b1), b2)
                 != spec_decoy_checksum_step(spec_decoy_checksum_step(0u32, b2), b1),
     {
-        assert_bitvector_by({});
+        assert(
+            b1 != b2
+                ==> spec_decoy_checksum_step(spec_decoy_checksum_step(0u32, b1), b2)
+                    != spec_decoy_checksum_step(spec_decoy_checksum_step(0u32, b2), b1)
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -490,7 +552,7 @@ verus! {
                 && (owner != cur_tid ==> (!res.0 && res.1 == owner && res.2 == seq))
         }),
     {
-        assert_bitvector_by({});
+        assert((seq & 1u64) != 0u64 ==> (seq.wrapping_add(1u64) & 1u64) == 0u64) by (bit_vector);
     }
 }
 

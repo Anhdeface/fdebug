@@ -38,11 +38,40 @@ verus! {
 
     /// Pure specification helper: returns array with slot `idx` replaced by `val`
     pub open spec fn spec_stack_update(stack: [u64; 32], idx: usize, val: u64) -> [u64; 32] {
-        let mut new_stack = stack;
-        if idx < 32 {
-            new_stack[idx as int] = val;
-        }
-        new_stack
+        [
+            if idx == 0 { val } else { stack[0] },
+            if idx == 1 { val } else { stack[1] },
+            if idx == 2 { val } else { stack[2] },
+            if idx == 3 { val } else { stack[3] },
+            if idx == 4 { val } else { stack[4] },
+            if idx == 5 { val } else { stack[5] },
+            if idx == 6 { val } else { stack[6] },
+            if idx == 7 { val } else { stack[7] },
+            if idx == 8 { val } else { stack[8] },
+            if idx == 9 { val } else { stack[9] },
+            if idx == 10 { val } else { stack[10] },
+            if idx == 11 { val } else { stack[11] },
+            if idx == 12 { val } else { stack[12] },
+            if idx == 13 { val } else { stack[13] },
+            if idx == 14 { val } else { stack[14] },
+            if idx == 15 { val } else { stack[15] },
+            if idx == 16 { val } else { stack[16] },
+            if idx == 17 { val } else { stack[17] },
+            if idx == 18 { val } else { stack[18] },
+            if idx == 19 { val } else { stack[19] },
+            if idx == 20 { val } else { stack[20] },
+            if idx == 21 { val } else { stack[21] },
+            if idx == 22 { val } else { stack[22] },
+            if idx == 23 { val } else { stack[23] },
+            if idx == 24 { val } else { stack[24] },
+            if idx == 25 { val } else { stack[25] },
+            if idx == 26 { val } else { stack[26] },
+            if idx == 27 { val } else { stack[27] },
+            if idx == 28 { val } else { stack[28] },
+            if idx == 29 { val } else { stack[29] },
+            if idx == 30 { val } else { stack[30] },
+            if idx == 31 { val } else { stack[31] },
+        ]
     }
 
     /// Specification model of `push(&mut self, val)` with clamping at 32
@@ -164,11 +193,10 @@ verus! {
             decode_byte(encode_byte(real_op, pos, enc_key, rolling_key, token), pos, enc_key, rolling_key, token) == real_op,
             encode_byte(decode_byte(real_op, pos, enc_key, rolling_key, token), pos, enc_key, rolling_key, token) == real_op,
     {
-        assert_bitvector_by({
-            // Two-sided bijection on Z_256:
-            // 1. decode(encode(x)) == x
-            // 2. encode(decode(x)) == x
-        });
+        assert(
+            decode_byte(encode_byte(real_op, pos, enc_key, rolling_key, token), pos, enc_key, rolling_key, token) == real_op
+                && encode_byte(decode_byte(real_op, pos, enc_key, rolling_key, token), pos, enc_key, rolling_key, token) == real_op
+        ) by (bit_vector);
     }
 
     /// Theorem: A corrupted integrity token strictly perturbs the decoded opcode
@@ -182,10 +210,16 @@ verus! {
             decoded_bad != real_op
         },
     {
-        assert_bitvector_by({
-            // XOR difference: raw ^ K_bad = (raw ^ K_true) ^ (token_true ^ token_bad)
-            // Since token_true ^ token_bad != 0, decoded_bad != real_op
-        });
+        assert(
+            token_true != token_bad
+                ==> decode_byte(
+                    encode_byte(real_op, pos, enc_key, rolling_key, token_true),
+                    pos,
+                    enc_key,
+                    rolling_key,
+                    token_bad,
+                ) != real_op
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -220,9 +254,10 @@ verus! {
             sponge_decode(sponge_encode(plain, pos, enc_key, ks), pos, enc_key, ks) == plain,
             sponge_encode(sponge_decode(plain, pos, enc_key, ks), pos, enc_key, ks) == plain,
     {
-        assert_bitvector_by({
-            // Both sides are `x ^ K ^ K` for the same mask K = enc_key ^ ks ^ pos_salt.
-        });
+        assert(
+            sponge_decode(sponge_encode(plain, pos, enc_key, ks), pos, enc_key, ks) == plain
+                && sponge_encode(sponge_decode(plain, pos, enc_key, ks), pos, enc_key, ks) == plain
+        ) by (bit_vector);
     }
 
     /// Theorem: two different keystream bytes strictly change the decoded opcode.
@@ -233,7 +268,10 @@ verus! {
         requires ks_a != ks_b
         ensures sponge_decode(raw_byte, pos, enc_key, ks_a) != sponge_decode(raw_byte, pos, enc_key, ks_b),
     {
-        assert_bitvector_by({});
+        assert(
+            ks_a != ks_b
+                ==> sponge_decode(raw_byte, pos, enc_key, ks_a) != sponge_decode(raw_byte, pos, enc_key, ks_b)
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -249,7 +287,7 @@ verus! {
         decreases steps_remaining
     {
         if steps_remaining > 0 {
-            lemma_bounded_execution_terminates(steps_remaining - 1);
+            lemma_bounded_execution_terminates((steps_remaining - 1) as usize);
         }
     }
     // ========================================================================
@@ -307,7 +345,18 @@ verus! {
             spec_wrapping_mul(a, 0u64) == 0u64,
             spec_wrapping_mul(0u64, a) == 0u64,
     {
-        assert_bitvector_by({});
+        assert(
+            a.wrapping_add(b).wrapping_sub(b) == a
+                && a.wrapping_sub(b).wrapping_add(b) == a
+                && b.wrapping_add(a).wrapping_sub(a) == b
+                && a.wrapping_add(b) == b.wrapping_add(a)
+                && a.wrapping_mul(b) == b.wrapping_mul(a)
+                && a.wrapping_sub(a) == 0u64
+                && a.wrapping_sub(0u64) == a
+                && a.wrapping_add(0u64) == a
+                && a.wrapping_mul(0u64) == 0u64
+        ) by (bit_vector);
+        assert(a.wrapping_mul(1u64) == a && 1u64.wrapping_mul(a) == a && 0u64.wrapping_mul(a) == 0u64) by (nonlinear_arith);
     }
 
     // ========================================================================
@@ -372,7 +421,10 @@ verus! {
                     && (s3 ^ spec_mode_h_nl(s3)) == s2
             }),
     {
-        assert_bitvector_by({});
+        assert(
+            spec_mode_h_nl(s2 ^ spec_mode_h_nl(s2)) == spec_mode_h_nl(s2)
+                && ((s2 ^ spec_mode_h_nl(s2)) ^ spec_mode_h_nl(s2 ^ spec_mode_h_nl(s2))) == s2
+        ) by (bit_vector);
     }
 
     pub proof fn theorem_mode_h_next_key_injective_in_raw(
@@ -387,7 +439,11 @@ verus! {
         ensures
             raw1 == raw2,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_mode_h_next_key(key, raw1, global_entropy)
+                == spec_mode_h_next_key(key, raw2, global_entropy)
+                ==> raw1 == raw2
+        ) by (bit_vector);
     }
 
     pub proof fn theorem_mode_h_2step_roundtrip(
@@ -409,7 +465,22 @@ verus! {
                 dec0 == op0 && dec1 == op1 && dk1 == k1
             }),
     {
-        assert_bitvector_by({});
+        assert(
+            decode_byte(encode_byte(op0, 0usize, enc_key, 0u8, token), 0usize, enc_key, 0u8, token) == op0
+                && decode_byte(
+                    encode_byte(
+                        op1,
+                        1usize,
+                        enc_key,
+                        spec_mode_h_next_key(0u8, encode_byte(op0, 0usize, enc_key, 0u8, token), global_entropy),
+                        token,
+                    ),
+                    1usize,
+                    enc_key,
+                    spec_mode_h_next_key(0u8, encode_byte(op0, 0usize, enc_key, 0u8, token), global_entropy),
+                    token,
+                ) == op1
+        ) by (bit_vector);
     }
 
     pub proof fn theorem_jump_key_sync_prefix_equivalence(
@@ -446,7 +517,11 @@ verus! {
             spec_anti_trace_mutate_key(spec_anti_trace_mutate_key(k1)) != k1,
             spec_anti_trace_mutate_key(k1) == spec_anti_trace_mutate_key(k2) ==> k1 == k2,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_anti_trace_mutate_key(k1) != k1
+                && spec_anti_trace_mutate_key(spec_anti_trace_mutate_key(k1)) != k1
+                && (spec_anti_trace_mutate_key(k1) == spec_anti_trace_mutate_key(k2) ==> k1 == k2)
+        ) by (bit_vector);
     }
 
     pub open spec fn spec_dynamic_str_encode(v: u8, salt: u8, trans_type: u64) -> u8 {
@@ -481,7 +556,10 @@ verus! {
             spec_dynamic_str_encode(spec_dynamic_str_decode(v, salt, trans_type), salt, trans_type)
                 == v,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_dynamic_str_decode(spec_dynamic_str_encode(v, salt, trans_type), salt, trans_type) == v
+                && spec_dynamic_str_encode(spec_dynamic_str_decode(v, salt, trans_type), salt, trans_type) == v
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -497,7 +575,7 @@ verus! {
         readable_prot: bool,
     ) -> bool {
         addr >= 0x10000usize
-            && addr <= 0x7FFF_FFFF_FFFFusize
+            && (addr as u64) <= 0x7FFF_FFFF_FFFFu64
             && len > 0usize
             && committed
             && readable_prot
@@ -568,7 +646,24 @@ verus! {
                 (v64 >> 56u64) as u8,
             ) == v64,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_u32_from_le_bytes(
+                v32 as u8,
+                (v32 >> 8u32) as u8,
+                (v32 >> 16u32) as u8,
+                (v32 >> 24u32) as u8,
+            ) == v32
+                && spec_u64_from_le_bytes(
+                    v64 as u8,
+                    (v64 >> 8u64) as u8,
+                    (v64 >> 16u64) as u8,
+                    (v64 >> 24u64) as u8,
+                    (v64 >> 32u64) as u8,
+                    (v64 >> 40u64) as u8,
+                    (v64 >> 48u64) as u8,
+                    (v64 >> 56u64) as u8,
+                ) == v64
+        ) by (bit_vector);
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -582,11 +677,24 @@ verus! {
     }
 
     pub open spec fn spec_call_stack_update(stack: [usize; 16], idx: usize, val: usize) -> [usize; 16] {
-        let mut next = stack;
-        if idx < 16usize {
-            next[idx as int] = val;
-        }
-        next
+        [
+            if idx == 0 { val } else { stack[0] },
+            if idx == 1 { val } else { stack[1] },
+            if idx == 2 { val } else { stack[2] },
+            if idx == 3 { val } else { stack[3] },
+            if idx == 4 { val } else { stack[4] },
+            if idx == 5 { val } else { stack[5] },
+            if idx == 6 { val } else { stack[6] },
+            if idx == 7 { val } else { stack[7] },
+            if idx == 8 { val } else { stack[8] },
+            if idx == 9 { val } else { stack[9] },
+            if idx == 10 { val } else { stack[10] },
+            if idx == 11 { val } else { stack[11] },
+            if idx == 12 { val } else { stack[12] },
+            if idx == 13 { val } else { stack[13] },
+            if idx == 14 { val } else { stack[14] },
+            if idx == 15 { val } else { stack[15] },
+        ]
     }
 
     pub open spec fn spec_call_push(cs: VmCallStackModel, ret_vip: usize) -> (VmCallStackModel, bool) {
@@ -791,16 +899,19 @@ pub fn exec_model_peek(vm: TinyVmModel) -> u64 {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[inline(always)]
 pub fn model_push(vm: TinyVmModel, val: u64) -> TinyVmModel {
     exec_model_push(vm, val)
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[inline(always)]
 pub fn model_pop(vm: TinyVmModel) -> (TinyVmModel, u64) {
     exec_model_pop(vm)
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[inline(always)]
 pub fn model_peek(vm: TinyVmModel) -> u64 {
     exec_model_peek(vm)

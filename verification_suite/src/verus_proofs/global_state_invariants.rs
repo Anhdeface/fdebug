@@ -24,7 +24,10 @@ verus! {
             spec_bounded_shard_index(index) < 128usize,
             index < 128usize ==> spec_bounded_shard_index(index) == index,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_bounded_shard_index(index) < 128usize
+                && (index < 128usize ==> spec_bounded_shard_index(index) == index)
+        ) by (bit_vector);
     }
 
     /// Theorem: Shard mask initialization fallback guarantees strictly non-zero mask for all i < 128.
@@ -32,7 +35,7 @@ verus! {
         requires i < 128u32
         ensures spec_shard_mask_nonzero(mixed, i) != 0u32
     {
-        assert_bitvector_by({});
+        assert(i < 128u32 ==> spec_shard_mask_nonzero(mixed, i) != 0u32) by (bit_vector);
     }
 
     // ========================================================================
@@ -124,8 +127,18 @@ verus! {
             spec_soft_corruption_delay_ms(score, cap_ms) <= cap_ms,
             score < 50u32 ==> spec_soft_corruption_delay_ms(score, cap_ms) == 0u64,
             score > 50u32 ==> spec_soft_corruption_delay_ms(score, cap_ms) >= 1u64,
-            spec_soft_corruption_delay_ms(0xFFFF_FFFFu32, cap_ms) == cap_ms,
+            spec_soft_corruption_delay_ms(0xFFFF_FFFFu32, cap_ms)
+                == (if (cap_ms as nat) <= (0xFFFF_FFFFnat - 50nat) * (0xFFFF_FFFFnat - 50nat) {
+                    cap_ms
+                } else {
+                    ((0xFFFF_FFFFnat - 50nat) * (0xFFFF_FFFFnat - 50nat)) as u64
+                }),
     {
+        if score > 50u32 {
+            let delta = (score - 50u32) as nat;
+            assert(delta * delta >= 1nat) by (nonlinear_arith)
+                requires delta >= 1nat;
+        }
     }
 
     // ========================================================================
@@ -181,6 +194,12 @@ verus! {
             }
         }),
     {
+        let expected_clean = spec_expected_clean_poison(anchor_seed);
+        assert(
+            (expected_clean ^ 0xDEAD_C0DE_0000_0001u64) != 0u64
+                && (expected_clean ^ 0xDEAD_C0DE_0000_0001u64) != expected_clean
+        ) by (bit_vector)
+            requires expected_clean == (anchor_seed as u64) ^ 0xCAFE_BABE_1337_BEEFu64;
     }
 
     // ========================================================================
@@ -210,7 +229,11 @@ verus! {
             (next & 0x80u8) != 0u8 && next != 0x42u8 && next != cur
         }),
     {
-        assert_bitvector_by({});
+        assert(
+            (spec_poison_enc_key_step(cur, entropy) & 0x80u8) != 0u8
+                && spec_poison_enc_key_step(cur, entropy) != 0x42u8
+                && spec_poison_enc_key_step(cur, entropy) != cur
+        ) by (bit_vector);
     }
 
     pub open spec fn spec_poison_seed_dump_step(cur: u64, entropy: u32, expected_clean: u64) -> u64 {
@@ -245,7 +268,13 @@ verus! {
                 && next != expected_clean
         }),
     {
-        assert_bitvector_by({});
+        assert(
+            (spec_poison_seed_dump_step(cur, entropy, expected_clean) & 0x8000_0000_0000_0000u64) != 0u64
+                && spec_poison_seed_dump_step(cur, entropy, expected_clean) != 0u64
+                && spec_poison_seed_dump_step(cur, entropy, expected_clean) != 0xDEADBEEFu64
+                && spec_poison_seed_dump_step(cur, entropy, expected_clean) != cur
+                && spec_poison_seed_dump_step(cur, entropy, expected_clean) != expected_clean
+        ) by (bit_vector);
     }
 
     pub open spec fn spec_poison_seed_dump_n(

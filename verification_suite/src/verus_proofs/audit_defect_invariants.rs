@@ -32,7 +32,11 @@ verus! {
             spec_latch_vm_key_step(cur_vm, entropy_byte) != cur_vm,
             (spec_latch_vm_key_step(cur_vm, entropy_byte) & 0x80u8) == 0x80u8,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_latch_vm_key_step(cur_vm, entropy_byte) != 0x42u8
+                && spec_latch_vm_key_step(cur_vm, entropy_byte) != cur_vm
+                && (spec_latch_vm_key_step(cur_vm, entropy_byte) & 0x80u8) == 0x80u8
+        ) by (bit_vector);
     }
 
     pub proof fn theorem_vm_key_latch_non_involutory(k: u8, entropy_byte: u8, n: nat)

@@ -210,7 +210,11 @@ verus! {
             (spec_poison_rax(vm_key1) == 0u64) <==> (vm_key1 == 0u64),
             spec_poison_rax(vm_key1) == spec_poison_rax(vm_key2) ==> vm_key1 == vm_key2,
     {
-        assert_bitvector_by({});
+        assert(
+            (spec_aligned_rsp(initial_rsp).wrapping_add(8u64)) % 16u64 == 0u64
+                && ((spec_poison_rax(vm_key1) == 0u64) <==> (vm_key1 == 0u64))
+                && (spec_poison_rax(vm_key1) == spec_poison_rax(vm_key2) ==> vm_key1 == vm_key2)
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -254,7 +258,10 @@ verus! {
         ensures
             !spec_verify_drx_integrity(dr7, dr0, dr1, dr2, dr3, vm_key),
     {
-        assert_bitvector_by({});
+        assert(
+            (dr7 & 0x2000u64) != 0u64
+                ==> !spec_verify_drx_integrity(dr7, dr0, dr1, dr2, dr3, vm_key)
+        ) by (bit_vector);
     }
 
     pub proof fn theorem_drx_rejects_zero_vm_key(
@@ -318,7 +325,17 @@ verus! {
                 !spec_verify_drx_integrity(dr7, bad_dr0, 0u64, 0u64, 0u64, vm_key)
             }),
     {
-        assert_bitvector_by({});
+        assert(
+            (dr7 != 0u64 && (dr7 & 0x2000u64) == 0u64 && vm_key != 0u64 && bit < 64u64)
+                ==> !spec_verify_drx_integrity(
+                    dr7,
+                    spec_expected_drx_heartbeat(vm_key) ^ (1u64 << bit),
+                    0u64,
+                    0u64,
+                    0u64,
+                    vm_key,
+                )
+        ) by (bit_vector);
     }
 
     pub open spec fn spec_diffuse_token_u64(token: u64) -> u8 {
@@ -353,7 +370,17 @@ verus! {
                 new_key,
             ),
     {
-        assert_bitvector_by({});
+        assert(
+            (dr7 != 0u64 && old_key != new_key)
+                ==> !spec_verify_drx_integrity(
+                    dr7,
+                    spec_expected_drx_heartbeat(old_key),
+                    0u64,
+                    0u64,
+                    0u64,
+                    new_key,
+                )
+        ) by (bit_vector);
     }
 
     pub proof fn spec_drx_snapshot_coherence(
@@ -388,7 +415,22 @@ verus! {
             tiny_vm_semantics::spec_mode_h_next_key(rk, raw, enc_vm_key)
                 == tiny_vm_semantics::spec_mode_h_next_key(rk, raw, exec_vm_key),
     {
-        assert_bitvector_by({});
+        assert(
+            tiny_vm_semantics::decode_byte(
+                tiny_vm_semantics::encode_byte(
+                    op,
+                    vip,
+                    enc_k,
+                    rk,
+                    spec_diffuse_token_u64(enc_token),
+                ),
+                vip,
+                enc_k,
+                rk,
+                spec_diffuse_token_u64(exec_token),
+            ) == op
+        ) by (bit_vector)
+            requires enc_token == exec_token;
     }
 
     pub open spec fn spec_phase5_rf_on_authorized_drx(eflags: u32, dr7: u64) -> u32 {
@@ -427,7 +469,9 @@ verus! {
             ),
             (spec_phase5_rf_on_authorized_drx(eflags, dr7) & 0x10000u32) != 0u32,
     {
-        assert_bitvector_by({});
+        assert(
+            dr7 != 0u64 ==> (spec_phase5_rf_on_authorized_drx(eflags, dr7) & 0x10000u32) != 0u32
+        ) by (bit_vector);
     }
 
     pub open spec fn spec_poison_sanitized_eflags(eflags: u32) -> u32 {
@@ -439,7 +483,10 @@ verus! {
             (spec_poison_sanitized_eflags(eflags) & 0x100u32) == 0u32,
             (eflags & !0x100u32) == spec_poison_sanitized_eflags(eflags),
     {
-        assert_bitvector_by({});
+        assert(
+            (spec_poison_sanitized_eflags(eflags) & 0x100u32) == 0u32
+                && (eflags & !0x100u32) == spec_poison_sanitized_eflags(eflags)
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -468,7 +515,13 @@ verus! {
                 (spec_safe_exit_inner_rsp(call_entry_rsp).wrapping_add(8u64)) % 16u64 == 0u64
             }),
     {
-        assert_bitvector_by({});
+        assert(
+            (spec_safe_exit_inner_rsp(rsp_entry).wrapping_add(8u64)) % 16u64 == 0u64
+                && spec_safe_exit_inner_rsp(rsp_entry) % 16u64 == 8u64
+                && ((spec_aligned_rsp(initial_rsp).wrapping_add(8u64)) % 16u64 == 0u64)
+                && ((spec_safe_exit_inner_rsp(spec_aligned_rsp(initial_rsp).wrapping_add(8u64)).wrapping_add(8u64)) % 16u64 == 0u64)
+                && ((spec_safe_exit_inner_rsp(initial_rsp.wrapping_sub(8u64)).wrapping_add(8u64)) % 16u64 == 0u64)
+        ) by (bit_vector);
     }
 }
 

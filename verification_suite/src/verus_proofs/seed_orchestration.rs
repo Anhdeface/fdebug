@@ -42,7 +42,10 @@ verus! {
             murmur3_c1().wrapping_mul(murmur3_c1_inv()) == 1u32,
             murmur3_c1_inv().wrapping_mul(murmur3_c1()) == 1u32,
     {
-        assert_bitvector_by({});
+        assert(
+            murmur3_c1().wrapping_mul(murmur3_c1_inv()) == 1u32
+                && murmur3_c1_inv().wrapping_mul(murmur3_c1()) == 1u32
+        ) by (bit_vector);
     }
 
     /// Theorem: Two-sided multiplicative inverse check for C2
@@ -51,7 +54,10 @@ verus! {
             murmur3_c2().wrapping_mul(murmur3_c2_inv()) == 1u32,
             murmur3_c2_inv().wrapping_mul(murmur3_c2()) == 1u32,
     {
-        assert_bitvector_by({});
+        assert(
+            murmur3_c2().wrapping_mul(murmur3_c2_inv()) == 1u32
+                && murmur3_c2_inv().wrapping_mul(murmur3_c2()) == 1u32
+        ) by (bit_vector);
     }
 
     /// Theorem: Murmur3 finalizer and inverse map 0 to 0 (origin preservation)
@@ -60,16 +66,83 @@ verus! {
             murmur3_finalizer(0u32) == 0u32,
             inv_murmur3_finalizer(0u32) == 0u32,
     {
-        assert_bitvector_by({});
+        assert(murmur3_finalizer(0u32) == 0u32 && inv_murmur3_finalizer(0u32) == 0u32) by (bit_vector);
     }
 
     /// Theorem: Two-sided bijectivity of Murmur3 Finalizer (left and right inverse)
+    proof fn lemma_m3_xorshift16_inv(x: u32)
+        ensures
+            ((x ^ (x >> 16u32)) ^ ((x ^ (x >> 16u32)) >> 16u32)) == x,
+    {
+        assert(((x ^ (x >> 16u32)) ^ ((x ^ (x >> 16u32)) >> 16u32)) == x) by (bit_vector);
+    }
+
+    proof fn lemma_m3_xorshift13_inv(x: u32)
+        ensures
+            ((x ^ (x >> 13u32)) ^ ((x ^ (x >> 13u32)) >> 13u32) ^ ((x ^ (x >> 13u32)) >> 26u32)) == x,
+            (((x ^ (x >> 13u32)) ^ (x >> 26u32)) ^ (((x ^ (x >> 13u32)) ^ (x >> 26u32)) >> 13u32)) == x,
+    {
+        assert(
+            ((x ^ (x >> 13u32)) ^ ((x ^ (x >> 13u32)) >> 13u32) ^ ((x ^ (x >> 13u32)) >> 26u32)) == x
+                && (((x ^ (x >> 13u32)) ^ (x >> 26u32)) ^ (((x ^ (x >> 13u32)) ^ (x >> 26u32)) >> 13u32)) == x
+        ) by (bit_vector);
+    }
+
+    proof fn lemma_m3_mul_inv(x: u32, c: u32, cinv: u32)
+        requires c.wrapping_mul(cinv) == 1u32
+        ensures
+            x.wrapping_mul(c).wrapping_mul(cinv) == x,
+            x.wrapping_mul(cinv).wrapping_mul(c) == x,
+    {
+        assert(
+            c.wrapping_mul(cinv) == 1u32
+                ==> (x.wrapping_mul(c).wrapping_mul(cinv) == x
+                    && x.wrapping_mul(cinv).wrapping_mul(c) == x)
+        ) by (bit_vector);
+    }
+
+    proof fn lemma_murmur3_left_inv(x: u32)
+        ensures inv_murmur3_finalizer(murmur3_finalizer(x)) == x,
+    {
+        lemma_murmur3_c1_inverse();
+        lemma_murmur3_c2_inverse();
+        let x1 = x ^ (x >> 16u32);
+        let x2 = x1.wrapping_mul(murmur3_c1());
+        let x3 = x2 ^ (x2 >> 13u32);
+        let x4 = x3.wrapping_mul(murmur3_c2());
+        lemma_m3_xorshift16_inv(x4);
+        lemma_m3_mul_inv(x3, murmur3_c2(), murmur3_c2_inv());
+        assert(((x3 ^ (x3 >> 13u32)) ^ ((x3 ^ (x3 >> 13u32)) >> 26u32)) == (x3 ^ (x3 >> 13u32) ^ (x3 >> 26u32))) by (bit_vector);
+        lemma_m3_xorshift13_inv(x2);
+        lemma_m3_mul_inv(x1, murmur3_c1(), murmur3_c1_inv());
+        lemma_m3_xorshift16_inv(x);
+    }
+
+    proof fn lemma_murmur3_right_inv(x: u32)
+        ensures murmur3_finalizer(inv_murmur3_finalizer(x)) == x,
+    {
+        lemma_murmur3_c1_inverse();
+        lemma_murmur3_c2_inverse();
+        let ix4 = x ^ (x >> 16u32);
+        let ix3 = ix4.wrapping_mul(murmur3_c2_inv());
+        let iy3 = ix3 ^ (ix3 >> 13u32);
+        let ix2 = iy3 ^ (iy3 >> 26u32);
+        let ix1 = ix2.wrapping_mul(murmur3_c1_inv());
+        lemma_m3_xorshift16_inv(ix1);
+        lemma_m3_mul_inv(ix2, murmur3_c1(), murmur3_c1_inv());
+        assert(((ix3 ^ (ix3 >> 13u32)) ^ ((ix3 ^ (ix3 >> 13u32)) >> 26u32)) == (ix3 ^ (ix3 >> 13u32) ^ (ix3 >> 26u32))) by (bit_vector);
+        lemma_m3_xorshift13_inv(ix3);
+        lemma_m3_mul_inv(ix4, murmur3_c2(), murmur3_c2_inv());
+        lemma_m3_xorshift16_inv(x);
+    }
+
     pub proof fn theorem_murmur3_invertible(x: u32)
         ensures
             inv_murmur3_finalizer(murmur3_finalizer(x)) == x,
             murmur3_finalizer(inv_murmur3_finalizer(x)) == x,
     {
-        assert_bitvector_by({});
+        lemma_murmur3_left_inv(x);
+        lemma_murmur3_right_inv(x);
     }
 
     /// Theorem: Murmur3 finalizer is a strict bijection (injective permutation on u32)
@@ -77,7 +150,8 @@ verus! {
         requires a != b
         ensures murmur3_finalizer(a) != murmur3_finalizer(b)
     {
-        assert_bitvector_by({});
+        theorem_murmur3_invertible(a);
+        theorem_murmur3_invertible(b);
     }
 
     // ========================================================================
@@ -134,7 +208,10 @@ verus! {
             spec_inv_pure_bijective_kdf(spec_pure_bijective_kdf(x)) == x,
             spec_pure_bijective_kdf(spec_inv_pure_bijective_kdf(x)) == x,
     {
-        assert_bitvector_by({});
+        theorem_murmur3_invertible(x ^ golden_ratio_32());
+        theorem_murmur3_invertible(x);
+        assert(((x ^ golden_ratio_32()) ^ golden_ratio_32()) == x) by (bit_vector);
+        assert(((inv_murmur3_finalizer(x) ^ golden_ratio_32()) ^ golden_ratio_32()) == inv_murmur3_finalizer(x)) by (bit_vector);
     }
 
     /// Theorem: Hardened KDF is a strict permutation on u32 (Injectivity)
@@ -142,14 +219,15 @@ verus! {
         requires a != b
         ensures spec_pure_bijective_kdf(a) != spec_pure_bijective_kdf(b)
     {
-        assert_bitvector_by({});
+        theorem_hardened_kdf_two_sided_bijectivity(a);
+        theorem_hardened_kdf_two_sided_bijectivity(b);
     }
 
     /// Theorem: Origin fixed-point elimination (f(0) != 0)
     pub proof fn theorem_hardened_kdf_zero_fixed_point_eliminated()
         ensures spec_pure_bijective_kdf(0u32) != 0u32
     {
-        assert_bitvector_by({});
+        assert(spec_pure_bijective_kdf(0u32) != 0u32) by (bit_vector);
     }
 
     // ========================================================================
@@ -182,7 +260,7 @@ verus! {
     pub proof fn theorem_hardened_recompose_breaks_xor_cancellation(b: u32, h: u32, p: u32)
         ensures spec_hardened_recompose(b, h ^ 0x5A5A5A5Au32, p ^ 0x5A5A5A5Au32) != spec_hardened_recompose(b, h, p)
     {
-        assert_bitvector_by({});
+        assert(spec_hardened_recompose(b, h ^ 0x5A5A5A5Au32, p ^ 0x5A5A5A5Au32) != spec_hardened_recompose(b, h, p)) by (bit_vector);
     }
 
     /// Universal Theorem (GAP-12): ARX recomposition eliminates `(b ^ 0x8000_0000, h ^ 0x8000_0000, p)`
@@ -190,7 +268,7 @@ verus! {
     pub proof fn theorem_hardened_recompose_breaks_msb_bh_cancellation(b: u32, h: u32, p: u32)
         ensures spec_hardened_recompose(b ^ 0x8000_0000u32, h ^ 0x8000_0000u32, p) != spec_hardened_recompose(b, h, p)
     {
-        assert_bitvector_by({});
+        assert(spec_hardened_recompose(b ^ 0x8000_0000u32, h ^ 0x8000_0000u32, p) != spec_hardened_recompose(b, h, p)) by (bit_vector);
     }
 
     /// Universal Theorem (GAP-12): ARX recomposition eliminates `(b, h ^ 0x8000_0000, p ^ 0x0004_0000)`
@@ -198,7 +276,7 @@ verus! {
     pub proof fn theorem_hardened_recompose_breaks_msb_hp_cancellation(b: u32, h: u32, p: u32)
         ensures spec_hardened_recompose(b, h ^ 0x8000_0000u32, p ^ 0x0004_0000u32) != spec_hardened_recompose(b, h, p)
     {
-        assert_bitvector_by({});
+        assert(spec_hardened_recompose(b, h ^ 0x8000_0000u32, p ^ 0x0004_0000u32) != spec_hardened_recompose(b, h, p)) by (bit_vector);
     }
 
     /// Universal Theorem (GAP-12): ARX recomposition resists symmetric `(0x5A5A5A5A, 0x5A5A5A5A, 0x5A5A5A5A)`
@@ -208,7 +286,48 @@ verus! {
             spec_hardened_recompose(b ^ 0x5A5A5A5Au32, h ^ 0x5A5A5A5Au32, p ^ 0x5A5A5A5Au32) != spec_hardened_recompose(b, h, p),
             spec_hardened_recompose(b ^ 0x8000_0000u32, h ^ 0x8000_0000u32, p ^ 0x8000_0000u32) != spec_hardened_recompose(b, h, p),
     {
-        assert_bitvector_by({});
+        assert(
+            spec_hardened_recompose(b ^ 0x5A5A5A5Au32, h ^ 0x5A5A5A5Au32, p ^ 0x5A5A5A5Au32) != spec_hardened_recompose(b, h, p)
+                && spec_hardened_recompose(b ^ 0x8000_0000u32, h ^ 0x8000_0000u32, p ^ 0x8000_0000u32) != spec_hardened_recompose(b, h, p)
+        ) by (bit_vector);
+    }
+
+    proof fn lemma_u32_mul_inj(a: u32, b: u32, c: u32, cinv: u32)
+        requires a != b, c.wrapping_mul(cinv) == 1u32
+        ensures a.wrapping_mul(c) != b.wrapping_mul(c)
+    {
+        lemma_m3_mul_inv(a, c, cinv);
+        lemma_m3_mul_inv(b, c, cinv);
+    }
+
+    proof fn lemma_gr_fib_inverses()
+        ensures
+            golden_ratio_32().wrapping_mul(0x144CBC89u32) == 1u32,
+            fibonacci_hash_32().wrapping_mul(0xEBB34377u32) == 1u32,
+    {
+        assert(
+            golden_ratio_32().wrapping_mul(0x144CBC89u32) == 1u32
+                && fibonacci_hash_32().wrapping_mul(0xEBB34377u32) == 1u32
+        ) by (bit_vector);
+    }
+
+    proof fn lemma_u32_xorshift_left1_inj(a: u32, b: u32, shift: u32)
+        requires a != b, shift == 15u32 || shift == 16u32
+        ensures (a ^ ((a >> shift) << 1u32)) != (b ^ ((b >> shift) << 1u32))
+    {
+        if shift == 15u32 {
+            assert(a != b ==> (a ^ ((a >> 15u32) << 1u32)) != (b ^ ((b >> 15u32) << 1u32))) by (bit_vector);
+        } else {
+            assert(a != b ==> (a ^ ((a >> 16u32) << 1u32)) != (b ^ ((b >> 16u32) << 1u32))) by (bit_vector);
+        }
+    }
+
+    proof fn lemma_recompose_out_inj(c1: u32, c2: u32)
+        requires c1 != c2
+        ensures (c1 ^ (c1 >> 16u32)) != (c2 ^ (c2 >> 16u32))
+    {
+        lemma_m3_xorshift16_inv(c1);
+        lemma_m3_xorshift16_inv(c2);
     }
 
     /// Universal Theorem: ARX recomposition is strictly injective in build shard `b`.
@@ -216,7 +335,21 @@ verus! {
         requires b1 != b2
         ensures spec_hardened_recompose(b1, h, p) != spec_hardened_recompose(b2, h, p)
     {
-        assert_bitvector_by({});
+        assert(b1 != b2 ==> b1.rotate_left(1u32).wrapping_add(fibonacci_hash_32()) != b2.rotate_left(1u32).wrapping_add(fibonacci_hash_32())) by (bit_vector);
+        let a1 = b1.rotate_left(1u32).wrapping_add(fibonacci_hash_32());
+        let a2 = b2.rotate_left(1u32).wrapping_add(fibonacci_hash_32());
+        lemma_u32_xorshift_left1_inj(a1, a2, 15u32);
+        lemma_murmur3_c2_inverse();
+        lemma_u32_mul_inj(a1 ^ ((a1 >> 15u32) << 1u32), a2 ^ ((a2 >> 15u32) << 1u32), murmur3_c2(), murmur3_c2_inv());
+        let s1_1 = (a1 ^ ((a1 >> 15u32) << 1u32)).wrapping_mul(murmur3_c2());
+        let s1_2 = (a2 ^ ((a2 >> 15u32) << 1u32)).wrapping_mul(murmur3_c2());
+        let s2_a = (h ^ murmur3_c1()).wrapping_mul(golden_ratio_32());
+        let s2 = (s2_a ^ ((s2_a >> 16u32) << 1u32)).wrapping_mul(murmur3_c2());
+        let p0 = p ^ (p >> 1u32);
+        let s3_a = (p0.rotate_left(14u32)).wrapping_add(murmur3_c2());
+        let s3 = (s3_a ^ ((s3_a >> 15u32) << 1u32)).wrapping_mul(fibonacci_hash_32());
+        assert(s1_1 != s1_2 ==> (s1_1 ^ s2).wrapping_add(s3) != (s1_2 ^ s2).wrapping_add(s3)) by (bit_vector);
+        lemma_recompose_out_inj((s1_1 ^ s2).wrapping_add(s3), (s1_2 ^ s2).wrapping_add(s3));
     }
 
     /// Universal Theorem: ARX recomposition is strictly injective in hardware shard `h`.
@@ -224,7 +357,23 @@ verus! {
         requires h1 != h2
         ensures spec_hardened_recompose(b, h1, p) != spec_hardened_recompose(b, h2, p)
     {
-        assert_bitvector_by({});
+        assert(h1 != h2 ==> (h1 ^ murmur3_c1()) != (h2 ^ murmur3_c1())) by (bit_vector);
+        lemma_gr_fib_inverses();
+        lemma_murmur3_c2_inverse();
+        lemma_u32_mul_inj(h1 ^ murmur3_c1(), h2 ^ murmur3_c1(), golden_ratio_32(), 0x144CBC89u32);
+        let a1 = (h1 ^ murmur3_c1()).wrapping_mul(golden_ratio_32());
+        let a2 = (h2 ^ murmur3_c1()).wrapping_mul(golden_ratio_32());
+        lemma_u32_xorshift_left1_inj(a1, a2, 16u32);
+        lemma_u32_mul_inj(a1 ^ ((a1 >> 16u32) << 1u32), a2 ^ ((a2 >> 16u32) << 1u32), murmur3_c2(), murmur3_c2_inv());
+        let s2_1 = (a1 ^ ((a1 >> 16u32) << 1u32)).wrapping_mul(murmur3_c2());
+        let s2_2 = (a2 ^ ((a2 >> 16u32) << 1u32)).wrapping_mul(murmur3_c2());
+        let s1_a = (b.rotate_left(1u32)).wrapping_add(fibonacci_hash_32());
+        let s1 = (s1_a ^ ((s1_a >> 15u32) << 1u32)).wrapping_mul(murmur3_c2());
+        let p0 = p ^ (p >> 1u32);
+        let s3_a = (p0.rotate_left(14u32)).wrapping_add(murmur3_c2());
+        let s3 = (s3_a ^ ((s3_a >> 15u32) << 1u32)).wrapping_mul(fibonacci_hash_32());
+        assert(s2_1 != s2_2 ==> (s1 ^ s2_1).wrapping_add(s3) != (s1 ^ s2_2).wrapping_add(s3)) by (bit_vector);
+        lemma_recompose_out_inj((s1 ^ s2_1).wrapping_add(s3), (s1 ^ s2_2).wrapping_add(s3));
     }
 
     /// Universal Theorem: ARX recomposition is strictly injective in PE integrity shard `p`.
@@ -232,14 +381,30 @@ verus! {
         requires p1 != p2
         ensures spec_hardened_recompose(b, h, p1) != spec_hardened_recompose(b, h, p2)
     {
-        assert_bitvector_by({});
+        assert(p1 != p2 ==> (p1 ^ (p1 >> 1u32)) != (p2 ^ (p2 >> 1u32))) by (bit_vector);
+        let p0_1 = p1 ^ (p1 >> 1u32);
+        let p0_2 = p2 ^ (p2 >> 1u32);
+        assert(p0_1 != p0_2 ==> p0_1.rotate_left(14u32).wrapping_add(murmur3_c2()) != p0_2.rotate_left(14u32).wrapping_add(murmur3_c2())) by (bit_vector);
+        let a1 = p0_1.rotate_left(14u32).wrapping_add(murmur3_c2());
+        let a2 = p0_2.rotate_left(14u32).wrapping_add(murmur3_c2());
+        lemma_u32_xorshift_left1_inj(a1, a2, 15u32);
+        lemma_gr_fib_inverses();
+        lemma_u32_mul_inj(a1 ^ ((a1 >> 15u32) << 1u32), a2 ^ ((a2 >> 15u32) << 1u32), fibonacci_hash_32(), 0xEBB34377u32);
+        let s3_1 = (a1 ^ ((a1 >> 15u32) << 1u32)).wrapping_mul(fibonacci_hash_32());
+        let s3_2 = (a2 ^ ((a2 >> 15u32) << 1u32)).wrapping_mul(fibonacci_hash_32());
+        let s1_a = (b.rotate_left(1u32)).wrapping_add(fibonacci_hash_32());
+        let s1 = (s1_a ^ ((s1_a >> 15u32) << 1u32)).wrapping_mul(murmur3_c2());
+        let s2_a = (h ^ murmur3_c1()).wrapping_mul(golden_ratio_32());
+        let s2 = (s2_a ^ ((s2_a >> 16u32) << 1u32)).wrapping_mul(murmur3_c2());
+        assert(s3_1 != s3_2 ==> (s1 ^ s2).wrapping_add(s3_1) != (s1 ^ s2).wrapping_add(s3_2)) by (bit_vector);
+        lemma_recompose_out_inj((s1 ^ s2).wrapping_add(s3_1), (s1 ^ s2).wrapping_add(s3_2));
     }
 
     /// Theorem: ARX recomposition shard asymmetry (non-commutativity between shards)
     pub proof fn theorem_hardened_recompose_shard_asymmetry(b: u32)
         ensures spec_hardened_recompose(b, 1u32, 2u32) != spec_hardened_recompose(b, 2u32, 1u32)
     {
-        assert_bitvector_by({});
+        assert(spec_hardened_recompose(b, 1u32, 2u32) != spec_hardened_recompose(b, 2u32, 1u32)) by (bit_vector);
     }
 
     /// Theorem: Zero-sum entropy collapse resistance
@@ -249,7 +414,10 @@ verus! {
             spec_hardened_recompose(0u32, 0u32, 0u32) != 0u32,
             spec_pure_bijective_kdf(spec_hardened_recompose(0u32, 0u32, 0u32)) != 0u32,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_hardened_recompose(0u32, 0u32, 0u32) != 0u32
+                && spec_pure_bijective_kdf(spec_hardened_recompose(0u32, 0u32, 0u32)) != 0u32
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -282,14 +450,14 @@ verus! {
     pub proof fn theorem_legacy_u8_fold_nullspace_defect()
         ensures spec_legacy_u8_fold(0x00030201u32) == 0u8
     {
-        assert_bitvector_by({});
+        assert(spec_legacy_u8_fold(0x00030201u32) == 0u8) by (bit_vector);
     }
 
     /// Theorem: Hardened u8 projection is immune to linear nullspace cancellation
     pub proof fn theorem_hardened_u8_projection_nullspace_immunity()
         ensures spec_hardened_u8_projection(0x00030201u32) != 0u8
     {
-        assert_bitvector_by({});
+        assert(spec_hardened_u8_projection(0x00030201u32) != 0u8) by (bit_vector);
     }
 
     /// Universal Theorem: The 32-bit diffused preimage of `project_u8_hardened` is a strict bijection.
@@ -297,7 +465,22 @@ verus! {
         requires a != b
         ensures spec_hardened_u8_preimage(a) != spec_hardened_u8_preimage(b)
     {
-        assert_bitvector_by({});
+        lemma_gr_fib_inverses();
+        lemma_murmur3_c1_inverse();
+        lemma_u32_mul_inj(a, b, golden_ratio_32(), 0x144CBC89u32);
+        let m1 = a.wrapping_mul(golden_ratio_32());
+        let m2 = b.wrapping_mul(golden_ratio_32());
+        lemma_m3_xorshift16_inv(m1);
+        lemma_m3_xorshift16_inv(m2);
+        let f1 = m1 ^ (m1 >> 16u32);
+        let f2 = m2 ^ (m2 >> 16u32);
+        lemma_u32_mul_inj(f1, f2, murmur3_c1(), murmur3_c1_inv());
+        let d1 = f1.wrapping_mul(murmur3_c1());
+        let d2 = f2.wrapping_mul(murmur3_c1());
+        assert(
+            d1 != d2
+                ==> (d1 ^ (d1 >> 11u32) ^ (d1 >> 22u32)) != (d2 ^ (d2 >> 11u32) ^ (d2 >> 22u32))
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -361,7 +544,7 @@ verus! {
     pub proof fn theorem_arx_fold_symmetric_token_non_cancellation()
         ensures spec_arx_fold_token64(0xDEADBEEFDEADBEEFu64, 0xA5CB9243u32) != 0u32
     {
-        assert_bitvector_by({});
+        assert(spec_arx_fold_token64(0xDEADBEEFDEADBEEFu64, 0xA5CB9243u32) != 0u32) by (bit_vector);
     }
 
     /// Universal Theorem: Any non-zero 64-bit token folds to a non-zero 32-bit value.
@@ -387,7 +570,11 @@ verus! {
             spec_evaluate_dynamic_seed(base, threat_score, poison_token) != base,
             spec_evaluate_dynamic_seed(base, threat_score, poison_token) != 0u32,
     {
-        assert_bitvector_by({});
+        assert(
+            (base != 0u32 && (threat_score != 0u32 || poison_token != 0u64))
+                ==> (spec_evaluate_dynamic_seed(base, threat_score, poison_token) != base
+                    && spec_evaluate_dynamic_seed(base, threat_score, poison_token) != 0u32)
+        ) by (bit_vector);
     }
 
     /// Universal Theorem: `reseed_with_token` post-adjustment guarantees non-zero `u8` fold,
@@ -401,7 +588,12 @@ verus! {
             spec_legacy_u8_fold(out) != 0u8 && out != 0u32 && (!has_token || out != base)
         }),
     {
-        assert_bitvector_by({});
+        assert(
+            (s != 0u32 && (!has_token || s != base))
+                ==> (spec_legacy_u8_fold(spec_ensure_nonzero_u8_fold(s, base, has_token)) != 0u8
+                    && spec_ensure_nonzero_u8_fold(s, base, has_token) != 0u32
+                    && (!has_token || spec_ensure_nonzero_u8_fold(s, base, has_token) != base))
+        ) by (bit_vector);
     }
 
     // ========================================================================
@@ -438,8 +630,8 @@ verus! {
         } else {
             let prev = count_active_shards_in_pairs(n_pairs - 1, pair_map);
             let pair_idx = (n_pairs - 1) as usize;
-            let c0 = if is_active_shard_spec(pair_idx * 2, pair_map) { 1 } else { 0 };
-            let c1 = if is_active_shard_spec(pair_idx * 2 + 1, pair_map) { 1 } else { 0 };
+            let c0: int = if is_active_shard_spec((pair_idx * 2) as usize, pair_map) { 1 } else { 0 };
+            let c1: int = if is_active_shard_spec((pair_idx * 2 + 1) as usize, pair_map) { 1 } else { 0 };
             prev + c0 + c1
         }
     }
@@ -453,8 +645,8 @@ verus! {
         } else {
             let prev = count_decoy_shards_in_pairs(n_pairs - 1, pair_map);
             let pair_idx = (n_pairs - 1) as usize;
-            let c0 = if is_decoy_shard_spec(pair_idx * 2, pair_map) { 1 } else { 0 };
-            let c1 = if is_decoy_shard_spec(pair_idx * 2 + 1, pair_map) { 1 } else { 0 };
+            let c0: int = if is_decoy_shard_spec((pair_idx * 2) as usize, pair_map) { 1 } else { 0 };
+            let c1: int = if is_decoy_shard_spec((pair_idx * 2 + 1) as usize, pair_map) { 1 } else { 0 };
             prev + c0 + c1
         }
     }
@@ -463,10 +655,10 @@ verus! {
     pub proof fn lemma_pair_has_exactly_one_active(k: usize, pair_map: u64)
         requires k < 64
         ensures {
-            let s0 = is_active_shard_spec(2 * k, pair_map);
-            let s1 = is_active_shard_spec(2 * k + 1, pair_map);
-            let d0 = is_decoy_shard_spec(2 * k, pair_map);
-            let d1 = is_decoy_shard_spec(2 * k + 1, pair_map);
+            let s0 = is_active_shard_spec((2 * k) as usize, pair_map);
+            let s1 = is_active_shard_spec((2 * k + 1) as usize, pair_map);
+            let d0 = is_decoy_shard_spec((2 * k) as usize, pair_map);
+            let d1 = is_decoy_shard_spec((2 * k + 1) as usize, pair_map);
             ((s0 && !s1) || (!s0 && s1)) && (s0 != d0) && (s1 != d1) && ((d0 && !d1) || (!d0 && d1))
         },
     {
@@ -501,7 +693,7 @@ verus! {
         ensures {
             let active_count = count_active_shards_in_pairs(64, pair_map);
             let decoy_count = count_decoy_shards_in_pairs(64, pair_map);
-            let total_shards = 128;
+            let total_shards: int = 128;
             active_count == 64 && decoy_count == 64 && (active_count + decoy_count) == total_shards
         },
     {
@@ -516,7 +708,7 @@ verus! {
     /// Shard encoding: encoded = (val <<< (idx % 32)) ^ mask
     pub open spec fn spec_encode_shard(val: u32, idx: usize, mask: u32) -> u32 {
         let shift = (idx % 32) as u32;
-        let rot = if shift == 0 { val } else { (val << shift) | (val >> (32u32 - shift)) };
+        let rot = if shift == 0 { val } else { (val << shift) | (val >> ((32u32 - shift) as u32)) };
         rot ^ mask
     }
 
@@ -524,7 +716,7 @@ verus! {
     pub open spec fn spec_decode_shard(encoded: u32, idx: usize, mask: u32) -> u32 {
         let shift = (idx % 32) as u32;
         let unmasked = encoded ^ mask;
-        if shift == 0 { unmasked } else { (unmasked >> shift) | (unmasked << (32u32 - shift)) }
+        if shift == 0 { unmasked } else { (unmasked >> shift) | (unmasked << ((32u32 - shift) as u32)) }
     }
 
     /// Theorem: Shard encoding and decoding form an exact two-sided round-trip identity
@@ -533,7 +725,10 @@ verus! {
             spec_decode_shard(spec_encode_shard(val, idx, mask), idx, mask) == val,
             spec_encode_shard(spec_decode_shard(val, idx, mask), idx, mask) == val,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_decode_shard(spec_encode_shard(val, idx, mask), idx, mask) == val
+                && spec_encode_shard(spec_decode_shard(val, idx, mask), idx, mask) == val
+        ) by (bit_vector);
     }
 
     /// Theorem: Zero contribution encodes to the mask itself and unmasks back to zero
@@ -542,7 +737,10 @@ verus! {
             spec_encode_shard(0u32, idx, mask) == mask,
             spec_decode_shard(mask, idx, mask) == 0u32,
     {
-        assert_bitvector_by({});
+        assert(
+            spec_encode_shard(0u32, idx, mask) == mask
+                && spec_decode_shard(mask, idx, mask) == 0u32
+        ) by (bit_vector);
     }
 }
 

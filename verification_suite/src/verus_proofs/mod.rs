@@ -14,9 +14,11 @@ pub use verus_builtin::*;
 pub use verus_builtin_macros::verus;
 
 #[cfg(verus_keep_ghost)]
-use builtin::*;
+use verus_builtin::*;
 #[cfg(verus_keep_ghost)]
-use builtin_macros::*;
+use verus_builtin_macros::*;
+#[cfg(verus_keep_ghost)]
+use vstd::array::ArrayAdditionalSpecFns;
 
 pub mod anti_debug_invariants;
 pub mod anti_dump_decoy_invariants;
