@@ -554,60 +554,71 @@ verus! {
     {
         assert((seq & 1u64) != 0u64 ==> (seq.wrapping_add(1u64) & 1u64) == 0u64) by (bit_vector);
     }
+
+    // Verified executable companions locked to `spec_*` by Z3 postconditions
+    #[inline(always)]
+    pub fn exec_page_align_region(addr: usize, size: usize) -> (ret: (usize, usize))
+        ensures ret == (spec_page_align_base(addr), spec_page_align_size(addr, size))
+    {
+        let aligned_base = addr & !0xFFFusize;
+        if size == 0 {
+            return (aligned_base, 0);
+        }
+        let end_unaligned = addr.saturating_add(size);
+        let end_aligned = end_unaligned.saturating_add(0xFFFusize) & !0xFFFusize;
+        (aligned_base, end_aligned.saturating_sub(aligned_base))
+    }
+
+    #[inline(always)]
+    pub fn exec_evaluate_kuser_liveness(
+        current_time: u64,
+        last_heartbeat: u64,
+        is_heavy_load: bool,
+    ) -> (ret: bool)
+        ensures ret == spec_evaluate_kuser_liveness(current_time, last_heartbeat, is_heavy_load)
+    {
+        if last_heartbeat == 0 {
+            return false;
+        }
+        let threshold = if is_heavy_load {
+            100_000_000u64
+        } else {
+            50_000_000u64
+        };
+        current_time.saturating_sub(last_heartbeat) > threshold
+    }
+
+    #[inline(always)]
+    pub fn exec_validate_dos_lfanew(e_magic: u16, e_lfanew: i32) -> (ret: bool)
+        ensures ret == spec_validate_dos_lfanew(e_magic, e_lfanew)
+    {
+        e_magic == 0x5A4Du16 && e_lfanew >= 64i32 && e_lfanew <= 0x10_0000i32
+    }
+
+    #[inline(always)]
+    pub fn exec_nonzero_golden_hash(raw: u32) -> (ret: u32)
+        ensures ret == spec_nonzero_golden_hash(raw)
+    {
+        if raw == 0 {
+            0x9E37_79B9u32
+        } else {
+            raw
+        }
+    }
+
+    #[inline(always)]
+    pub fn exec_decoy_checksum_step(acc: u32, byte: u8) -> (ret: u32)
+        ensures ret == spec_decoy_checksum_step(acc, byte)
+    {
+        acc.wrapping_add(byte as u32)
+            .wrapping_mul(31u32)
+            .wrapping_add(1u32)
+    }
 }
 
 // ============================================================================
 // EXECUTABLE REFERENCE COMPANIONS (FOR BOLERO CROSS-CHECKING)
 // ============================================================================
-
-#[inline(always)]
-pub fn exec_page_align_region(addr: usize, size: usize) -> (usize, usize) {
-    let aligned_base = addr & !0xFFF;
-    if size == 0 {
-        return (aligned_base, 0);
-    }
-    let end_unaligned = addr.saturating_add(size);
-    let end_aligned = end_unaligned.saturating_add(0xFFF) & !0xFFF;
-    (aligned_base, end_aligned.saturating_sub(aligned_base))
-}
-
-#[inline(always)]
-pub fn exec_evaluate_kuser_liveness(
-    current_time: u64,
-    last_heartbeat: u64,
-    is_heavy_load: bool,
-) -> bool {
-    if last_heartbeat == 0 {
-        return false;
-    }
-    let threshold = if is_heavy_load {
-        100_000_000u64
-    } else {
-        50_000_000u64
-    };
-    current_time.saturating_sub(last_heartbeat) > threshold
-}
-
-#[inline(always)]
-pub fn exec_validate_dos_lfanew(e_magic: u16, e_lfanew: i32) -> bool {
-    e_magic == 0x5A4D && (64..=0x10_0000).contains(&e_lfanew)
-}
-
-#[inline(always)]
-pub fn exec_nonzero_golden_hash(raw: u32) -> u32 {
-    if raw == 0 {
-        0x9E37_79B9
-    } else {
-        raw
-    }
-}
-
-#[inline(always)]
-pub fn exec_decoy_checksum_step(acc: u32, byte: u8) -> u32 {
-    acc.wrapping_add(byte as u32)
-        .wrapping_mul(31)
-        .wrapping_add(1)
-}
 
 #[inline]
 fn exec_decoy_modrm_len(p: &[u8; 16], modrm_idx: usize) -> usize {

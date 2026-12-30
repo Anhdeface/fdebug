@@ -332,6 +332,56 @@ verus! {
         ) by (bit_vector);
     }
 
+    // Verified executable companions locked to `spec_*` by Z3 postconditions
+    #[inline(always)]
+    pub fn exec_splitmix64_core(token: u64, current_hash: u32) -> (ret: u64)
+        ensures ret == spec_splitmix64_core(token, current_hash)
+    {
+        let mut mixed =
+            (token.rotate_left(13) ^ (current_hash as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15u64);
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EBu64);
+        let res = mixed ^ (mixed >> 31);
+        assert(token.rotate_left(13) == spec_rotl64_13(token)) by (bit_vector);
+        res
+    }
+
+    #[inline(always)]
+    pub fn exec_evolve_match(token: u64, current_hash: u32) -> (ret: u64)
+        ensures ret == spec_evolve_match(token, current_hash)
+    {
+        let core = exec_splitmix64_core(token, current_hash);
+        if core == 0 || core == 0xDEAD_DEAD_DEAD_DEADu64 {
+            core ^ 0x1337_C0DE_5A5A_A5A5u64
+        } else {
+            core
+        }
+    }
+
+    #[inline(always)]
+    pub fn exec_evolve_mismatch_core(token: u64) -> (ret: u64)
+        ensures ret == spec_evolve_mismatch_core(token)
+    {
+        let res = (token ^ 0xBAAD_F00D_CAFE_BABEu64)
+            .rotate_left(13)
+            .wrapping_mul(0x517C_C1B7_2722_0A95u64)
+            .wrapping_add(1);
+        assert((token ^ 0xBAAD_F00D_CAFE_BABEu64).rotate_left(13) == spec_rotl64_13(token ^ 0xBAAD_F00D_CAFE_BABEu64)) by (bit_vector);
+        res
+    }
+
+    #[inline(always)]
+    pub fn exec_evolve_mismatch(token: u64) -> (ret: u64)
+        ensures ret == spec_evolve_mismatch(token)
+    {
+        let core = exec_evolve_mismatch_core(token);
+        if core == 0 || core == 0xDEAD_DEAD_DEAD_DEADu64 {
+            core ^ 0x1337_C0DE_5A5A_A5A5u64
+        } else {
+            core
+        }
+    }
+
     // ========================================================================
     // 4. 1KB SHARD PARTITIONING & PE HEADER / ANCHOR BOUNDS SAFETY
     // ========================================================================
@@ -441,20 +491,69 @@ verus! {
         }),
     {
     }
+    #[inline(always)]
+    pub fn exec_pe_headers_valid(
+        e_lfanew: i32,
+        opt_size: u16,
+        num_sections: u16,
+        size_of_headers: u32,
+    ) -> (ret: bool)
+        ensures
+            ret == spec_pe_headers_valid(
+                e_lfanew as int,
+                opt_size as int,
+                num_sections as int,
+                size_of_headers as int,
+            ),
+    {
+        if e_lfanew < 64 || e_lfanew > 0x10_0000 {
+            return false;
+        }
+        if opt_size < 240 || num_sections == 0 || num_sections > 96 {
+            return false;
+        }
+        let sec_hdr_off = (e_lfanew as usize) + 24 + (opt_size as usize);
+        let sec_bytes = (num_sections as usize) * 40;
+        let headers_end = sec_hdr_off + sec_bytes;
+        headers_end <= (size_of_headers as usize)
+    }
+
+    #[inline(always)]
+    pub fn exec_anchor_adjusted_bounds(
+        text_rva: u32,
+        text_size: u32,
+        base_addr: usize,
+        anchor_addr: usize,
+    ) -> (ret: Option<(u32, u32)>)
+        ensures
+            match ret {
+                Some(pair) => {
+                    (text_rva as nat) + (text_size as nat) <= (u32::MAX as nat)
+                        && pair == spec_anchor_adjusted_bounds(text_rva, text_size, base_addr, anchor_addr)
+                }
+                None => (text_rva as nat) + (text_size as nat) > (u32::MAX as nat),
+            },
+    {
+        let text_end = match text_rva.checked_add(text_size) {
+            Some(v) => v,
+            None => return None,
+        };
+        if anchor_addr >= base_addr {
+            let delta = anchor_addr - base_addr;
+            if delta <= (u32::MAX as usize) {
+                let anchor_rva = delta as u32;
+                if anchor_rva >= text_rva && anchor_rva < text_end {
+                    return Some((anchor_rva, text_end - anchor_rva));
+                }
+            }
+        }
+        Some((text_rva, text_size))
+    }
 }
 
 // ============================================================================
 // EXECUTABLE COMPANION FUNCTIONS FOR BOLERO DIFFERENTIAL CROSS-CHECKING
 // ============================================================================
-
-#[inline(always)]
-pub fn exec_splitmix64_core(token: u64, current_hash: u32) -> u64 {
-    let mut mixed =
-        (token.rotate_left(13) ^ (current_hash as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    mixed ^ (mixed >> 31)
-}
 
 #[inline(always)]
 pub fn exec_inv_splitmix64_core(evolved: u64, current_hash: u32) -> u64 {
@@ -468,82 +567,8 @@ pub fn exec_inv_splitmix64_core(evolved: u64, current_hash: u32) -> u64 {
 }
 
 #[inline(always)]
-pub fn exec_evolve_match(token: u64, current_hash: u32) -> u64 {
-    let core = exec_splitmix64_core(token, current_hash);
-    if core == 0 || core == 0xDEAD_DEAD_DEAD_DEAD {
-        core ^ 0x1337_C0DE_5A5A_A5A5
-    } else {
-        core
-    }
-}
-
-#[inline(always)]
-pub fn exec_evolve_mismatch_core(token: u64) -> u64 {
-    (token ^ 0xBAAD_F00D_CAFE_BABE)
-        .rotate_left(13)
-        .wrapping_mul(0x517C_C1B7_2722_0A95)
-        .wrapping_add(1)
-}
-
-#[inline(always)]
 pub fn exec_inv_evolve_mismatch_core(evolved: u64) -> u64 {
     let unadd = evolved.wrapping_sub(1);
     let unmul = unadd.wrapping_mul(0x2040_003D_7809_70BD);
     unmul.rotate_right(13) ^ 0xBAAD_F00D_CAFE_BABE
-}
-
-#[inline(always)]
-pub fn exec_evolve_mismatch(token: u64) -> u64 {
-    let core = exec_evolve_mismatch_core(token);
-    if core == 0 || core == 0xDEAD_DEAD_DEAD_DEAD {
-        core ^ 0x1337_C0DE_5A5A_A5A5
-    } else {
-        core
-    }
-}
-
-#[inline(always)]
-pub fn exec_pe_headers_valid(
-    e_lfanew: i32,
-    opt_size: u16,
-    num_sections: u16,
-    size_of_headers: u32,
-) -> bool {
-    if !(64..=0x10_0000).contains(&e_lfanew) {
-        return false;
-    }
-    if opt_size < 240 || num_sections == 0 || num_sections > 96 {
-        return false;
-    }
-    let Some(sec_hdr_off) = (e_lfanew as usize)
-        .checked_add(24)
-        .and_then(|v| v.checked_add(opt_size as usize))
-    else {
-        return false;
-    };
-    let Some(sec_bytes) = (num_sections as usize).checked_mul(40) else {
-        return false;
-    };
-    let Some(headers_end) = sec_hdr_off.checked_add(sec_bytes) else {
-        return false;
-    };
-    headers_end <= size_of_headers as usize
-}
-
-#[inline(always)]
-pub fn exec_anchor_adjusted_bounds(
-    text_rva: u32,
-    text_size: u32,
-    base_addr: usize,
-    anchor_addr: usize,
-) -> Option<(u32, u32)> {
-    let text_end = text_rva.checked_add(text_size)?;
-    if let Some(delta) = anchor_addr.checked_sub(base_addr) {
-        if let Ok(anchor_rva) = u32::try_from(delta) {
-            if anchor_rva >= text_rva && anchor_rva < text_end {
-                return Some((anchor_rva, text_end - anchor_rva));
-            }
-        }
-    }
-    Some((text_rva, text_size))
 }

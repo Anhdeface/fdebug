@@ -433,21 +433,37 @@ verus! {
         }),
     {
     }
+    #[inline(always)]
+    pub fn exec_soft_corruption_delay_ms(score: u32, cap_ms: u64) -> (ret: u64)
+        ensures ret == spec_soft_corruption_delay_ms(score, cap_ms)
+    {
+        if score < 50 {
+            0
+        } else {
+            let delta = (score - 50) as u64;
+            let prod = delta.saturating_mul(delta);
+            proof {
+                let d_nat = delta as nat;
+                let max_u64 = u64::MAX as nat;
+                if d_nat * d_nat > max_u64 {
+                    assert(prod == u64::MAX);
+                    assert(cap_ms <= u64::MAX);
+                } else {
+                    assert(prod as nat == d_nat * d_nat);
+                }
+            }
+            if prod >= cap_ms {
+                cap_ms
+            } else {
+                prod
+            }
+        }
+    }
 }
 
 // ============================================================================
 // EXECUTABLE COMPANION FUNCTIONS FOR BOLERO CROSS-CHECKING
 // ============================================================================
-
-#[inline(always)]
-pub fn exec_soft_corruption_delay_ms(score: u32, cap_ms: u64) -> u64 {
-    if score < 50 {
-        0
-    } else {
-        let delta = score.saturating_sub(50) as u64;
-        delta.saturating_mul(delta).min(cap_ms)
-    }
-}
 
 #[inline(always)]
 pub fn exec_init_veh_state(

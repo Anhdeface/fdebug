@@ -742,6 +742,84 @@ verus! {
                 && spec_decode_shard(mask, idx, mask) == 0u32
         ) by (bit_vector);
     }
+
+    // Verified executable companions locked to `spec_*` by Z3 postconditions
+    #[inline(always)]
+    pub fn exec_murmur3_finalizer(mut x: u32) -> (ret: u32)
+        ensures ret == murmur3_finalizer(x)
+    {
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x85EBCA6Bu32);
+        x ^= x >> 13;
+        x = x.wrapping_mul(0xC2B2AE35u32);
+        x ^ (x >> 16)
+    }
+
+    #[inline(always)]
+    pub fn exec_pure_bijective_kdf(x: u32) -> (ret: u32)
+        ensures ret == spec_pure_bijective_kdf(x)
+    {
+        let offset = x ^ 0x9E3779B9u32;
+        exec_murmur3_finalizer(offset)
+    }
+
+    #[inline(always)]
+    pub fn exec_hardened_recompose(b: u32, h: u32, p: u32) -> (ret: u32)
+        ensures ret == spec_hardened_recompose(b, h, p)
+    {
+        let s1_a = (b.rotate_left(1)).wrapping_add(0x61C88647u32);
+        let s1 = (s1_a ^ ((s1_a >> 15) << 1)).wrapping_mul(0xC2B2AE35u32);
+
+        let s2_a = (h ^ 0x85EBCA6Bu32).wrapping_mul(0x9E3779B9u32);
+        let s2 = (s2_a ^ ((s2_a >> 16) << 1)).wrapping_mul(0xC2B2AE35u32);
+
+        let p0 = p ^ (p >> 1);
+        let s3_a = (p0.rotate_left(14)).wrapping_add(0xC2B2AE35u32);
+        let s3 = (s3_a ^ ((s3_a >> 15) << 1)).wrapping_mul(0x61C88647u32);
+
+        let combined = (s1 ^ s2).wrapping_add(s3);
+        combined ^ (combined >> 16)
+    }
+
+    #[inline(always)]
+    pub fn exec_project_u8_hardened(seed: u32) -> (ret: u8)
+        ensures ret == spec_hardened_u8_projection(seed)
+    {
+        let mixed = seed.wrapping_mul(0x9E3779B9u32);
+        let folded = mixed ^ (mixed >> 16);
+        let diffused = folded.wrapping_mul(0x85EBCA6Bu32);
+        ((diffused ^ (diffused >> 11) ^ (diffused >> 22)) & 0xFF) as u8
+    }
+
+    #[inline(always)]
+    pub fn exec_arx_fold_token64(token: u64, domain_sep: u32) -> (ret: u32)
+        ensures ret == spec_arx_fold_token64(token, domain_sep)
+    {
+        let low = token as u32;
+        let high = (token >> 32) as u32;
+        let u1 = (low.wrapping_add(domain_sep)).wrapping_mul(0x9E3779B9u32);
+        let u2 = ((high.rotate_left(11)) ^ 0x85EBCA6Bu32).wrapping_mul(0xC2B2AE35u32);
+        let res = (u1 ^ u2).rotate_right(7).wrapping_add(u1);
+        if token != 0 && res == 0 {
+            0x9E3779B9u32
+        } else {
+            res
+        }
+    }
+
+    #[inline(always)]
+    pub fn exec_is_active_shard(index: usize, pair_map: u64) -> (ret: bool)
+        ensures ret == is_active_shard_spec(index, pair_map)
+    {
+        if index >= 128 {
+            false
+        } else {
+            let pair_index = (index / 2) as u32;
+            let is_second = (index % 2) == 1;
+            let bit_val = ((pair_map >> pair_index) & 1) == 1;
+            is_second == bit_val
+        }
+    }
 }
 
 // ============================================================================
@@ -756,16 +834,6 @@ pub const GOLDEN_RATIO_32_CONST: u32 = 0x9E3779B9;
 pub const FIBONACCI_HASH_32_CONST: u32 = 0x61C88647;
 
 #[inline(always)]
-pub fn exec_murmur3_finalizer(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(MURMUR3_C1_32);
-    x ^= x >> 13;
-    x = x.wrapping_mul(MURMUR3_C2_32);
-    x ^= x >> 16;
-    x
-}
-
-#[inline(always)]
 pub fn exec_inv_murmur3_finalizer(y5: u32) -> u32 {
     let x4 = y5 ^ (y5 >> 16);
     let x3 = x4.wrapping_mul(MURMUR3_C2_INV_32);
@@ -776,53 +844,9 @@ pub fn exec_inv_murmur3_finalizer(y5: u32) -> u32 {
 }
 
 #[inline(always)]
-pub fn exec_pure_bijective_kdf(x: u32) -> u32 {
-    let offset = x ^ GOLDEN_RATIO_32_CONST;
-    exec_murmur3_finalizer(offset)
-}
-
-#[inline(always)]
 pub fn exec_inv_pure_bijective_kdf(y: u32) -> u32 {
     let unmixed = exec_inv_murmur3_finalizer(y);
     unmixed ^ GOLDEN_RATIO_32_CONST
-}
-
-#[inline(always)]
-pub fn exec_hardened_recompose(b: u32, h: u32, p: u32) -> u32 {
-    let s1_a = (b.rotate_left(1)).wrapping_add(FIBONACCI_HASH_32_CONST);
-    let s1 = (s1_a ^ ((s1_a >> 15) << 1)).wrapping_mul(MURMUR3_C2_32);
-
-    let s2_a = (h ^ MURMUR3_C1_32).wrapping_mul(GOLDEN_RATIO_32_CONST);
-    let s2 = (s2_a ^ ((s2_a >> 16) << 1)).wrapping_mul(MURMUR3_C2_32);
-
-    let p0 = p ^ (p >> 1);
-    let s3_a = (p0.rotate_left(14)).wrapping_add(MURMUR3_C2_32);
-    let s3 = (s3_a ^ ((s3_a >> 15) << 1)).wrapping_mul(FIBONACCI_HASH_32_CONST);
-
-    let combined = (s1 ^ s2).wrapping_add(s3);
-    combined ^ (combined >> 16)
-}
-
-#[inline(always)]
-pub fn exec_project_u8_hardened(seed: u32) -> u8 {
-    let mixed = seed.wrapping_mul(GOLDEN_RATIO_32_CONST);
-    let folded = mixed ^ (mixed >> 16);
-    let diffused = folded.wrapping_mul(MURMUR3_C1_32);
-    ((diffused ^ (diffused >> 11) ^ (diffused >> 22)) & 0xFF) as u8
-}
-
-#[inline(always)]
-pub fn exec_arx_fold_token64(token: u64, domain_sep: u32) -> u32 {
-    let low = token as u32;
-    let high = (token >> 32) as u32;
-    let u1 = (low.wrapping_add(domain_sep)).wrapping_mul(GOLDEN_RATIO_32_CONST);
-    let u2 = ((high.rotate_left(11)) ^ MURMUR3_C1_32).wrapping_mul(MURMUR3_C2_32);
-    let res = (u1 ^ u2).rotate_right(7).wrapping_add(u1);
-    if token != 0 && res == 0 {
-        GOLDEN_RATIO_32_CONST
-    } else {
-        res
-    }
 }
 
 #[inline(always)]
@@ -880,18 +904,6 @@ pub fn exec_hardened_u8_preimage(seed: u32) -> u32 {
 pub fn exec_reconstruct_seed(build_seed: u32, hw_entropy: u32, pe_hash: u32) -> u32 {
     let combined = build_seed ^ hw_entropy ^ pe_hash;
     exec_murmur3_finalizer(combined)
-}
-
-#[inline(always)]
-pub fn exec_is_active_shard(index: usize, pair_map: u64) -> bool {
-    if index >= 128 {
-        false
-    } else {
-        let pair_index = (index / 2) as u32;
-        let is_second = (index % 2) == 1;
-        let bit_val = ((pair_map >> pair_index) & 1) == 1;
-        is_second == bit_val
-    }
 }
 
 #[inline(always)]

@@ -468,16 +468,62 @@ verus! {
         }),
     {
     }
+    #[inline(always)]
+    pub fn exec_compute_token_checksum(token: u64) -> (ret: u64)
+        ensures ret == spec_compute_token_checksum(token)
+    {
+        token.wrapping_mul(0x9E37_79B9_7F4A_7C15u64) ^ 0xA5A5_5A5A_C3C3_3C3Cu64
+    }
+
+    #[inline(always)]
+    pub fn exec_evaluate_timing_decision(
+        sample_count: usize,
+        jitter: u64,
+        delta: u64,
+        avg: u64,
+        mad_threshold: u64,
+        is_terminal: bool,
+    ) -> (ret: bool)
+        ensures ret == spec_evaluate_timing_decision(sample_count, jitter, delta, avg, mad_threshold, is_terminal)
+    {
+        if sample_count < 5 || jitter < 50 {
+            false
+        } else {
+            let mult = if is_terminal { 8u64 } else { 5u64 };
+            let scaled = avg.saturating_mul(mult);
+            let gate = if scaled > mad_threshold { scaled } else { mad_threshold };
+            delta > gate
+        }
+    }
+
+    #[inline(always)]
+    pub fn exec_constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> (ret: bool)
+        ensures ret <==> forall|j: int| 0 <= j < 32 ==> a[j] == b[j]
+    {
+        let mut diff: u8 = 0u8;
+        let mut i: usize = 0usize;
+        while i < 32
+            invariant
+                0 <= i <= 32,
+                (diff == 0u8) <==> forall|j: int| 0 <= j < i ==> a[j] == b[j],
+            decreases 32 - i,
+        {
+            let ai = a[i];
+            let bi = b[i];
+            let x = ai ^ bi;
+            let next_diff = diff | x;
+            assert(((next_diff == 0u8) <==> (diff == 0u8 && x == 0u8)) && ((x == 0u8) <==> (ai == bi))) by (bit_vector)
+                requires next_diff == (diff | x), x == (ai ^ bi);
+            diff = next_diff;
+            i += 1;
+        }
+        diff == 0u8
+    }
 }
 
 // ============================================================================
 // EXECUTABLE COMPANION FUNCTIONS FOR BOLERO CROSS-CHECKING
 // ============================================================================
-
-#[inline(always)]
-pub fn exec_compute_token_checksum(token: u64) -> u64 {
-    token.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_C3C3_3C3C
-}
 
 #[inline(always)]
 pub fn exec_inv_token_checksum(checksum: u64) -> u64 {
@@ -496,34 +542,6 @@ pub fn exec_inv_rotate_dv_token(next_token: u64, is_safe: bool) -> u64 {
     next_token
         .wrapping_sub(c)
         .wrapping_mul(0xF1DE_83E1_9937_733D)
-}
-
-#[inline(always)]
-pub fn exec_evaluate_timing_decision(
-    sample_count: usize,
-    jitter: u64,
-    delta: u64,
-    avg: u64,
-    mad_threshold: u64,
-    is_terminal: bool,
-) -> bool {
-    if sample_count < 5 || jitter < 50 {
-        false
-    } else {
-        let mult = if is_terminal { 8u64 } else { 5u64 };
-        delta > avg.saturating_mul(mult).max(mad_threshold)
-    }
-}
-
-#[inline(always)]
-pub fn exec_constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    let mut i = 0;
-    while i < 32 {
-        diff |= a[i] ^ b[i];
-        i += 1;
-    }
-    diff == 0
 }
 
 #[inline(always)]

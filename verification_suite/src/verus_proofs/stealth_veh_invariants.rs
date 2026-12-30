@@ -523,32 +523,35 @@ verus! {
                 && ((spec_safe_exit_inner_rsp(initial_rsp.wrapping_sub(8u64)).wrapping_add(8u64)) % 16u64 == 0u64)
         ) by (bit_vector);
     }
+
+    #[inline(always)]
+    pub fn exec_evaluate_veh_phase1(
+        exc_addr: u64,
+        rip: u64,
+        text_start: u64,
+        text_size: u64,
+        exception_code: u32,
+    ) -> (ret: i32)
+        ensures ret == spec_evaluate_veh_phase1(exc_addr, rip, text_start, text_size, exception_code)
+    {
+        if exception_code == 0x8000_0001u32 {
+            -1
+        } else {
+            let text_end = text_start.saturating_add(text_size);
+            if (exc_addr < text_start || exc_addr >= text_end)
+                && (rip < text_start || rip >= text_end)
+            {
+                0
+            } else {
+                -1
+            }
+        }
+    }
 }
 
 // ============================================================================
 // EXECUTABLE REFERENCE COMPANIONS (FOR BOLERO CROSS-CHECKING)
 // ============================================================================
-
-#[inline(always)]
-pub fn exec_evaluate_veh_phase1(
-    exc_addr: u64,
-    rip: u64,
-    text_start: u64,
-    text_size: u64,
-    exception_code: u32,
-) -> i32 {
-    if exception_code == 0x8000_0001 {
-        -1
-    } else {
-        let text_end = text_start.saturating_add(text_size);
-        if (exc_addr < text_start || exc_addr >= text_end) && (rip < text_start || rip >= text_end)
-        {
-            0
-        } else {
-            -1
-        }
-    }
-}
 
 #[inline(always)]
 pub fn exec_valid_frame_ptr(rip: u64, rsp: u64, stack_limit: u64, stack_base: u64) -> bool {

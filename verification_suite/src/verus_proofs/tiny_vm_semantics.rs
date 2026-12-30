@@ -524,6 +524,15 @@ verus! {
         ) by (bit_vector);
     }
 
+    #[inline(always)]
+    pub fn exec_anti_trace_mutate_key(k: u8) -> (ret: u8)
+        ensures ret == spec_anti_trace_mutate_key(k)
+    {
+        let res = k.wrapping_add(0x37).rotate_left(6);
+        assert(((k.wrapping_add(0x37u8)) << 6u8) | ((k.wrapping_add(0x37u8)) >> 2u8) == k.wrapping_add(0x37u8).rotate_left(6u32)) by (bit_vector);
+        res
+    }
+
     pub open spec fn spec_dynamic_str_encode(v: u8, salt: u8, trans_type: u64) -> u8 {
         if trans_type == 0u64 {
             ((v >> 3u8) | (v << 5u8)) ^ salt
@@ -754,11 +763,6 @@ pub fn exec_mode_h_next_key(key: u8, raw_byte: u8, global_entropy: u8) -> u8 {
     let s2 = s1 ^ ((s1 << 1) ^ 0x3C);
     let nl = ((s2 >> 2) & (s2 >> 3)) & 1;
     (s2 ^ nl) ^ global_entropy
-}
-
-#[inline(always)]
-pub fn exec_anti_trace_mutate_key(k: u8) -> u8 {
-    k.wrapping_add(0x37).rotate_left(6)
 }
 
 #[inline(always)]

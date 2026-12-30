@@ -282,34 +282,44 @@ verus! {
     {
     }
 
+    #[inline(always)]
+    pub fn exec_latch_vm_key_step(cur_vm: u8, entropy_byte: u8) -> (ret: u8)
+        ensures ret == spec_latch_vm_key_step(cur_vm, entropy_byte)
+    {
+        let latched = cur_vm | 0x80u8;
+        let mixed = (latched.wrapping_mul(37u8) ^ (entropy_byte | 1u8)) | 0x80u8;
+        if mixed == cur_vm || mixed == 0x42u8 {
+            (mixed ^ 1u8) | 0x80u8
+        } else {
+            mixed
+        }
+    }
+
+    #[inline(always)]
+    pub fn exec_readonly_section_extent(virtual_size: u32, size_of_raw_data: u32) -> (ret: u32)
+        ensures ret == spec_readonly_section_extent(virtual_size, size_of_raw_data)
+    {
+        if virtual_size >= size_of_raw_data {
+            virtual_size
+        } else {
+            size_of_raw_data
+        }
+    }
+
+    #[inline(always)]
+    pub fn exec_seqlock_read_status(seq1: u64, seq2: u64) -> (ret: u8)
+        ensures ret == spec_seqlock_read_status(seq1, seq2)
+    {
+        if seq1 == 0 {
+            0
+        } else if (seq1 % 2) != 0 || seq1 != seq2 {
+            1
+        } else {
+            2
+        }
+    }
+
 } // verus!
-
-#[inline(always)]
-pub fn exec_latch_vm_key_step(cur_vm: u8, entropy_byte: u8) -> u8 {
-    let latched = cur_vm | 0x80;
-    let mixed = (latched.wrapping_mul(37) ^ (entropy_byte | 1)) | 0x80;
-    if mixed == cur_vm || mixed == 0x42 {
-        (mixed ^ 1) | 0x80
-    } else {
-        mixed
-    }
-}
-
-#[inline(always)]
-pub fn exec_readonly_section_extent(virtual_size: u32, size_of_raw_data: u32) -> u32 {
-    virtual_size.max(size_of_raw_data)
-}
-
-#[inline(always)]
-pub fn exec_seqlock_read_status(seq1: u64, seq2: u64) -> u8 {
-    if seq1 == 0 {
-        0
-    } else if !seq1.is_multiple_of(2) || seq1 != seq2 {
-        1
-    } else {
-        2
-    }
-}
 
 #[cfg(test)]
 mod tests {

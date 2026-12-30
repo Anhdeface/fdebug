@@ -461,6 +461,33 @@ verus! {
                     && spec_is_valid_unicode_scalar(spec_corrupt_non_ascii_scalar(cp)))
         ) by (bit_vector);
     }
+
+    #[inline(always)]
+    pub fn exec_soft_corruption_delay(score: u32, is_main: bool) -> (ret: u64)
+        ensures ret == spec_soft_corruption_delay(score, is_main)
+    {
+        if score < 50 {
+            0
+        } else {
+            let delta = (score - 50) as u64;
+            let cap_ms = if is_main { 50u64 } else { 500u64 };
+            let prod = delta.saturating_mul(delta);
+            proof {
+                let d_nat = delta as nat;
+                let max_u64 = u64::MAX as nat;
+                if d_nat * d_nat > max_u64 {
+                    assert(prod == u64::MAX);
+                } else {
+                    assert(prod as nat == d_nat * d_nat);
+                }
+            }
+            if prod >= cap_ms {
+                cap_ms
+            } else {
+                prod
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -470,17 +497,6 @@ verus! {
 pub const GOLDEN_RATIO_PRIME_64: u64 = 0x9E3779B97F4A7C15;
 pub const GOLDEN_RATIO_INVERSE_64: u64 = 0xF1DE83E19937733D;
 pub const BASE_KEY_MASK_64: u64 = 0x61C8864680B583EB;
-
-#[inline(always)]
-pub fn exec_soft_corruption_delay(score: u32, is_main: bool) -> u64 {
-    if score < 50 {
-        0
-    } else {
-        let delta = score.saturating_sub(50) as u64;
-        let cap_ms = if is_main { 50u64 } else { 500u64 };
-        delta.saturating_mul(delta).min(cap_ms)
-    }
-}
 
 #[inline(always)]
 pub fn exec_process_clean_token(

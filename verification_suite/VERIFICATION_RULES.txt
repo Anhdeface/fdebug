@@ -1,0 +1,41 @@
+VERIFICATION_SUITE RULES
+
+ARCHITECTURE
+1. verification_suite is an independent sub-workspace (verification_suite/Cargo.toml) targeting the root fuckDebug crate.
+2. verus_proofs/: dual-mode Verus proofs (verus.exe with Z3 and cargo test with exec companions).
+3. bolero_harnesses/: Bolero property-based testing harnesses.
+4. isolation.rs: shared locking and RAII guards for global mutable static state.
+5. shims/: boundary shims exposing internal root crate items without altering public APIs.
+6. bolero_harnesses/test_spec_src_equivalence.rs: differential equivalence checks between exec companions and fuckDebug::protector.
+7. run_verification.ps1: verification gate runner invoking verus.exe via PATH and enforcing LASTEXITCODE.
+
+REQUIRED
+1. Follow a red-first, fix-after workflow for defect proofs.
+2. Lock every pure src/protector/ function modeled in Verus across both links: an exec companion inside verus! with an exact ensures equality to its spec counterpart, and a differential exec == fuckDebug::protector check (including boundary values) in test_spec_src_equivalence.rs.
+3. Every .rs file in bolero_harnesses/ (except mod.rs) must call Bolero check!().
+4. Every test touching atomics or global static state must use an RAII guard that snapshots and restores state on Drop.
+5. Run required verification before claiming pass: verus.exe with 0 errors, cargo fmt (check), cargo clippy (lib), cargo test (lib) with test-threads=1, and e2e_hardening_suite (tier1_f12_03 and tier4_s06).
+6. Validate new locks and differential harnesses with a mutation check, then revert immediately.
+7. Register every new module via pub mod in its corresponding mod.rs.
+8. Sync exact verified/test counts in docs/formal_verification.md when they change, preserving layout.
+9. Match existing repository commit message format when committing.
+
+FORBIDDEN
+1. No admit(), assume(), external_body, tautological/meaningless specs, or weakened requires/ensures.
+2. No by (bit_vector) proofs referencing unconstrained local variables.
+3. No modifying, deleting, or weakening pre-existing unit proofs or assertions without explicit approval.
+4. No substituting cargo test alone for standalone verus.exe verification.
+5. No claiming pass without re-running required checks after the final edit.
+6. No proptest, quickcheck, rstest, or plain-only test files in bolero_harnesses/.
+7. No helper files without check!() inside bolero_harnesses/.
+8. No new .md files anywhere in the repository.
+9. No editing root Cargo.toml to pull Verus or Bolero into the production crate.
+10. No breaking fuckDebug public APIs or backward compatibility.
+11. No reverting verus_builtin/verus_builtin_macros back to builtin/builtin_macros.
+12. No removing verus_keep_ghost / not(verus_keep_ghost) gates or introducing duplicate spec/exec symbol names.
+13. No bypassing Invoke-GateStep or swallowing LASTEXITCODE in run_verification.ps1.
+14. No hardcoded personal filesystem paths to external tools.
+15. No running stateful tests in parallel (missing test-threads=1).
+16. No omitting updates to verus! and test_spec_src_equivalence.rs when modifying modeled pure functions.
+17. No altering README.md layout or docs/ directory structure.
+18. No Co-authored-by trailers in commits.

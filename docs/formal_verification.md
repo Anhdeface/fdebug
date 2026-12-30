@@ -50,7 +50,7 @@ Formal deductive specifications and machine-checked theorems are authored in `ve
 Key formal characteristics:
 - SMT Encoding: Bitvector arithmetic, modular Galois field operations, and algebraic group laws are modeled directly in Z3 bitvector theory (`assert(...) by (bit_vector)` and `assert_bit_vector`).
 - Soundness Assurances: All verified lemmas and theorems contain zero unverified axioms (`admit`) and zero assumed preconditions outside standard bitvector domains.
-- Dual-Mode Compilation & Standalone Z3 Verification: Using `verus_builtin` and `verus_builtin_macros` (plus `vstd::array::ArrayAdditionalSpecFns` and `vstd::prelude::{seq, Seq}` under `#[cfg(verus_keep_ghost)]`), all 11 modules verify directly with standalone `verus.exe --rlimit 40 --crate-type lib verification_suite/src/verus_proofs/mod.rs` (`395 verified, 0 errors`), and also compile inside standard `cargo test`: 5 of the 11 modules include `mod tests` directly, while 10 of the 11 modules (all except `public_key_material_proofs.rs`, which contains only `spec`/`proof` functions) expose `exec_*` runtime cross-checks called by `mod tests` and companion Bolero harnesses. Note that `verus_proofs/` verifies hand-mirrored `spec fn` models of `src/protector/*.rs`, not the production Rust files directly.
+- Dual-Mode Compilation & Standalone Z3 Verification: Using `verus_builtin` and `verus_builtin_macros` (plus `vstd::array::ArrayAdditionalSpecFns` and `vstd::prelude::{seq, Seq}` under `#[cfg(verus_keep_ghost)]`), all 11 modules verify directly with standalone `verus.exe --rlimit 40 --crate-type lib verification_suite/src/verus_proofs/mod.rs` (`434 verified, 0 errors`), and also compile inside standard `cargo test`: 5 of the 11 modules include `mod tests` directly, while 10 of the 11 modules (all except `public_key_material_proofs.rs`, which contains only `spec`/`proof` functions) expose `exec_*` runtime cross-checks called by `mod tests` and companion Bolero harnesses. To prevent spec/src drift without adding Verus dependencies to root `Cargo.toml`, pure Group 1 `exec_*` companions are proved equal to `spec_*` inside Verus Z3 (`ensures ret == spec_*(...)`) and differentially fuzz-checked against live `fuckDebug::protector::*` in `bolero_harnesses/test_spec_src_equivalence.rs` (31 `exec_*` checks across 29 unique production targets plus edge cases). Note that `verus_proofs/` verifies `spec fn`/`exec_*` mirrors of `src/protector/*.rs`, not the production Rust files directly inside Z3.
 
 The suite contains 11 formal proof modules under `verification_suite/src/verus_proofs/` (plus `mod.rs`):
 - `pe_integrity_math.rs`: Proves SplitMix64 & mismatch 64-bit modular inverses, bijectivity, non-involutory poison evolution, shard bounds, and PE header/anchor bounds.
@@ -67,7 +67,7 @@ For the consolidated M1â€“M3 findings, remediation options evaluated, imple
 
 ### 1.2 Property-Based Testing via Bolero
 
-Empirical invariant testing is implemented across 18 harness modules in `verification_suite/src/bolero_harnesses/` (14 core/audit harnesses including `test_audit_defects.rs` plus the four anti-crack structural harnesses `test_anti_crack*.rs`, all sharing the state-isolation guards in `verification_suite/src/isolation.rs`, re-exported at `bolero_harnesses::isolation`) using the Bolero testing framework (`bolero = "0.13.7"`) and `arbitrary = "1.3"`.
+Empirical invariant testing is implemented across 19 harness modules in `verification_suite/src/bolero_harnesses/` (14 core/audit harnesses including `test_audit_defects.rs`, the differential `exec_* == fuckDebug::protector::*` harness `test_spec_src_equivalence.rs`, plus the four anti-crack structural harnesses `test_anti_crack*.rs`, all sharing the state-isolation guards in `verification_suite/src/isolation.rs`, re-exported at `bolero_harnesses::isolation`) using the Bolero testing framework (`bolero = "0.13.7"`) and `arbitrary = "1.3"`.
 
 Key testing properties:
 - Automated input generation: Structures implementing `arbitrary::Arbitrary` generate millions of randomized inputs across the full domain of primitive types.
@@ -245,11 +245,12 @@ The verification sub-workspace includes 185 `--lib` verification tests in `verif
 | Public Key Material | `test_public_key_material.rs` | 2 | Stream keystream non-reconstructibility from public state (exhaustive $2^{16}$ `(enc, vm)` search), one-way trip latch & suspicion non-resettability from external writes |
 | String Obfuscation | `test_string_obfuscation.rs` | 11 | Offline key-space enumeration (A1), ciphertext frequency leakage (A2), public-location key derivability (A3), hardened roundtrip, SplitMix64 permutation, keystream non-constancy, aggregate collision-rate bound |
 | Obfuscation Guard | `test_obfuscation_guard.rs` | 5 | Active schedule is hardened, no bare security plaintext in `src/`, obfuscation macros actually wired in (mutation-verified) |
-| Verus Proof Models | `verus_proofs/*.rs` | 32 | Dual-mode Cargo `exec_*` runtime cross-checks across 11 modules (`pe_integrity_math`, `seed_orchestration`, `global_state_invariants`, `tiny_vm_semantics`, `anti_dump_decoy_invariants`, `stealth_veh_invariants`, `silent_corruption_math`, `anti_debug_invariants`, `public_key_material_proofs`, `string_obfuscation_proofs`, `audit_defect_invariants`); all 11 modules also pass standalone `verus.exe --rlimit 40` (**`395 verified, 0 errors`**) |
+| Verus Proof Models | `verus_proofs/*.rs` | 32 | Dual-mode Cargo `exec_*` runtime cross-checks across 11 modules (`pe_integrity_math`, `seed_orchestration`, `global_state_invariants`, `tiny_vm_semantics`, `anti_dump_decoy_invariants`, `stealth_veh_invariants`, `silent_corruption_math`, `anti_debug_invariants`, `public_key_material_proofs`, `string_obfuscation_proofs`, `audit_defect_invariants`); all 11 modules also pass standalone `verus.exe --rlimit 40` (**`434 verified, 0 errors`**) |
+| Spec/Src Equivalence | `test_spec_src_equivalence.rs` | 6 | Differential `bolero::check!()` equivalence across 31 Group 1 `exec_*` companions vs live `fuckDebug::protector::*` (anti-debug, anti-dump/decoy, soft corruption/VEH, PE integrity, seed orchestration/shard, string obfuscation/TinyVM) plus explicit boundary edge cases |
 | Module Shims | `shims/*.rs` | 11 | Shim boundary equivalence with parent crate private functions |
 | Anti-Crack Stages 1-4 | `test_anti_crack.rs`, `test_anti_crack_core.rs`, `test_anti_crack_lease.rs`, `test_anti_crack_vm.rs` | 10 | No patchable success/failure label or printed key oracle in shipped examples; capability subkeys witness-bound to the executed path (not reconstructible from public commitment bytes); licensed output requires a live guardian lease (no fixed/zero-context fallback); VM path commitment algebraically coupled into derived subkeys |
 | Deep Audit Proofs (`AUDIT-01`..`AUDIT-08`) | `test_audit_defects.rs` | 11 | Stream key secrecy from `stream_secret()`, irreversible `TRIP_LATCH` + non-involutory VM-key latch across `pe_integrity` & `anti_debug`, non-decoy guard-page pass-through, `UnmapViewOfFile` leak prevention + `[AtomicU64; 8]` shared-memory seqlock (`prop_audit_04b`), `LeaseValidator` rollback monotonicity + `Protector::guard()`/`attach_guardian()` `require_signer` forwarding (`prop_audit_05b`), `op_super_dup_add` empty-stack equivalence, non-Windows `authorize` / `integrity_bound` / `aarch64-unknown-linux-gnu` compilation parity (`prop_audit_07b`), read-only PE `[VirtualSize, SizeOfRawData)` tail coverage |
-| **Total (`--lib`)** | | **185** | **100% Pass Rate under single-threaded execution (`-- --test-threads=1`)** |
+| **Total (`--lib`)** | | **191** | **100% Pass Rate under single-threaded execution (`-- --test-threads=1`)** |
 
 ### 3.2 Execution Instructions
 
@@ -271,7 +272,7 @@ cargo test --manifest-path verification_suite/Cargo.toml --lib
 #### Execution Verification Output
 
 ```text
-running 185 tests
+running 191 tests
 test bolero_harnesses::test_anti_debug::prop_anti_debug_detection_vector_runtime ... ok
 test bolero_harnesses::test_anti_debug::prop_anti_debug_detection_vector_seqlock_recovery_under_veh ... ok
 test bolero_harnesses::test_anti_debug::prop_anti_debug_driver_and_device_blacklist_matching ... ok
@@ -281,7 +282,7 @@ test bolero_harnesses::test_anti_debug::prop_anti_debug_erase_pe_header_at_safet
 test verus_proofs::tiny_vm_semantics::tests::test_tinyvm_lifo_conservation_model_runtime ... ok
 test verus_proofs::tiny_vm_semantics::tests::test_wrapping_arithmetic_invariance_runtime ... ok
 
-test result: ok. 185 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 191 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
 ---
@@ -520,7 +521,7 @@ This section consolidates every defect finding uncovered by the upgraded Bolero 
 
 - **Scope**: Complete audit and hardening across `hardware_entropy`, `pe_integrity`, `seed_orchestrator`, `global_state`, `tiny_vm`, `anti_dump`, `enhanced_veh`, `decoy_system`, `protector::mod`, `anti_debug`, `verification`, `watchdog`, `authenticode`, `build_identity`, `environment`, crate manifests/examples (`F11`), and verification runners.
 - **Proof & Fuzzing Discipline**: All upgraded unit tests and formal proofs use exclusively `bolero::check!` (`bolero = "0.13.7"`) and dual-mode `verus!` (`verus_builtin` / `verus_builtin_macros`), with **zero** unverified proof axioms (`assume`, `admit`, `external_body`) and **zero** newly introduced plain `#[test]` unit tests.
-- **Bolero Harnesses (`verification_suite/src/bolero_harnesses/`)**: All `protector` modules are fuzzed directly against live runtime implementations (18 harness files, including the four anti-crack structural harnesses and `test_audit_defects.rs`) with RAII state-restoration guards under single-threaded test isolation (`-- --test-threads=1`).
+- **Bolero Harnesses (`verification_suite/src/bolero_harnesses/`)**: All `protector` modules are fuzzed directly against live runtime implementations (19 harness files, including the four anti-crack structural harnesses, `test_audit_defects.rs`, and `test_spec_src_equivalence.rs`) with RAII state-restoration guards under single-threaded test isolation (`-- --test-threads=1`).
 
 ---
 
@@ -745,8 +746,8 @@ All final quality gates and verification suites executed across the hardened cod
 - `cargo check --target aarch64-unknown-linux-gnu` (root): Exit `0`.
 - `cargo clippy --all-targets` (root) & `cargo clippy --manifest-path verification_suite/Cargo.toml --lib`: Exit `0`.
 - `cargo test -- --test-threads=1` (root: `43 passed; 0 failed` in `src/lib.rs`, `0` in `src/main.rs`, `4 ignored` doc-tests) & `cargo test --examples --no-run` (`5` example targets compiled): Exit `0`.
-- `cargo test --manifest-path verification_suite/Cargo.toml --lib -- --test-threads=1`: **185 passed; 0 failed** across all 18 Bolero harness modules (`142`, including `test_audit_defects` `11/11`), 11 Verus proof modules (`32` Cargo `exec_*` runtime cross-checks, including `audit_defect_invariants`), and module shims (`11`).
-- `verus.exe --rlimit 40 --crate-type lib verification_suite\src\verus_proofs\mod.rs`: **`395 verified, 0 errors`** (exit `0`, Verus `0.2026.12.06.d8ac11a` / Z3 SMT). Includes exact pre-clamp injectivity + clamp-collision characterization for `hardened_string_key` (`string_obfuscation_proofs.rs`), exact `min(cap_ms, (u32::MAX - 50)^2)` soft-corruption bound (`global_state_invariants.rs`), corrected `0x0000FF00u32` legacy salt mask (`string_obfuscation_proofs.rs`), and the `theorem_legacy_score_collision_counterexample` disproof for the superseded `derive_transformation_key` formula (`silent_corruption_math.rs`).
+- `cargo test --manifest-path verification_suite/Cargo.toml --lib -- --test-threads=1`: **191 passed; 0 failed** across all 19 Bolero harness modules (`148`, including `test_audit_defects` `11/11` and `test_spec_src_equivalence` `6/6`), 11 Verus proof modules (`32` Cargo `exec_*` runtime cross-checks, including `audit_defect_invariants`), and module shims (`11`).
+- `verus.exe --rlimit 40 --crate-type lib verification_suite\src\verus_proofs\mod.rs`: **`434 verified, 0 errors`** (exit `0`, Verus `0.2026.12.06.d8ac11a` / Z3 SMT). Includes exact `ensures ret == spec_*(...)` locks on Group 1 `exec_*` companions (mutation-verified: flipping 1 bit in `exec_compute_token_checksum` turned both Verus Z3 `433 verified, 1 errors` and `test_spec_src_equiv_anti_debug` RED), exact pre-clamp injectivity + clamp-collision characterization for `hardened_string_key` (`string_obfuscation_proofs.rs`), exact `min(cap_ms, (u32::MAX - 50)^2)` soft-corruption bound (`global_state_invariants.rs`), corrected `0x0000FF00u32` legacy salt mask (`string_obfuscation_proofs.rs`), and the `theorem_legacy_score_collision_counterexample` disproof for the superseded `derive_transformation_key` formula (`silent_corruption_math.rs`).
 - `cargo test --manifest-path verification_suite/Cargo.toml --test defect_guardian_lease --test defect_guardian_api --test defect_guardian_binding --test defect_guardian_watchdog_e2e -- --test-threads=1`: **34 passed; 0 failed** (`5` API, `8` binding, `17` lease, `4` e2e).
 - `cargo test --manifest-path verification_suite/Cargo.toml --test e2e_hardening_suite -- --test-threads=1`: **146 passed; 0 failed** (including `tier1_f12_03_r1_bolero_harnesses_use_bolero_only`, fixed by moving the shared isolation helper to `verification_suite/src/isolation.rs`, `tier2_f11`, and `tier4_s06` zero-new-docs checks).
 - `cargo test --manifest-path verification_suite/Cargo.toml --test e2e_layer2_test_suite -- --test-threads=1`: **45 passed; 0 failed** (`test_tier1_f18_readme_synchronization_spec` resolved).

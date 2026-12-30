@@ -568,19 +568,91 @@ verus! {
     {
         lemma_hardened_key_raw_injective_in_content(build_secret, location_hash, f1, f2);
     }
+
+    // Verified executable companions locked to `spec_*` by Z3 postconditions
+    #[inline(always)]
+    pub fn exec_splitmix64_finalize(mut z: u64) -> (ret: u64)
+        ensures ret == spec_splitmix64_finalize(z)
+    {
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EBu64);
+        z ^ (z >> 31)
+    }
+
+    #[inline(always)]
+    pub fn exec_splitmix128_finalize(v: u128) -> (ret: u128)
+        ensures ret == spec_splitmix128_finalize(v)
+    {
+        let hi = (v >> 64) as u64;
+        let lo = v as u64;
+        let lo_mixed = exec_splitmix64_finalize(lo ^ hi.rotate_left(17));
+        let hi_mixed = exec_splitmix64_finalize(hi ^ lo_mixed);
+        ((hi_mixed as u128) << 64) | (lo_mixed as u128)
+    }
+
+    #[inline(always)]
+    pub fn exec_string_keystream_byte(key: u128, pos: usize) -> (ret: u8)
+        requires pos <= u32::MAX as usize
+        ensures ret == spec_keystream_byte(key, pos as u32)
+    {
+        let lane = (pos as u128)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15_2545_F491u128);
+        (exec_splitmix128_finalize(key ^ lane) & 0xFF) as u8
+    }
+
+    #[inline(always)]
+    pub fn exec_hardened_encode_byte(v: u8, key: u128, pos: usize) -> (ret: u8)
+        requires pos <= u32::MAX as usize
+        ensures ret == spec_hardened_encode(v, key, pos as u32)
+    {
+        v ^ exec_string_keystream_byte(key, pos)
+    }
+
+    #[inline(always)]
+    pub fn exec_hardened_decode_byte(v: u8, key: u128, pos: usize) -> (ret: u8)
+        requires pos <= u32::MAX as usize
+        ensures ret == spec_hardened_encode(v, key, pos as u32)
+    {
+        v ^ exec_string_keystream_byte(key, pos)
+    }
+
+    #[inline(always)]
+    pub fn exec_hardened_string_key(
+        build_secret: u128,
+        location_hash: u32,
+        content_fingerprint: u32,
+    ) -> (ret: u128)
+        ensures ret == spec_hardened_string_key(build_secret, location_hash, content_fingerprint)
+    {
+        let spread = (location_hash as u128)
+            | ((content_fingerprint as u128) << 32)
+            | ((content_fingerprint as u128) << 96);
+        let mixed = build_secret ^ spread.wrapping_mul(0x9E37_79B9_7F4A_7C15_2545_F491u128);
+        let k = exec_splitmix128_finalize(mixed);
+        if k == 0 {
+            0x9E37_79B9_7F4A_7C15_2545_F491_4F6C_DD1Du128
+        } else {
+            k
+        }
+    }
+
+    #[inline(always)]
+    pub fn exec_legacy_encode_byte(v: u8, salt: u8, trans: u64) -> (ret: u8)
+        ensures ret == spec_legacy_encode(v, salt, trans)
+    {
+        match trans {
+            0 => v.rotate_right(3) ^ salt,
+            1 => (v ^ 0x55).wrapping_add(salt),
+            2 => !v.wrapping_sub(salt),
+            _ => v ^ 0xAA,
+        }
+    }
 }
 
 // ============================================================================
 // EXECUTABLE REFERENCE IMPLEMENTATIONS
 // ============================================================================
-
-/// SplitMix64 finalizer.
-#[inline(always)]
-pub fn exec_splitmix64_finalize(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
 
 /// Constructive inverse of `exec_splitmix64_finalize`.
 #[inline(always)]
@@ -613,56 +685,6 @@ pub fn exec_inv_splitmix64_finalize(mut z: u64) -> u64 {
     x
 }
 
-/// 128-bit finalizer (mirrors `tiny_vm::splitmix128_finalize`).
-#[inline(always)]
-pub fn exec_splitmix128_finalize(v: u128) -> u128 {
-    let hi = (v >> 64) as u64;
-    let lo = v as u64;
-    let lo_mixed = exec_splitmix64_finalize(lo ^ hi.rotate_left(17));
-    let hi_mixed = exec_splitmix64_finalize(hi ^ lo_mixed);
-    ((hi_mixed as u128) << 64) | (lo_mixed as u128)
-}
-
-/// Keystream byte used by transform type 3.
-#[inline(always)]
-pub fn exec_string_keystream_byte(key: u128, pos: usize) -> u8 {
-    let lane = (pos as u128)
-        .wrapping_add(1)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15_2545_F491);
-    (exec_splitmix128_finalize(key ^ lane) & 0xFF) as u8
-}
-
-/// Hardened encode (mirrors the macro's compile-time loop).
-#[inline(always)]
-pub fn exec_hardened_encode_byte(v: u8, key: u128, pos: usize) -> u8 {
-    v ^ exec_string_keystream_byte(key, pos)
-}
-
-/// Hardened decode (mirrors `op_reconstruct_str` transform type 3).
-#[inline(always)]
-pub fn exec_hardened_decode_byte(v: u8, key: u128, pos: usize) -> u8 {
-    v ^ exec_string_keystream_byte(key, pos)
-}
-
-/// Hardened key schedule.
-#[inline(always)]
-pub fn exec_hardened_string_key(
-    build_secret: u128,
-    location_hash: u32,
-    content_fingerprint: u32,
-) -> u128 {
-    let spread = (location_hash as u128)
-        | ((content_fingerprint as u128) << 32)
-        | ((content_fingerprint as u128) << 96);
-    let mixed = build_secret ^ spread.wrapping_mul(0x9E37_79B9_7F4A_7C15_2545_F491);
-    let k = exec_splitmix128_finalize(mixed);
-    if k == 0 {
-        0x9E37_79B9_7F4A_7C15_2545_F491_4F6C_DD1D
-    } else {
-        k
-    }
-}
-
 /// Legacy salt projection.
 #[inline(always)]
 pub fn exec_legacy_salt(location_hash: u32) -> u8 {
@@ -673,17 +695,6 @@ pub fn exec_legacy_salt(location_hash: u32) -> u8 {
 #[inline(always)]
 pub fn exec_legacy_transform(location_hash: u32) -> u64 {
     (location_hash % 3) as u64
-}
-
-/// Legacy per-byte encode.
-#[inline(always)]
-pub fn exec_legacy_encode_byte(v: u8, salt: u8, trans: u64) -> u8 {
-    match trans {
-        0 => v.rotate_right(3) ^ salt,
-        1 => (v ^ 0x55).wrapping_add(salt),
-        2 => !v.wrapping_sub(salt),
-        _ => v ^ 0xAA,
-    }
 }
 
 /// Legacy per-byte decode.
